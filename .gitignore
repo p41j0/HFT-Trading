@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+build_debug/
+build_release/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Tick files
+ticks/
+*.tfx
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Binaries
+*.exe
+*.pdb
+*.ilk
+
+# Object files
+*.o
+*.obj

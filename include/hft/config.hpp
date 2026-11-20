@@ -1,0 +1,139 @@
+#pragma once
+// Flat-JSON config loader (zero external dependencies).
+// Supports one flat object: "key": value with string / number values.
+// Arrays and nesting are intentionally out of scope for the MVP.
+#include "risk.hpp" // RiskLimits
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hft {
+
+struct AppConfig {
+    // Runtime mode: "replay" (deterministic, offline) or "udp" (live feed).
+    std::string mode = "replay";
+
+    std::uint32_t fast_venue_id    = 1;
+    std::string   fast_venue_name  = "FastFeed";
+    std::string   fast_replay_path;        // replay mode
+    std::uint16_t fast_udp_port    = 20001; // udp mode
+
+    std::uint32_t slow_venue_id    = 2;
+    std::string   slow_venue_name  = "SlowBroker";
+    std::string   slow_replay_path;
+    std::uint16_t slow_udp_port    = 20002;
+    std::uint16_t slow_tcp_port    = 20003; // TcpSource for the MT5 EA feeder
+
+    // hftfeed.com FIX 4.4 fast feed (Top of Book L1, plain TCP).
+    // Password is NOT stored here — read the HFTFEED_PASSWORD environment
+    // variable at runtime so no secrets land in config files.
+    std::string   hftfeed_host           = "fix-server.hftfeed.com";
+    std::uint16_t hftfeed_port           = 9030;
+    std::string   hftfeed_sender_comp_id = "CLIENT1"; // assigned by the hftfeed portal
+    std::string   hftfeed_username;                   // portal e-mail (tag 553)
+    std::string   hftfeed_symbol_key   = "1013";      // EURUSD numeric key (tag 55)
+
+    // cTrader Open API (Spotware) connector — 2-leg slow leg / execution.
+    // Protobuf requires TLS port 5035. Secrets via env vars CTRADER_CLIENT_SECRET
+    // and CTRADER_ACCESS_TOKEN (never stored in config files).
+    std::string   ctrader_host        = "demo.ctraderapi.com";
+    std::uint16_t ctrader_port        = 5035;
+    std::string   ctrader_client_id;                  // openapi.ctrader.com app id
+    std::string   ctrader_account_id;                 // ctidTraderAccountId (decimal)
+    std::string   ctrader_symbol_id   = "1";          // EURUSD on most servers
+
+    // cTrader FIX API (cFixApi) — quote + trade connections, plain TCP ports.
+    // Password via env CFIXAPI_PASSWORD (never stored in config files).
+    std::string   cfix_host           = "demo.cfixapi.com";
+    std::uint16_t cfix_quote_port     = 5201;
+    std::uint16_t cfix_trade_port     = 5202;
+    std::string   cfix_sender_comp_id = "demo.icmarkets.10139618";
+    std::string   cfix_target_comp_id = "cServer";
+    std::string   cfix_username       = "10139618";
+    std::string   cfix_symbol         = "1";    // EURUSD numeric id on demo
+
+    // TrueFX — FREE live FX tick feed (indicative; anonymous works for
+    // tests). Registered credentials via env TRUEFX_PASSWORD.
+    std::string   truefx_host        = "webrates.truefx.com";
+    std::uint16_t truefx_port        = 443;   // TLS (http 80 301-redirects here)
+    std::string   truefx_pair        = "EUR/USD";
+    std::string   truefx_symbol      = "EURUSD";
+    std::string   truefx_user;                     // optional
+    int           truefx_poll_ms     = 250;
+    std::string   truefx_quality     = "f";
+
+    // Order execution venue: "stub" (default, offline synthetic fills) |
+    // "ctrader" (market orders via the authenticated cTrader session) |
+    // "fix" (FIX 4.4 35=D venue below; password via env FIXORDER_PASSWORD).
+    std::string   order_venue         = "stub";
+
+    // Multi-symbol: comma-separated TickData.symbol names, aligned by index
+    // with the per-venue symbol lists (hftfeed_symbol_key, cfix_symbol,
+    // truefx_pair, truefx_symbol).
+    std::string   symbols             = "EURUSD";
+
+    // Metrics (Prometheus pull): HTTP /metrics endpoint on metrics_port
+    // (0 = disabled). Persist: binary tick log under ticks_dir.
+    std::uint16_t metrics_port        = 0;
+    bool          persist_ticks       = false;
+    std::string   ticks_dir           = "ticks";
+
+    // Strategy engine: global type ("momentum" | "meanrev"); per-symbol
+    // overrides via "<SYMBOL>.strategy" config keys (resolved in main).
+    std::string   strategy            = "momentum";
+    std::string   raw;                             // loaded config text
+
+    std::string   orderfix_host            = "";
+    std::uint16_t orderfix_port            = 0;
+    std::string   orderfix_sender_comp_id  = "";
+    std::string   orderfix_username        = "";
+
+    std::string symbol        = "EURUSD";
+    double     point          = 0.00001;
+    double     min_gap_points = 25.0;  // main.xml: MinimumLevel
+    double     lot            = 0.01;  // main.xml: Lot
+    double     tp_points      = 1.0;   // main.xml Close: FixTP
+    double     sl_points      = 7.0;   // main.xml Close: FixSL
+
+    int max_runtime_sec = 10; // safety stop for replay/udp; 0 = run until Ctrl-C
+    // Venue staleness watchdog: entries are gated unless BOTH venues ticked
+    // within this window (seconds; 0 = disabled). Prevents trading on stale
+    // feeds (plan Risk 2: market data gaps).
+    double stale_limit_sec = 5.0;
+};
+
+AppConfig load_app_config(const std::string& path);
+RiskLimits load_risk_limits(const std::string& path);
+
+// Per-symbol overrides: config keys of the form "<SYMBOL>.<field>" (e.g.
+// "GBPUSD.min_gap_points": 40, "USDJPY.strategy": "meanrev") override the
+// global defaults per symbol. Resolved after load via AppConfig::lookup.
+struct AppConfig;
+double lookup_num(const std::string& cfg_text, const std::string& key, double def);
+std::string lookup_str(const std::string& cfg_text, const std::string& key,
+                       const std::string& def);
+
+// Split a comma-separated config list ("A,B,C") into trimmed items.
+inline std::vector<std::string> split_list(const std::string& csv) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= csv.size()) {
+        const std::size_t comma = csv.find(',', start);
+        std::string item = csv.substr(start, comma == std::string::npos
+                                                 ? std::string::npos
+                                                 : comma - start);
+        // trim
+        const auto not_space = [](char c) { return c != ' ' && c != '\t'; };
+        std::size_t b = 0;
+        while (b < item.size() && !not_space(item[b])) ++b;
+        std::size_t e = item.size();
+        while (e > b && !not_space(item[e - 1])) --e;
+        if (e > b) out.push_back(item.substr(b, e - b));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+} // namespace hft

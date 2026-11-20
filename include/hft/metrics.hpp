@@ -1,0 +1,92 @@
+#pragma once
+// Metrics: Prometheus-exposable runtime state.
+//
+// The trading loop publishes counter/gauge updates (relaxed atomics —
+// monitoring values are approximate by design; no locks on the hot path).
+// A background MetricsServer thread serves GET /metrics in the Prometheus
+// text exposition format over plain HTTP (single-threaded accept loop,
+// one scrape handled at a time — pull model, scrape every 15s is fine).
+//
+// Per-symbol slots: MAX_SYMBOLS slots whose NAMES are set once at startup
+// (no strings mutate at runtime) plus atomic value arrays indexed by slot.
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <thread>
+
+namespace hft {
+
+constexpr std::size_t kMaxMetricSymbols = 32;
+
+struct MetricsSnap {
+    // global counters
+    std::atomic<std::uint64_t> ticks_popped{0};
+    std::atomic<std::uint64_t> ticks_pushed{0};
+    std::atomic<std::uint64_t> orders_sent{0};
+    std::atomic<std::uint64_t> closes{0};
+    std::atomic<std::uint64_t> fills{0};
+    std::atomic<std::uint64_t> rejects{0};
+    std::atomic<std::uint64_t> unmatched{0};
+    std::atomic<std::uint64_t> risk_accepted{0};
+    std::atomic<std::uint64_t> risk_rejected{0};
+    std::atomic<std::uint64_t> stale_gated{0};
+    std::atomic<std::int64_t>  latency_sum_ns{0};
+    std::atomic<std::uint64_t> latency_n{0};
+    std::atomic<std::int64_t>  latency_max_ns{0};
+
+    // ML Online Learning metrics
+    std::atomic<std::uint64_t> ml_online_updates_total{0};      // total online weight updates
+    std::atomic<int>           ml_online_updates_pending{0};    // pending update flag
+    std::atomic<std::uint64_t> ml_auto_promotions_total{0};     // total A/B promotions
+    std::atomic<std::uint64_t> ml_checkpoint_saves_total{0};    // total model checkpoints
+
+    // per-symbol gauges (slot index = engine index)
+    std::atomic<std::uint64_t> sym_orders[kMaxMetricSymbols];
+    std::atomic<std::uint64_t> sym_fills[kMaxMetricSymbols];
+    std::atomic<std::uint64_t> sym_rejects[kMaxMetricSymbols];
+    std::atomic<std::uint64_t> sym_closes[kMaxMetricSymbols];
+    std::atomic<std::int64_t>  sym_net_lots[kMaxMetricSymbols];        // micro-lots
+    std::atomic<std::int64_t>  sym_realized_cents[kMaxMetricSymbols]; // dollars x100
+    std::atomic<int>           sym_active[kMaxMetricSymbols];
+
+    MetricsSnap() {
+        for (std::size_t i = 0; i < kMaxMetricSymbols; ++i) {
+            sym_orders[i].store(0, std::memory_order_relaxed);
+            sym_fills[i].store(0, std::memory_order_relaxed);
+            sym_rejects[i].store(0, std::memory_order_relaxed);
+            sym_closes[i].store(0, std::memory_order_relaxed);
+            sym_net_lots[i].store(0, std::memory_order_relaxed);
+            sym_realized_cents[i].store(0, std::memory_order_relaxed);
+            sym_active[i].store(0, std::memory_order_relaxed);
+        }
+        ml_online_updates_total.store(0, std::memory_order_relaxed);
+        ml_online_updates_pending.store(0, std::memory_order_relaxed);
+        ml_auto_promotions_total.store(0, std::memory_order_relaxed);
+        ml_checkpoint_saves_total.store(0, std::memory_order_relaxed);
+    }
+};
+
+class MetricsServer {
+public:
+    // binds host:port and starts the scrape thread; metrics_snap and the
+    // symbol-name list must outlive the server.
+    MetricsServer(MetricsSnap& snap, const std::string& host,
+                  std::uint16_t port, const std::string* symbol_names,
+                  std::size_t symbol_count);
+    ~MetricsServer();
+
+    // Prometheus text exposition body (public for unit tests).
+    std::string build_metrics_body() const;
+
+private:
+    void serve_loop();
+    MetricsSnap& snap_;
+    std::string  host_;
+    std::uint16_t port_;
+    std::string  symbols_[kMaxMetricSymbols];
+    std::size_t  symbol_count_ = 0;
+    std::thread  thread_;
+    std::atomic<bool> stop_{false};
+};
+
+} // namespace hft

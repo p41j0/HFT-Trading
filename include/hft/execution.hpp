@@ -1,0 +1,70 @@
+#pragma once
+// Execution layer: order model + MVP gateway stub.
+// Phase-1 target: real FIX 4.4 NewOrderSingle over an accelerated TCP session
+// (< 5 us round trip per the plan SLA).
+#include "types.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <optional>
+
+namespace hft {
+
+enum class OrderType : std::uint8_t { Market, Limit };
+enum class TimeInForce : std::uint8_t { IOC, FOK, Day };
+
+struct OrderRequest {
+    std::uint64_t client_order_id = 0;
+    std::uint32_t venue_id        = 0;
+    char          symbol[12]      = {};
+    Side          side            = Side::Buy;
+    Lots          qty             = 0;   // micro-lots (EXACT)
+    Px            limit_price     = 0;   // 0 for pure market orders
+    OrderType     type            = OrderType::Market;
+    TimeInForce   tif             = TimeInForce::FOK; // main.xml: Market FOK
+    Nanos         created_ns      = 0;
+    std::uint64_t position_id     = 0;  // 721= on cFIX trade: close this position
+};
+
+struct ExecutionReport {
+    std::uint64_t client_order_id = 0;
+    char          status[16]      = {}; // "FILLED" | "PARTIAL_FILL" | "REJECTED" | "NEW" | ...
+    Lots          filled_qty      = 0;  // micro-lots (EXACT)
+    Px            avg_price       = 0;
+    Nanos         done_ns         = 0;
+    Nanos         latency_ns      = 0;  // send -> report, measured locally
+    bool          cumulative      = false; // filled_qty is CUMULATIVE (FIX 14=CumQty)
+                                           // vs incremental (cTrader deal volume)
+    std::uint64_t position_id     = 0; // FIX 721 PosMaintRptID (cFIX fill reports)
+};
+
+// Common interface for order execution venues. Implementations:
+//   MarketFokGateway  — offline stub (immediate synthetic fills)
+//   FixOrderSession   — FIX 4.4 NewOrderSingle (35=D) / ExecutionReport (35=8)
+//   CTraderSpotSession — ProtoOANewOrderReq (2106) / ExecutionEvent (2126)
+class IOrderVenue {
+public:
+    virtual ~IOrderVenue() = default;
+    virtual std::uint64_t send_order(const OrderRequest& req) = 0;
+    virtual std::optional<ExecutionReport> poll_report() = 0;
+};
+
+// MVP stub: records orders and synthesises immediate fills so the whole
+// pipeline (data -> strategy -> risk -> execution -> P&L) runs offline.
+// Swap the implementation for a FIX 4.4 session once a venue is contracted.
+class MarketFokGateway final : public IOrderVenue {
+public:
+    std::uint64_t send_order(const OrderRequest& req) override;
+
+    std::optional<ExecutionReport> poll_report() override;
+    std::uint64_t orders_sent() const noexcept { return orders_sent_; }
+
+private:
+    std::uint64_t               next_id_ = 1;
+    std::uint64_t               orders_sent_ = 0;
+    std::mutex                  mtx_;
+    std::deque<ExecutionReport> reports_;
+};
+
+} // namespace hft

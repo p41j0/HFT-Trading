@@ -1,0 +1,181 @@
+#include "hft/config.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace hft {
+namespace {
+
+std::string slurp(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::size_t key_pos(const std::string& s, std::string_view key) {
+    const std::string pat = '"' + std::string(key) + '"';
+    return s.find(pat);
+}
+
+std::string raw_value(const std::string& s, std::size_t pos) {
+    const std::size_t colon = s.find(':', pos);
+    if (colon == std::string::npos) return {};
+    std::size_t v = colon + 1;
+    while (v < s.size() && (s[v] == ' ' || s[v] == '\t')) ++v;
+    // quoted value: ends at the CLOSING quote (commas are allowed inside —
+    // required for multi-item lists like "symbols": "EURUSD,GBPUSD")
+    if (v < s.size() && s[v] == '"') {
+        const std::size_t close = s.find('"', v + 1);
+        if (close != std::string::npos)
+            return s.substr(v, close - v + 1);
+    }
+    std::size_t e = v;
+    while (e < s.size() && s[e] != ',' && s[e] != '}' && s[e] != '\n') ++e;
+    std::size_t r = e;
+    while (r > v && (s[r - 1] == ' ' || s[r - 1] == '\t' || s[r - 1] == '\r')) --r;
+    return s.substr(v, r - v);
+}
+
+std::string unquote(std::string v) {
+    if (!v.empty() && v.front() == '"') v.erase(0, 1);
+    if (!v.empty() && v.back() == '"') v.pop_back();
+    return v;
+}
+
+std::string get_str(const std::string& s, std::string_view key, const std::string& def) {
+    const std::size_t p = key_pos(s, key);
+    if (p == std::string::npos) return def;
+    return unquote(raw_value(s, p));
+}
+
+double get_num(const std::string& s, std::string_view key, double def) {
+    const std::size_t p = key_pos(s, key);
+    if (p == std::string::npos) return def;
+    const std::string v = raw_value(s, p);
+    if (v.empty() || v == "null") return def;
+    try {
+        return std::stod(v);
+    } catch (...) {
+        return def;
+    }
+}
+
+int get_int(const std::string& s, std::string_view key, int def) {
+    return static_cast<int>(get_num(s, key, static_cast<double>(def)));
+}
+
+std::uint32_t get_u32(const std::string& s, std::string_view key, std::uint32_t def) {
+    const double v = get_num(s, key, static_cast<double>(def));
+    return v < 0.0 ? def : static_cast<std::uint32_t>(v);
+}
+
+std::uint16_t get_u16(const std::string& s, std::string_view key, std::uint16_t def) {
+    const double v = get_num(s, key, static_cast<double>(def));
+    return (v < 0.0 || v > 65535.0) ? def : static_cast<std::uint16_t>(v);
+}
+
+} // namespace
+
+// --- public per-symbol override lookups ---------------------------------------
+
+double lookup_num(const std::string& cfg_text, const std::string& key, double def) {
+    return get_num(cfg_text, key, def);
+}
+
+std::string lookup_str(const std::string& cfg_text, const std::string& key,
+                       const std::string& def) {
+    return get_str(cfg_text, key, def);
+}
+
+AppConfig load_app_config(const std::string& path) {
+    AppConfig cfg; // defaults
+    const std::string s = slurp(path);
+    if (s.empty()) {
+        std::printf("config: %s missing or empty — using defaults\n", path.c_str());
+        return cfg;
+    }
+    cfg.raw = s; // kept for per-symbol override lookups
+
+    cfg.mode              = get_str(s, "mode", cfg.mode);
+    cfg.fast_venue_id     = get_u32(s, "fast_venue_id", cfg.fast_venue_id);
+    cfg.fast_venue_name   = get_str(s, "fast_venue_name", cfg.fast_venue_name);
+    cfg.fast_replay_path  = get_str(s, "fast_replay_path", cfg.fast_replay_path);
+    cfg.fast_udp_port     = get_u16(s, "fast_udp_port", cfg.fast_udp_port);
+    cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);
+    cfg.slow_venue_name   = get_str(s, "slow_venue_name", cfg.slow_venue_name);
+    cfg.slow_replay_path  = get_str(s, "slow_replay_path", cfg.slow_replay_path);
+    cfg.slow_udp_port     = get_u16(s, "slow_udp_port", cfg.slow_udp_port);
+    cfg.slow_tcp_port     = get_u16(s, "slow_tcp_port", cfg.slow_tcp_port);
+    cfg.hftfeed_host      = get_str(s, "hftfeed_host", cfg.hftfeed_host);
+    cfg.hftfeed_port      = get_u16(s, "hftfeed_port", cfg.hftfeed_port);
+    cfg.hftfeed_sender_comp_id =
+        get_str(s, "hftfeed_sender_comp_id", cfg.hftfeed_sender_comp_id);
+    cfg.hftfeed_username  = get_str(s, "hftfeed_username", cfg.hftfeed_username);
+    cfg.hftfeed_symbol_key = get_str(s, "hftfeed_symbol_key", cfg.hftfeed_symbol_key);
+    cfg.ctrader_host       = get_str(s, "ctrader_host", cfg.ctrader_host);
+    cfg.ctrader_port       = get_u16(s, "ctrader_port", cfg.ctrader_port);
+    cfg.ctrader_client_id  = get_str(s, "ctrader_client_id", cfg.ctrader_client_id);
+    cfg.ctrader_account_id = get_str(s, "ctrader_account_id", cfg.ctrader_account_id);
+    cfg.ctrader_symbol_id  = get_str(s, "ctrader_symbol_id", cfg.ctrader_symbol_id);
+    cfg.cfix_host          = get_str(s, "cfix_host", cfg.cfix_host);
+    cfg.cfix_quote_port    = get_u16(s, "cfix_quote_port", cfg.cfix_quote_port);
+    cfg.cfix_trade_port    = get_u16(s, "cfix_trade_port", cfg.cfix_trade_port);
+    cfg.cfix_sender_comp_id = get_str(s, "cfix_sender_comp_id", cfg.cfix_sender_comp_id);
+    cfg.cfix_target_comp_id = get_str(s, "cfix_target_comp_id", cfg.cfix_target_comp_id);
+    cfg.cfix_username      = get_str(s, "cfix_username", cfg.cfix_username);
+    cfg.cfix_symbol        = get_str(s, "cfix_symbol", cfg.cfix_symbol);
+    cfg.truefx_host        = get_str(s, "truefx_host", cfg.truefx_host);
+    cfg.truefx_port        = get_u16(s, "truefx_port", cfg.truefx_port);
+    cfg.truefx_pair        = get_str(s, "truefx_pair", cfg.truefx_pair);
+    cfg.truefx_symbol      = get_str(s, "truefx_symbol", cfg.truefx_symbol);
+    cfg.truefx_user        = get_str(s, "truefx_user", cfg.truefx_user);
+    cfg.truefx_poll_ms     = get_int(s, "truefx_poll_ms", cfg.truefx_poll_ms);
+    cfg.truefx_quality     = get_str(s, "truefx_quality", cfg.truefx_quality);
+    cfg.strategy           = get_str(s, "strategy", cfg.strategy);
+    cfg.symbols            = get_str(s, "symbols", cfg.symbols);
+    cfg.metrics_port       = static_cast<std::uint16_t>(get_int(
+        s, "metrics_port", static_cast<int>(cfg.metrics_port)));
+    cfg.persist_ticks      = get_str(s, "persist_ticks", "false") == "true";
+    cfg.ticks_dir          = get_str(s, "ticks_dir", cfg.ticks_dir);
+    cfg.order_venue        = get_str(s, "order_venue", cfg.order_venue);
+    cfg.orderfix_host      = get_str(s, "orderfix_host", cfg.orderfix_host);
+    cfg.orderfix_port      = get_u16(s, "orderfix_port", cfg.orderfix_port);
+    cfg.orderfix_sender_comp_id =
+        get_str(s, "orderfix_sender_comp_id", cfg.orderfix_sender_comp_id);
+    cfg.orderfix_username  = get_str(s, "orderfix_username", cfg.orderfix_username);
+    cfg.symbol            = get_str(s, "symbol", cfg.symbol);
+    cfg.point             = get_num(s, "point", cfg.point);
+    cfg.min_gap_points    = get_num(s, "min_gap_points", cfg.min_gap_points);
+    cfg.lot               = get_num(s, "lot", cfg.lot);
+    cfg.tp_points         = get_num(s, "tp_points", cfg.tp_points);
+    cfg.sl_points         = get_num(s, "sl_points", cfg.sl_points);
+    cfg.max_runtime_sec   = get_int(s, "max_runtime_sec", cfg.max_runtime_sec);
+    cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
+    return cfg;
+}
+
+RiskLimits load_risk_limits(const std::string& path) {
+    RiskLimits lim; // defaults
+    const std::string s = slurp(path);
+    if (s.empty()) {
+        std::printf("config: %s missing or empty — using defaults\n", path.c_str());
+        return lim;
+    }
+
+    lim.max_daily_loss      = get_num(s, "max_daily_loss", lim.max_daily_loss);
+    lim.max_position_micro  = static_cast<Lots>(std::llround(
+        get_num(s, "max_position_per_symbol", 0.1) * LOT_SCALE));
+    lim.max_orders_per_hour = get_int(s, "max_orders_per_hour", lim.max_orders_per_hour);
+    lim.min_order_time_sec  = get_int(s, "min_order_time_sec", lim.min_order_time_sec);
+    lim.max_spread_points   = get_num(s, "max_spread_slow_points", lim.max_spread_points);
+    return lim;
+}
+
+} // namespace hft

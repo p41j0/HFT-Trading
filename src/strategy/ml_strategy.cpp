@@ -1,0 +1,158 @@
+#include "hft/ml_strategy.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <utility>
+
+namespace hft {
+namespace {
+
+// Flat-JSON numeric lookup: "key":value (no nesting, numbers only).
+double json_num(const std::string& s, const std::string& key, double def) {
+    const std::string pat = "\"" + key + "\"";
+    const std::size_t p = s.find(pat);
+    if (p == std::string::npos) return def;
+    const std::size_t colon = s.find(':', p);
+    if (colon == std::string::npos) return def;
+    const std::size_t v = colon + 1;
+    const std::size_t e = std::min(s.find(',', v), s.find('}', v));
+    if (e == std::string::npos) return def;
+    return std::strtod(s.substr(v, e - v).c_str(), nullptr);
+}
+
+} // namespace
+
+// --- MlModel methods ----------------------------------------------------------
+
+MlModel MlModel::load_file(const std::string& path) {
+    MlModel m;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return m;
+    std::string s;
+    char buf[4096];
+    std::size_t total = 0;
+    for (;;) {
+        const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+        s.append(buf, n);
+        total += n;
+        if (n < sizeof(buf)) break;
+        if (total > (1u << 20)) break; // 1 MiB safety
+    }
+    std::fclose(f);
+
+    // weights: flat keys w0..w31 until a key is missing
+    for (int i = 0; i < 32; ++i) {
+        const std::string key = "w" + std::to_string(i);
+        const std::string pat = "\"" + key + "\"";
+        if (s.find(pat) == std::string::npos) break;
+        m.w.push_back(json_num(s, key, 0.0));
+    }
+    m.b         = json_num(s, "b", 0.0);
+    m.threshold = json_num(s, "threshold", 1.0);
+    return m;
+}
+
+// --- MlAlphaStrategy ---------------------------------------------------------
+
+MlAlphaStrategy::MlAlphaStrategy(std::uint32_t venue, const char* symbol,
+                                 std::int64_t point_px, const MlModel& model,
+                                 Lots lot_micro, std::size_t window)
+    : venue_(venue),
+      point_px_(point_px),
+      model_(model),
+      lot_micro_(lot_micro),
+      window_(window ? window : 32) {
+    std::strncpy(symbol_, symbol, sizeof(symbol_) - 1);
+    symbol_[sizeof(symbol_) - 1] = '\0';
+    ring_.assign(window_, 0);
+}
+
+void MlAlphaStrategy::on_tick(const TickData& tick) {
+    if (!symbol_eq(tick.symbol, symbol_)) return;
+    if (tick.venue_id != venue_) return;
+    ++ticks_seen_;
+
+    const Px mid = (tick.bid + tick.ask) / 2;
+    if (filled_ >= ring_.size()) {
+        sum_ -= ring_[head_];
+        ring_[head_] = mid;
+        sum_ += mid;
+        head_ = (head_ + 1) % ring_.size();
+    } else {
+        ring_[head_] = mid;
+        sum_ += mid;                  // BUGFIX: accumulate the rolling sum
+        head_ = (head_ + 1) % ring_.size();
+        ++filled_;
+    }
+    evaluate();
+}
+
+void MlAlphaStrategy::evaluate() {
+    if (!model_.valid() || filled_ < 2) return;
+
+    const std::size_t n = ring_.size();
+    const std::size_t last = (head_ + n - 1) % n; // newest mid
+    const Px mid = ring_[last];
+    const Px mean = filled_ >= 2 ? sum_ / static_cast<std::int64_t>(filled_) : mid;
+
+    // --- feature pipeline (real-time, doubles confined to ML space) ---
+    const auto at = [&](std::size_t back) -> Px {
+        if (filled_ <= back) return mid; // insufficient history: neutral
+        return ring_[(last + n - back) % n];
+    };
+    const double f0 = static_cast<double>(mid - mean) /
+                      static_cast<double>(point_px_);
+    const double f1 = static_cast<double>(mid - at(3)) /
+                      static_cast<double>(point_px_);
+    const double f2 = static_cast<double>(mid - at(7)) /
+                      static_cast<double>(point_px_);
+    const double f3 = static_cast<double>((at(0) - at(1)) > 0 ? 1 : 0);
+
+    last_features_ = {f0, f1, f2, f3};
+
+    // --- score: w·x + b (pad with 0 if the model expects more features) ---
+    double score = model_.b;
+    for (std::size_t i = 0; i < model_.w.size(); ++i)
+        score += model_.w[i] * (i < last_features_.size() ? last_features_[i] : 0.0);
+    last_score_ = score;
+
+    Signal sig{};
+    std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
+    sig.qty      = lot_micro_;
+    sig.venue_id = venue_;
+
+    if (score > model_.threshold) {
+        sig.side            = Side::Buy;
+        sig.reference_price = 0; // venue best quote at execution
+        sig.confidence      = std::min(1.0, score / (2.0 * model_.threshold));
+        pending_ = sig;
+    } else if (score < -model_.threshold) {
+        sig.side            = Side::Sell;
+        sig.reference_price = 0;
+        sig.confidence      = std::min(1.0, -score / (2.0 * model_.threshold));
+        pending_ = sig;
+    }
+}
+
+std::optional<Signal> MlAlphaStrategy::poll_signal() {
+    return std::exchange(pending_, std::nullopt);
+}
+
+// --- Online learning feedback ------------------------------------------------
+
+void MlAlphaStrategy::update_from_feedback(double realized_pnl, double predicted_return) {
+    if (last_features_.empty()) return;
+
+    // Prediction error: difference between realized PnL and predicted return scaled by threshold
+    // Scale predicted_return to PnL-equivalent: predicted_return * avg_position_value
+    // For simplicity, treat predicted_return as proxy for PnL direction/magnitude
+    double error = realized_pnl - (predicted_return * 1000.0); // scale factor
+
+    // Online gradient descent update
+    model_.update(last_features_, error, 1e-5, 1e-4);
+}
+
+} // namespace hft

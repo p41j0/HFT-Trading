@@ -1,0 +1,51 @@
+#pragma once
+// Pre-trade risk: Phase-1 MVP checks mirroring main.xml + plan risk limits.
+// Position math is exact (micro-lots); P&L accumulates in dollars.
+#include "strategy.hpp"
+
+#include <cstdint>
+#include <optional>
+
+namespace hft {
+
+struct RiskLimits {
+    double max_daily_loss       = 500.0; // account currency
+    Lots   max_position_micro   = 10;    // |net position| per symbol (0.1 lot = 10)
+    int    max_orders_per_hour  = 100;
+    int    min_order_time_sec   = 120;   // main.xml: MinOrderTimeSec
+    double max_spread_points    = 20.0;  // main.xml: MaxSpread (also checked in strategy)
+};
+
+struct Rejection {
+    enum class Reason { DailyLoss, PositionLimit, OrderRate, MinOrderTime };
+    Reason reason;
+    char   detail[64];
+};
+
+class RiskManager {
+public:
+    explicit RiskManager(RiskLimits limits);
+
+    // Returns true and records the acceptance when the order may proceed.
+    // Check order: daily loss -> position -> rate -> spacing.
+    bool validate(const Signal& sig, Lots net_position_micro, double realized_pnl,
+                  Nanos now);
+
+    const std::optional<Rejection>& last_rejection() const noexcept { return last_rejection_; }
+    std::uint64_t accepted() const noexcept { return accepted_; }
+    std::uint64_t rejected() const noexcept { return rejected_; }
+
+private:
+    RiskLimits               limits_;
+    std::optional<Rejection> last_rejection_;
+
+    std::uint64_t accepted_ = 0;
+    std::uint64_t rejected_ = 0;
+
+    // Rolling one-hour order-rate window.
+    std::uint64_t        orders_in_window_ = 0;
+    Nanos                window_start_ns_  = 0;
+    std::optional<Nanos> last_order_ns_;
+};
+
+} // namespace hft

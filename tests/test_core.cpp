@@ -1,0 +1,1067 @@
+// Minimal dependency-free test binary: hft_tests exits 0 when all checks pass.
+// Modules under test: TickBuffer, FixMarketDataParser (flat + hftfeed),
+// MomentumArbitrageStrategy, RiskManager, MarketFokGateway, FixCodec,
+// ProtoCodec, PositionKeeper, FixSeqTracker — all in EXACT fixed-point
+// (Px @ 1e-8, micro-lots @ 1e-2 lot).
+#include "hft/ctrader_session.hpp"
+#include "hft/config.hpp"
+#include "hft/execution.hpp"
+#include "hft/metrics.hpp"
+#include "hft/ml_strategy.hpp"
+#include "hft/online_learner.hpp"
+#include "hft/tick_writer.hpp"
+#include "hft/fix_order_session.hpp"
+#include "hft/fix_session.hpp"
+#include "hft/market_data.hpp"
+#include "hft/position.hpp"
+#include "hft/risk.hpp"
+#include "hft/scheduler.hpp"
+#include "hft/strategy.hpp"
+#include "hft/truefx_source.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace hft;
+
+static int failures = 0;
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+static TickData make_tick(std::uint32_t venue, Px bid, Px ask) {
+    TickData t{};
+    t.venue_id = venue;
+    std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+    t.bid           = bid;
+    t.ask           = ask;
+    t.receive_ts_ns = now_ns();
+    return t;
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0); // survive crashes: see how far we got
+
+    // 1. TickBuffer: FIFO ordering under capacity, drop when full.
+    {
+        TickBuffer buf(8);
+        for (int i = 0; i < 16; ++i) buf.push(make_tick(1, 100000000 + i, 100000000));
+        CHECK(buf.dropped() == 8);
+        for (int i = 0; i < 8; ++i) {
+            TickData out{};
+            CHECK(buf.pop(out));
+            CHECK(out.bid == 100000000 + i);
+        }
+        TickData extra{};
+        CHECK(!buf.pop(extra));
+    }
+
+    // 2. FIX parser (flat tags 55/132/133/134/135/60) — EXACT Px parse.
+    {
+        const char* msg =
+            "35=W\x01"
+            "55=EURUSD\x01"
+            "132=1.08450\x01"
+            "133=1.08455\x01"
+            "134=10\x01"
+            "135=20\x01"
+            "60=20261120-10:15:30.123\x01";
+        FixMarketDataParser parser;
+        const auto r = parser.parse(msg, std::strlen(msg), 7);
+        CHECK(r.ok);
+        CHECK(std::strcmp(r.tick.symbol, "EURUSD") == 0);
+        CHECK(r.tick.bid == 108450000); // 1.08450 EXACT (no strtod)
+        CHECK(r.tick.ask == 108455000);
+        CHECK(r.tick.bid_size == 10.0);
+        CHECK(r.tick.ask_size == 20.0);
+        CHECK(r.tick.exchange_ts_ns != 0);
+        CHECK(r.tick.venue_id == 7);
+    }
+
+    // 3. Strategy: fast venue leads up -> BUY signal on the slow venue.
+    //    Gap math in EXACT Px units (point 0.00001 = 1000).
+    {
+        MomentumArbitrageStrategy strat(1, 2, "EURUSD", 1000, 25, 20, 1);
+        strat.on_tick(make_tick(2, 108450000, 108455000)); // slow first
+        CHECK(!strat.poll_signal().has_value());
+        strat.on_tick(make_tick(1, 108450000, 108452000)); // fast aligned
+        CHECK(!strat.poll_signal().has_value());
+        strat.on_tick(make_tick(1, 108520000, 108522000)); // fast jumps ~68 pts
+        const auto sig = strat.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->side == Side::Buy);
+            CHECK(sig->venue_id == 2);
+            CHECK(sig->qty == 1); // 0.01 lot in micro-lots
+            CHECK(sig->reference_price == 108455000);
+        }
+    }
+
+    // 4. Risk: spacing, position cap, rate cap, daily loss (EXACT micro-lots).
+    {
+        RiskLimits lim;
+        lim.max_position_micro  = 10; // 0.1 lot
+        lim.max_orders_per_hour = 2;
+        lim.min_order_time_sec  = 120;
+        RiskManager risk(lim);
+
+        const auto buy = [](Lots micro) {
+            Signal s{};
+            std::strncpy(s.symbol, "EURUSD", sizeof(s.symbol) - 1);
+            s.venue_id = 2;
+            s.side     = Side::Buy;
+            s.qty      = micro;
+            return s;
+        };
+
+        const Nanos t0 = now_ns();
+        CHECK(risk.validate(buy(3), 0, 0.0, t0));         // accept #1
+        CHECK(!risk.validate(buy(3), 3, 0.0, t0));        // spacing (0s < 120s)
+        CHECK(risk.validate(buy(3), 3, 0.0,               // accept #2 (rate 2/2)
+                            t0 + 200LL * 1000000000LL));
+        CHECK(!risk.validate(buy(5), 6, 0.0,              // position cap 11 > 10
+                            t0 + 400LL * 1000000000LL));
+        CHECK(!risk.validate(buy(3), 6, 0.0,              // rate cap reached
+                            t0 + 400LL * 1000000000LL));
+        CHECK(!risk.validate(buy(3), 0, -600.0,           // daily loss -600 < -500
+                            t0 + 1000LL * 1000000000LL));
+        CHECK(risk.accepted() == 2);
+        CHECK(risk.rejected() == 4);
+    }
+
+    // 5. Execution stub: send + report round trip (Px / micro-lots).
+    {
+        MarketFokGateway gw;
+        OrderRequest o{};
+        std::strncpy(o.symbol, "EURUSD", sizeof(o.symbol) - 1);
+        o.side        = Side::Buy;
+        o.qty         = 1;          // 0.01 lot
+        o.limit_price = 108455000;
+        o.type        = OrderType::Market;
+        o.tif         = TimeInForce::FOK;
+        const auto id = gw.send_order(o);
+        CHECK(id != 0);
+        CHECK(gw.orders_sent() == 1);
+        const auto rep = gw.poll_report();
+        CHECK(rep.has_value());
+        if (rep) {
+            CHECK(rep->client_order_id == id);
+            CHECK(std::strcmp(rep->status, "FILLED") == 0);
+            CHECK(rep->filled_qty == 1);
+            CHECK(rep->avg_price == 108455000);
+        }
+        CHECK(!gw.poll_report().has_value());
+    }
+
+    // 6. hftfeed 35=W Top-of-Book repeating group — EXACT Px.
+    {
+        const char* msg =
+            "35=W\x01"
+            "262=3\x01"
+            "55=1013\x01"
+            "268=2\x01"
+            "269=0\x01"
+            "270=1.16428\x01"
+            "272=20260916\x01"
+            "273=09:30:00.074\x01"
+            "269=1\x01"
+            "270=1.16431\x01"
+            "272=20260916\x01"
+            "273=09:30:00.074\x01";
+        FixMarketDataParser parser;
+        const auto r = parser.parse(msg, std::strlen(msg), 1);
+        CHECK(r.ok);
+        CHECK(r.tick.bid == 116428000); // 1.16428 EXACT
+        CHECK(r.tick.ask == 116431000);
+        CHECK(r.tick.exchange_ts_ns != 0);
+        CHECK(r.tick.venue_id == 1);
+    }
+
+    // 7. FixCodec: frame encode, chunked stream reassembly, corrupt-frame drop.
+    {
+        const auto f1 = FixCodec::encode_frame(
+            "FIX.4.4", {"35=0", "34=1", "49=C1", "56=FixServer"});
+        CHECK(f1.size() > 10);
+        CHECK(f1.compare(0, 2, "8=") == 0);
+        CHECK(f1.back() == '\x01');
+        CHECK(f1.find("9=") != std::string::npos);
+        CHECK(f1.find("10=") != std::string::npos);
+
+        const auto f2 = FixCodec::encode_frame(
+            "FIX.4.4", {"35=A", "34=1", "49=C1", "56=FixServer", "98=0"});
+        const std::string both = f1 + f2;
+
+        FixCodec codec;
+        std::vector<std::string> out;
+        std::size_t got = 0;
+        for (std::size_t i = 0; i < both.size(); i += 7) // awkward 7-byte chunks
+            got += codec.extract_frames(both.data() + i,
+                                        std::min<std::size_t>(7, both.size() - i), out);
+        CHECK(got == 2);
+        CHECK(out.size() == 2);
+        if (out.size() == 2) {
+            CHECK(out[0] == f1);
+            CHECK(out[1] == f2);
+        }
+
+        std::string bad = f1;
+        bad[bad.size() - 4] = bad[bad.size() - 4] == '9' ? '0' : '9'; // corrupt chk digit
+        FixCodec            codec2;
+        out.clear();
+        codec2.extract_frames(bad.data(), bad.size(), out);
+        CHECK(out.empty());
+    }
+
+    // 8. ProtoCodec + cTrader framing: SpotEvent 1/100000 -> Px x1000 (EXACT).
+    {
+        std::string v;
+        ProtoCodec::put_varint(v, 300); // two-byte varint
+        std::size_t   pos = 0;
+        std::uint64_t out = 0;
+        CHECK(ProtoCodec::get_varint(v.data(), v.size(), pos, out));
+        CHECK(out == 300);
+
+        std::string payload;
+        ProtoCodec::put_i64(payload, 2, 999);             // ctidTraderAccountId
+        ProtoCodec::put_i64(payload, 3, 1);               // symbolId
+        ProtoCodec::put_i64(payload, 4, 116428);          // bid, 1/100000
+        ProtoCodec::put_i64(payload, 5, 116431);          // ask, 1/100000
+        ProtoCodec::put_i64(payload, 8, 1737398100074LL); // timestamp (Unix ms)
+
+        const std::string msg = proto_wrap(kProtoOASpotEvent, payload, "hft1");
+        ProtoUnwrapped uw;
+        CHECK(proto_unwrap(msg.data(), msg.size(), uw));
+        CHECK(uw.payload_type == kProtoOASpotEvent);
+        CHECK(uw.payload == payload);
+
+        std::string framed;
+        proto_frame(framed, msg);
+        CHECK(framed.size() == msg.size() + 4);
+        CHECK(static_cast<std::uint8_t>(framed[0]) == (msg.size() & 0xFF));
+        CHECK(static_cast<std::uint8_t>(framed[1]) == ((msg.size() >> 8) & 0xFF));
+
+        ProtoSpot sp;
+        CHECK(parse_spot_event(uw.payload.data(), uw.payload.size(), sp));
+        CHECK(sp.account_id == 999);
+        CHECK(sp.symbol_id == 1);
+        CHECK(sp.has_bid && sp.has_ask);
+        CHECK(sp.bid == 116428);
+        CHECK(sp.ask == 116431);
+        const Px bid_px = static_cast<Px>(sp.bid) * 1000; // session conversion
+        CHECK(bid_px == 116428000); // 1.16428 EXACT
+
+        std::string err;
+        ProtoCodec::put_str(err, 1, "CHART_ACCESS_DENIED");
+        std::string code;
+        CHECK(parse_error_res(err.data(), err.size(), code));
+        CHECK(code == "CHART_ACCESS_DENIED");
+    }
+
+    // 9. FIX 4.4 NewOrderSingle encoder (35=D) + cFIX conventions.
+    {
+        const auto fields =
+            build_new_order_single(5, "EURUSD", Side::Sell, 1 /*micro*/);
+        const auto has = [&fields](const char* v) {
+            return std::find(fields.begin(), fields.end(),
+                             std::string(v)) != fields.end();
+        };
+        const auto has_prefix = [&fields](const char* p) {
+            return std::any_of(fields.begin(), fields.end(),
+                               [p](const std::string& s) {
+                                   return s.rfind(p, 0) == 0;
+                               });
+        };
+        CHECK(has("35=D"));
+        CHECK(has("11=5"));
+        CHECK(has("21=1"));
+        CHECK(has("55=EURUSD"));
+        CHECK(has("54=2"));
+        CHECK(has_prefix("60=")); // TransactTime (required by cFIX)
+        CHECK(has("38=0.01"));    // generic FIX venue: lots from micro-lots
+        CHECK(has("40=1"));
+        CHECK(has("59=4"));       // TimeInForce: Fill or Kill
+
+        // cTrader FIX API: 38 in units (1 micro-lot = 1000), no 59, no 21, 721
+        const auto cf = build_new_order_single(6, "1", Side::Buy, 1, 101,
+                                               true, true, true);
+        const auto has_cf = [&cf](const char* v) {
+            return std::find(cf.begin(), cf.end(), std::string(v)) != cf.end();
+        };
+        CHECK(has_cf("55=1"));
+        CHECK(has_cf("54=1"));
+        CHECK(has_cf("38=1000")); // 1 micro-lot = 1000 units EXACT
+        CHECK(has_cf("721=101"));
+        CHECK(std::none_of(cf.begin(), cf.end(),
+                           [](const std::string& s) {
+                               return s.rfind("59=", 0) == 0;
+                           }));
+        CHECK(std::none_of(cf.begin(), cf.end(),
+                           [](const std::string& s) {
+                               return s.rfind("21=", 0) == 0;
+                           }));
+    }
+
+    // 10. FIX ExecutionReport (35=8) parser — CumQty -> micro-lots EXACT.
+    {
+        const auto frame = FixCodec::encode_frame("FIX.4.4", {
+            "35=8", "37=OID1", "11=77", "17=E1", "150=F", "39=2",
+            "14=1000", "6=1.08456", "151=0", "721=101", "58=ok"});
+        ExecutionReport rep{};
+        CHECK(parse_execution_report_44(frame, rep, /*volume_in_units=*/true));
+        CHECK(rep.client_order_id == 77);
+        CHECK(std::strcmp(rep.status, "FILLED") == 0);
+        CHECK(rep.filled_qty == 1); // 1000 units = 1 micro-lot EXACT
+        CHECK(rep.avg_price == 108456000);
+        CHECK(rep.position_id == 101);
+        CHECK(rep.cumulative);
+
+        const auto rej = FixCodec::encode_frame("FIX.4.4", {
+            "35=8", "11=78", "150=8", "39=8", "58=insufficient margin"});
+        ExecutionReport rep2{};
+        CHECK(parse_execution_report_44(rej, rep2, false));
+        CHECK(std::strcmp(rep2.status, "REJECTED") == 0);
+    }
+
+    // 11. cTrader ProtoOANewOrderReq encoder (2106): volume cents EXACT.
+    {
+        const std::string payload =
+            build_new_order_req(123456, 1, Side::Buy, 1 /*micro*/, "5");
+        std::uint64_t f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0;
+        std::string   f18;
+        std::size_t   pos = 0;
+        bool ok = true;
+        while (pos < payload.size() && ok) {
+            std::uint64_t key = 0;
+            ok = ProtoCodec::get_varint(payload.data(), payload.size(), pos, key);
+            if (!ok) break;
+            const std::uint32_t field = static_cast<std::uint32_t>(key >> 3);
+            const std::uint32_t wt    = static_cast<std::uint32_t>(key & 7);
+            if (wt == 0) {
+                std::uint64_t v = 0;
+                ok = ProtoCodec::get_varint(payload.data(), payload.size(), pos, v);
+                if (!ok) break;
+                if (field == 2) f2 = v;
+                else if (field == 3) f3 = v;
+                else if (field == 4) f4 = v;
+                else if (field == 5) f5 = v;
+                else if (field == 6) f6 = v;
+            } else if (wt == 2) {
+                std::uint64_t len = 0;
+                ok = ProtoCodec::get_varint(payload.data(), payload.size(), pos, len);
+                if (!ok) break;
+                if (pos + len > payload.size()) { ok = false; break; }
+                if (field == 18)
+                    f18.assign(payload.data() + pos, static_cast<std::size_t>(len));
+                pos += static_cast<std::size_t>(len);
+            } else {
+                ok = false;
+            }
+        }
+        CHECK(ok);
+        CHECK(f2 == 123456);  // ctidTraderAccountId
+        CHECK(f3 == 1);       // symbolId
+        CHECK(f4 == 1);       // ORDER_TYPE_MARKET
+        CHECK(f5 == 1);       // TRADE_SIDE_BUY
+        CHECK(f6 == 100000);  // 1 micro-lot = 1000 units = 100000 cents EXACT
+        CHECK(f18 == "5");    // clientOrderId echo
+    }
+
+    // 12. ProtoOAExecutionEvent parser (2126): deal cents -> micro-lots EXACT.
+    {
+        std::string order;
+        ProtoCodec::put_i64(order, 1, 12345);      // orderId
+        ProtoCodec::put_double(order, 7, 1.08455); // executionPrice (wire double)
+        ProtoCodec::put_i64(order, 8, 100000);     // executedVolume (cents)
+        ProtoCodec::put_str(order, 17, "7");       // clientOrderId
+        std::string deal;
+        ProtoCodec::put_i64(deal, 3, 42);          // positionId
+        ProtoCodec::put_i64(deal, 5, 100000);      // filledVolume (cents)
+        ProtoCodec::put_double(deal, 10, 1.08455);
+        std::string payload;
+        ProtoCodec::put_i64(payload, 3, 3);        // ORDER_FILLED
+        ProtoCodec::put_bytes(payload, 5, order);
+        ProtoCodec::put_bytes(payload, 6, deal);
+
+        ProtoExecution ex;
+        CHECK(parse_execution_event(payload.data(), payload.size(), ex));
+        CHECK(ex.execution_type == 3);
+        CHECK(ex.order_id == 12345);
+        CHECK(ex.position_id == 42);
+        CHECK(ex.client_order_id == 7);
+        CHECK(ex.price > 1.08454 && ex.price < 1.08456);
+        CHECK(ex.filled_micro == 1); // 100000 cents = 1 micro-lot EXACT
+    }
+
+    // 13. PositionKeeper: EXACT fixed-point fills/P&L; cum vs incremental.
+    {
+        PositionKeeper keeper(100000.0);
+
+        // entry fill (stub-style terminal fill) — entry price from the FILL
+        keeper.register_order(1, false, Side::Buy, 1, 108455000);
+        ExecutionReport f{};
+        f.client_order_id = 1;
+        std::strcpy(f.status, "FILLED");
+        f.filled_qty = 1;
+        f.avg_price  = 108456000;
+        keeper.on_report(f);
+        CHECK(keeper.open());
+        CHECK(keeper.side() == Side::Buy);
+        CHECK(keeper.net_lots() == 1);
+        CHECK(keeper.avg_entry() == 108456000);
+        CHECK(keeper.realized_pnl() == 0.0);
+        CHECK(keeper.fills() == 1);
+        CHECK(!keeper.busy(now_ns())); // terminal fill clears pending
+
+        // exit fill books P&L: diff 4 px-units (0.00004) * 1 micro * 1e-5
+        // = (1.08460 - 1.08456) * 0.01 lot * 100000 = $0.04 EXACTLY
+        keeper.register_order(2, true, Side::Sell, 1, 108460000);
+        ExecutionReport x{};
+        x.client_order_id = 2;
+        std::strcpy(x.status, "FILLED");
+        x.filled_qty = 1;
+        x.avg_price  = 108460000;
+        keeper.on_report(x);
+        CHECK(!keeper.open());
+        CHECK(keeper.net_lots() == 0);
+        CHECK(keeper.realized_pnl() > 0.039 && keeper.realized_pnl() < 0.041);
+
+        // rejected entry leaves the position flat and clears pending
+        keeper.register_order(3, false, Side::Buy, 1, 100000000);
+        ExecutionReport rj{};
+        rj.client_order_id = 3;
+        std::strcpy(rj.status, "REJECTED");
+        keeper.on_report(rj);
+        CHECK(!keeper.open());
+        CHECK(keeper.rejects() == 1);
+        CHECK(!keeper.busy(now_ns()));
+
+        // FIX-style cumulative partials: partial 150=F (39=1) then final 39=2
+        keeper.register_order(4, false, Side::Buy, 5, 108450000);
+        ExecutionReport c1{};
+        c1.client_order_id = 4;
+        std::strcpy(c1.status, "PARTIAL_FILL"); // FIX: 150=F, 39=1
+        c1.filled_qty = 2;
+        c1.cumulative = true;
+        keeper.on_report(c1);
+        CHECK(keeper.net_lots() == 2);
+        ExecutionReport c2{};
+        c2.client_order_id = 4;
+        std::strcpy(c2.status, "FILLED"); // FIX: OrdStatus 39=2 (Filled)
+        c2.filled_qty = 5;
+        c2.cumulative = true;
+        keeper.on_report(c2);
+        CHECK(keeper.net_lots() == 5);
+        CHECK(!keeper.busy(now_ns())); // terminal: OrdStatus 2 / cum >= lots
+
+        // cTrader-style incremental partials keep the order pending
+        keeper.register_order(5, true, Side::Sell, 5, 108450000);
+        ExecutionReport p1{};
+        p1.client_order_id = 5;
+        std::strcpy(p1.status, "PARTIAL_FILL");
+        p1.filled_qty = 2;
+        keeper.on_report(p1);
+        CHECK(keeper.net_lots() == 3); // 5 - 2 = 3 EXACTLY (float failed this!)
+        CHECK(keeper.busy(now_ns())); // partial keeps pending
+        ExecutionReport p2{};
+        p2.client_order_id = 5;
+        std::strcpy(p2.status, "PARTIAL_FILL");
+        p2.filled_qty = 2;
+        keeper.on_report(p2);
+        CHECK(keeper.net_lots() == 1); // EXACT
+        ExecutionReport p3{};
+        p3.client_order_id = 5;
+        std::strcpy(p3.status, "FILLED"); // terminal, no extra volume
+        keeper.on_report(p3);
+        CHECK(!keeper.busy(now_ns()));
+        CHECK(keeper.net_lots() == 1);
+        CHECK(keeper.fills() == 6);
+        CHECK(keeper.realized_pnl() > 0.039 && keeper.realized_pnl() < 0.041);
+    }
+
+    // 14. FixSeqTracker: in-order, gap (+range), duplicates, reset.
+    {
+        FixSeqTracker t;
+        CHECK(t.on_seq(1) == SeqEvent::Ok);
+        CHECK(t.on_seq(2) == SeqEvent::Ok);
+        CHECK(t.on_seq(3) == SeqEvent::Ok);
+        CHECK(t.expected() == 4);
+
+        // jump to 5: gap 4..4
+        CHECK(t.on_seq(5) == SeqEvent::Gap);
+        CHECK(t.gap_from() == 4);
+        CHECK(t.gap_to() == 4);
+        CHECK(t.expected() == 6);
+
+        // retransmission of 4 arrives late -> duplicate (dropped)
+        CHECK(t.on_seq(4) == SeqEvent::Duplicate);
+        CHECK(t.on_seq(5) == SeqEvent::Duplicate);
+
+        // live continues from 6
+        CHECK(t.on_seq(6) == SeqEvent::Ok);
+        CHECK(t.expected() == 7);
+
+        // logon reset (141=Y)
+        t.reset(1);
+        CHECK(t.on_seq(1) == SeqEvent::Ok);
+        CHECK(t.expected() == 2);
+    }
+
+    // 15. Fixed-point exactness — the whole reason for Px/Lots:
+    //     doubles fail these (0.05-0.02 != 0.03, 1.08460-1.08455 != 0.00005).
+    {
+        const Lots a = 5, b = 2;
+        CHECK(a - b == 3); // 0.05 - 0.02 = 0.03 lots EXACTLY
+
+        const Px p1 = parse_px("1.08455");
+        const Px p2 = parse_px("1.08460");
+        CHECK(p1 == 108455000);
+        CHECK(p2 == 108460000);
+        CHECK(p2 - p1 == 5000); // 0.00005 = 5000 px-units EXACTLY
+
+        // round-trip through the wire string formats
+        CHECK(parse_px(px_to_string(p1)) == p1);
+        CHECK(px_to_string(p1) == "1.08455");
+        CHECK(px_to_string(100000000) == "1");
+        CHECK(lots_to_string(1) == "0.01");
+        CHECK(lots_to_string(100) == "1.00");
+
+        // parse precision beyond double (1.084551 exact at 1e-8)
+        CHECK(parse_px("1.08455123") == 108455123);
+    }
+
+    // 16. TrueFX CSV adapter — EXACT Px from BigFigure+Pip concatenation
+    //     (line captured LIVE from webrates.truefx.com, 2026-11-20).
+    {
+        const std::string line =
+            "EUR/USD,1795126401094,1.09,674,1.09,710,1.09671,1.09720,1.09696";
+        std::string sym;
+        Px bid = 0, ask = 0;
+        Nanos ts = 0;
+        CHECK(parse_truefx_csv(line, sym, bid, ask, ts));
+        CHECK(sym == "EUR/USD");
+        CHECK(bid == 109674000); // "1.09"+"674" -> 1.09674 EXACT
+        CHECK(ask == 109710000); // "1.09"+"710" -> 1.09710 EXACT
+        CHECK(ts == 1795126401094LL); // Unix ms
+
+        // non-rates lines (auth errors, empty) are rejected
+        std::string s2;
+        Px b2 = 0, a2 = 0;
+        Nanos t2 = 0;
+        CHECK(!parse_truefx_csv("not authorized", s2, b2, a2, t2));
+        CHECK(!parse_truefx_csv("", s2, b2, a2, t2));
+        CHECK(!parse_truefx_csv("EUR/USD,1795126401094", s2, b2, a2, t2)); // short
+    }
+
+    // 17. StrategyScheduler: route-by-symbol + priority round-robin.
+    {
+        StrategyScheduler sched;
+        MomentumArbitrageStrategy s1(1, 2, "EURUSD", 1000, 25, 20, 1);
+        MomentumArbitrageStrategy s2(1, 2, "GBPUSD", 1000, 25, 20, 1);
+        MomentumArbitrageStrategy s3(1, 2, "USDJPY", 1000, 25, 20, 1);
+        sched.add("EURUSD", &s1, 1);
+        sched.add("GBPUSD", &s2, 0); // higher priority (lower number)
+        sched.add("USDJPY", &s3, 1);
+        CHECK(sched.size() == 3);
+
+        // routing: exact per-symbol dispatch
+        TickData t{};
+        std::strncpy(t.symbol, "GBPUSD", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == &s2);
+        std::strncpy(t.symbol, "USDJPY", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == &s3);
+        std::strncpy(t.symbol, "AUDCAD", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == nullptr); // unknown symbol
+
+        // drain order: priority tier first (GBPUSD), then round-robin
+        // between EURUSD/USDJPY (same tier 1)
+        std::vector<std::string> order;
+        sched.for_each_engine([&](IStrategy& s) {
+            for (const auto& e : {&s1, &s2, &s3})
+                if (&s == e) order.push_back(e == &s1 ? "EURUSD"
+                                           : e == &s2 ? "GBPUSD" : "USDJPY");
+        });
+        CHECK(order.size() == 3);
+        if (order.size() == 3) {
+            CHECK(order[0] == "GBPUSD"); // priority 0 first
+            // tier 1 alternates each pass
+            CHECK((order[1] == "EURUSD" && order[2] == "USDJPY"));
+        }
+        std::vector<std::string> order2;
+        sched.for_each_engine([&](IStrategy& s) {
+            if (&s == &s1) order2.push_back("EURUSD");
+            if (&s == &s2) order2.push_back("GBPUSD");
+            if (&s == &s3) order2.push_back("USDJPY");
+        });
+        if (order2.size() == 3) {
+            CHECK(order2[0] == "GBPUSD");
+            // round-robin: tier-1 start advanced -> USDJPY before EURUSD
+            CHECK(order2[1] == "USDJPY");
+            CHECK(order2[2] == "EURUSD");
+        }
+    }
+
+    // 18. split_list config parsing (multi-symbol CSV).
+    {
+        auto l = split_list("EURUSD,GBPUSD, USDJPY");
+        CHECK(l.size() == 3);
+        CHECK(l[0] == "EURUSD");
+        CHECK(l[1] == "GBPUSD");
+        CHECK(l[2] == "USDJPY");
+        auto single = split_list("EURUSD");
+        CHECK(single.size() == 1 && single[0] == "EURUSD");
+        auto spaced = split_list(" A , B ");
+        CHECK(spaced.size() == 2 && spaced[0] == "A" && spaced[1] == "B");
+        auto empty = split_list("");
+        CHECK(empty.empty());
+    }
+
+    // 19. MetricsSnap -> Prometheus text body (build_metrics_body).
+    {
+        MetricsSnap snap;
+        snap.ticks_popped.store(123);
+        snap.orders_sent.store(4);
+        snap.sym_active[0].store(1);
+        snap.sym_net_lots[0].store(-1);  // -0.01 lot
+        snap.sym_realized_cents[0].store(3);
+        const std::string* names = new std::string("EURUSD");
+
+        MetricsServer server(snap, "127.0.0.1", 0, names, 1); // port 0: bind ok
+        const auto body = server.build_metrics_body();
+        CHECK(body.find("hft_ticks_popped_total 123") != std::string::npos);
+        CHECK(body.find("hft_orders_total 4") != std::string::npos);
+        CHECK(body.find("hft_pos_net_lots_micro{symbol=\"EURUSD\"} -1") !=
+              std::string::npos);
+        CHECK(body.find("hft_realized_cents{symbol=\"EURUSD\"} 3") !=
+              std::string::npos);
+        delete names;
+    }
+
+    // 20. TickWriter: binary format round-trip (header + 64-byte records).
+    {
+        std::string path;
+        {
+            TickWriter w(".");
+            path = w.path(); // auto-named ticks_<stamp>.tfx
+
+            TickData t1{};            t1.venue_id = 2;
+            std::strncpy(t1.symbol, "EURUSD", sizeof(t1.symbol) - 1);
+            t1.receive_ts_ns  = 111;
+            t1.exchange_ts_ns = 100;
+            t1.bid            = 108455000;
+            t1.ask            = 108457000;
+            t1.bid_size       = 5.0;
+            t1.ask_size       = 7.0;
+            w.write(t1);
+            w.write(t1);
+            w.flush();
+        }
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (f == nullptr) {
+            std::printf("tick file open failed (cwd=?): %s\n", path.c_str());
+            // fall back to scanning any ticks_*.tfx written
+        }
+        CHECK(f != nullptr);
+        if (f) {
+            char magic[4] = {};
+            std::fread(magic, 1, 4, f);
+            CHECK(std::memcmp(magic, "TFW1", 4) == 0);
+            std::fseek(f, 0, SEEK_END);
+            const long size = std::ftell(f);
+            CHECK(size == 16 + 2 * 64); // header + 2 records
+            std::fseek(f, 16, SEEK_SET);
+            char rec[64] = {};
+            CHECK(std::fread(rec, 1, 64, f) == 64);
+            std::uint64_t recv_ns = 0, exch_ns = 0;
+            std::uint32_t venue = 0;
+            std::memcpy(&recv_ns, rec, 8);
+            std::memcpy(&exch_ns, rec + 8, 8);
+            std::memcpy(&venue, rec + 16, 4);
+            std::int64_t bid = 0;
+            std::memcpy(&bid, rec + 32, 8); // 16 hdr + 4 venue + 12 symbol
+            CHECK(recv_ns == 111);
+            CHECK(exch_ns == 100);
+            CHECK(venue == 2);
+            CHECK(bid == 108455000);
+            std::fclose(f);
+        }
+        std::remove(path.c_str());
+    }
+
+    // 21. MeanReversionStrategy: rolling-mean deviation, both directions.
+    {
+        MeanReversionStrategy mr(2, "EURUSD", 1000, 30 /*dev pts*/, 1, 5 /*window*/);
+        const Px base = 108455000;
+        // warm the window at the base price
+        for (int i = 0; i < 5; ++i) mr.on_tick(make_tick(2, base, base + 1000));
+        CHECK(!mr.poll_signal().has_value());
+        // drop 40 points below the mean -> BUY signal
+        mr.on_tick(make_tick(2, base - 40000, base - 40000 + 1000));
+        auto sig = mr.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) CHECK(sig->side == Side::Buy);
+        // spike 40 points above the mean -> SELL signal
+        mr.on_tick(make_tick(2, base + 40000, base + 40000 + 1000));
+        sig = mr.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) CHECK(sig->side == Side::Sell);
+        // inside the deviation band -> no signal
+        mr.on_tick(make_tick(2, base, base + 1000));
+        CHECK(!mr.poll_signal().has_value());
+    }
+
+    // 22. Per-symbol config overrides ("<SYM>.<field>" keys).
+    {
+        // write a tiny temp config with per-symbol overrides
+        const char* path = "cfg_override_test.json";
+        std::FILE* f = std::fopen(path, "w");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs("{\"symbols\":\"EURUSD,GBPUSD\","
+                       "\"EURUSD.min_gap_points\":30,"
+                       "\"GBPUSD.strategy\":\"meanrev\","
+                       "\"GBPUSD.entry_dev_points\":40}", f);
+            std::fclose(f);
+        }
+        const AppConfig cfg = load_app_config(path);
+        CHECK(cfg.symbols == "EURUSD,GBPUSD");
+        CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
+        CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
+        CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
+        CHECK(lookup_str(cfg.raw, "EURUSD.strategy", "momentum") == "momentum");
+        std::remove(path);
+    }
+
+
+    // 23. Scheduler route_all: two engines share one symbol (A/B).
+    {
+        StrategyScheduler sched;
+        MomentumArbitrageStrategy a(1, 2, "EURUSD", 1000, 25, 20, 1);
+        MeanReversionStrategy     b(2, "EURUSD", 1000, 30, 1, 5);
+        sched.add("EURUSD", &a, 0);
+        sched.add("EURUSD", &b, 0);
+        CHECK(sched.size() == 2);
+        TickData t{};
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        const auto all = sched.route_all(t);
+        CHECK(all.size() == 2);
+        CHECK((all[0] == &a && all[1] == &b) || (all[0] == &b && all[1] == &a));
+        // dev_metric: momentum = gap points, meanrev = deviation points
+        a.on_tick(make_tick(1, 108500000, 108500000));
+        a.on_tick(make_tick(2, 108450000, 108450000));
+        CHECK(a.dev_metric() > 25.0); // gap ~50 pts
+    }
+
+    // 24. Meanrev exit-at-mean via dev_metric: |dev| <= exit_dev.
+    {
+        MeanReversionStrategy mr(2, "EURUSD", 1000, 30, 1, 5);
+        const Px base = 108455000;
+        for (int i = 0; i < 5; ++i) mr.on_tick(make_tick(2, base, base + 1000));
+        CHECK(std::fabs(mr.dev_metric()) <= 1.0); // at mean
+        mr.on_tick(make_tick(2, base - 40000, base - 40000 + 1000));
+        CHECK(mr.dev_metric() <= -30.0); // far below: exit_now false (|dev| > 5)
+    }
+
+
+    // 25. MlModel load + MlAlphaStrategy scoring (baseline meanrev prior).
+    {
+        const MlModel m = MlModel::load_file("models/eurusd_linear.json");
+        CHECK(m.valid());
+        CHECK(m.w.size() == 4);
+        CHECK(m.threshold == 1.0);
+
+        MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);
+        const Px base = 108455000;
+        // warm window at base
+        for (int i = 0; i < 10; ++i) ml.on_tick(make_tick(2, base, base + 1000));
+        // drop 50 points below the mean with w0=-1 (meanrev prior): BUY
+        ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+        auto sig = ml.poll_signal();
+        CHECK(sig.has_value());
+        const double sc = ml.last_score();
+        CHECK(sc > 0.0); // meanrev prior: drop -> positive score -> BUY
+        if (sig) CHECK(sig->side == Side::Buy);
+        CHECK(!ml.poll_signal().has_value());
+    }
+
+    // 26. EngineMetrics: atomic counter updates (realized_pnl, entries, fills, rejects, closes)
+    {
+        EngineMetrics metrics;
+
+        // Test initial state
+        CHECK(metrics.realized_pnl.load() == 0.0);
+        CHECK(metrics.entries.load() == 0);
+        CHECK(metrics.fills.load() == 0);
+        CHECK(metrics.rejects.load() == 0);
+        CHECK(metrics.closes.load() == 0);
+
+        // Test on_fill: updates realized_pnl, entries, fills
+        metrics.on_fill(100.5);
+        CHECK(metrics.realized_pnl.load() == 100.5);
+        CHECK(metrics.entries.load() == 1);
+        CHECK(metrics.fills.load() == 1);
+
+        // Test second fill
+        metrics.on_fill(-50.25);
+        CHECK(metrics.realized_pnl.load() == 50.25);
+        CHECK(metrics.entries.load() == 2);
+        CHECK(metrics.fills.load() == 2);
+
+        // Test on_close: updates realized_pnl and closes
+        metrics.on_close(25.0);
+        CHECK(metrics.realized_pnl.load() == 75.25);
+        CHECK(metrics.closes.load() == 1);
+
+        // Test on_close without promoted flag
+        metrics.on_close(10.0);
+        CHECK(metrics.realized_pnl.load() == 85.25);
+        CHECK(metrics.closes.load() == 2);
+
+        // Test on_close with promoted=true should not update equity_peak
+        metrics.on_close(5.0, true);
+        CHECK(metrics.realized_pnl.load() == 90.25);
+        CHECK(metrics.equity_peak.load() == 75.25); // unchanged from non-promoted close
+
+        // Test on_reject
+        metrics.on_reject();
+        metrics.on_reject();
+        CHECK(metrics.rejects.load() == 2);
+
+        // Test sharpe proxy
+        metrics.realized_pnl.store(1000.0);
+        CHECK(metrics.sharpe() == 1.0); // 1000/1000 = 1.0 proxy
+    }
+
+    // 27. OnlineLearner: gradient descent update and atomic updates
+    {
+        // Create a simple model with 4 weights (matching test 25)
+        MlModel model;
+        model.w = {1.0, -1.0, 0.5, 0.5};
+        model.b = 0.0;
+        model.threshold = 1.0;
+
+        OnlineLearner learner(1e-5, 1e-4);
+        MetricsSnap snap;  // Track ML online learning metrics
+
+        // Test initial state: no updates available
+        CHECK(!learner.has_updates());
+        CHECK(snap.ml_online_updates_pending.load() == 0);
+
+        // Test update with positive prediction error (actual > predicted)
+        // prediction_error = 1.0, features = {0.5, -0.5, 0.1, 1.0}
+        std::vector<double> features = {0.5, -0.5, 0.1, 1.0};
+        learner.update(model, 1.0, features);
+
+        // After update, has_updates should be true
+        CHECK(learner.has_updates());
+
+        // Consume updates and verify weights changed
+        MlModel updated = learner.consume_updates();
+        // Reset pending flag after consuming updates
+        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
+        CHECK(updated.w.size() == 4);
+        // w[0] = 1.0 - 1e-5 * (2 * 1.0 * 0.5 + 1e-4 * 1.0) = 1.0 - 1e-5 * 1.0001 ≈ 0.99999
+        CHECK(updated.w[0] < 1.0); // weight decreased due to gradient descent
+        CHECK(updated.w[1] > -1.0); // w[1] increased (less negative)
+        CHECK(learner.has_updates() == false); // consumed, should be false now
+
+        // Test second update with negative prediction error
+        learner.update(model, -0.5, features);
+        CHECK(learner.has_updates());
+        updated = learner.consume_updates();
+        // Reset pending flag after consuming updates
+        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
+        // Bias update: b -= lr * 2 * error = 0 - 1e-5 * 2 * (-0.5) = 0.00001
+        CHECK(updated.b > 0.0);
+    }
+
+    // 28. OnlineLearner: save functionality
+    {
+        MlModel model;
+        model.w = {0.5, -0.3, 0.8, 0.2};
+        model.b = 0.1;
+        model.threshold = 1.0;
+
+        OnlineLearner learner(1e-5, 1e-4);
+        MetricsSnap snap;  // Track ML online learning metrics
+
+        // Update model
+        std::vector<double> features = {1.0, 0.5, -0.5, 0.25};
+        learner.update(model, 0.5, features);
+
+        // Save to file
+        MlModel updated = learner.consume_updates();
+        // Reset pending flag after consuming updates
+        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
+        bool saved = learner.save("test_model_save.json", updated);
+        CHECK(saved);
+
+        // Verify file was created by loading it back
+        MlModel loaded = MlModel::load_file("test_model_save.json");
+        CHECK(loaded.valid());
+        CHECK(loaded.w.size() == 4);
+        CHECK(loaded.b != 0.0 || loaded.w != model.w); // weights changed
+
+        // Cleanup
+        std::remove("test_model_save.json");
+    }
+
+    // 29. AutoPromoter: promotion logic based on PnL and win rates
+    {
+        AutoPromoter promoter(100, 0.0); // default min_pnl_threshold
+
+        // Create two mock engines
+        EngineMetrics metrics_a, metrics_b;
+        std::map<std::string, EngineMetrics*> engine_map;
+
+        // Register engines
+        promoter.register_engine("EngineA", &metrics_a);
+        promoter.register_engine("EngineB", &metrics_b);
+
+        // Build engine_pnls and win_rates maps
+        std::map<std::string, double> engine_pnls;
+        std::map<std::string, double> win_rates;
+
+        // Add 60 PnL samples to EngineA (winning: avg 100.0)
+        for (int i = 0; i < 60; ++i) {
+            engine_pnls["EngineA"] = 100.0;
+            win_rates["EngineA"] = 0.75;
+            auto result = promoter.step("EURUSD", engine_pnls, win_rates);
+            // No promotion until we have enough history
+        }
+
+        // Add 60 PnL samples to EngineB (losing: avg -50.0)
+        for (int i = 0; i < 60; ++i) {
+            engine_pnls["EngineB"] = -50.0;
+            win_rates["EngineB"] = 0.40;
+            auto result = promoter.step("EURUSD", engine_pnls, win_rates);
+        }
+
+        // Now EngineA should be promoted (best PnL > 0 threshold)
+        auto promo_result = promoter.step("EURUSD", engine_pnls, win_rates);
+        CHECK(promo_result.promoted);
+        CHECK(promo_result.winner == "EngineA");
+        CHECK(promo_result.loser == "EngineB");
+        CHECK(promo_result.win_rate == 0.75);
+
+        // Test current_best
+        std::string best = promoter.current_best("EURUSD");
+        CHECK(best == "EngineA");
+    }
+
+    // 30. AutoPromoter: reset and low-data scenarios
+    {
+        AutoPromoter promoter(100, 0.0);
+
+        EngineMetrics metrics_a;
+        promoter.register_engine("EngineA", &metrics_a);
+
+        std::map<std::string, double> engine_pnls;
+        std::map<std::string, double> win_rates;
+
+        // Add only 5 samples (below window_size/2 = 50, no promotion expected)
+        for (int i = 0; i < 5; ++i) {
+            engine_pnls["EngineA"] = 1000.0; // very high PnL
+            win_rates["EngineA"] = 1.0;
+            auto result = promoter.step("EURUSD", engine_pnls, win_rates);
+        }
+
+        // Should not promote due to insufficient history
+        auto result = promoter.step("EURUSD", engine_pnls, win_rates);
+        CHECK(!result.promoted);
+
+        // Test reset clears history
+        promoter.reset();
+        std::string best = promoter.current_best("EURUSD");
+        CHECK(best.empty()); // no data after reset
+    }
+
+    // 31. AutoPromoter: zero threshold promotion
+    {
+        AutoPromoter promoter(50, 0.0); // min_pnl_threshold = 0
+
+        EngineMetrics metrics_a, metrics_b;
+        promoter.register_engine("Winning", &metrics_a);
+        promoter.register_engine("Losing", &metrics_b);
+
+        std::map<std::string, double> engine_pnls;
+        std::map<std::string, double> win_rates;
+
+        // Build history: Winning engine has positive avg PnL
+        for (int i = 0; i < 51; ++i) {
+            engine_pnls["Winning"] = 10.0;
+            engine_pnls["Losing"] = -100.0;
+            win_rates["Winning"] = 0.9;
+            win_rates["Losing"] = 0.1;
+        }
+
+        auto result = promoter.step("GBPUSD", engine_pnls, win_rates);
+        CHECK(result.promoted);
+        CHECK(result.winner == "Winning");
+        CHECK(result.winner == "Winning");
+    }
+
+    // 32. ModelCheckpoint: periodic checkpoint timing
+    {
+        ModelCheckpoint checkpoint("./", std::chrono::seconds(1));
+
+        MlModel model;
+        model.w = {1.0, 2.0, 3.0};
+        model.b = 0.5;
+        model.threshold = 1.0;
+
+        // First call should save immediately (timer just started)
+        bool saved = checkpoint.maybe_checkpoint(model, "test_checkpoint");
+        CHECK(saved);
+
+        // Immediately after, should not save (interval not elapsed)
+        saved = checkpoint.maybe_checkpoint(model, "test_checkpoint");
+        CHECK(!saved);
+
+        // Reset timer and try again
+        checkpoint.reset_timer();
+        saved = checkpoint.maybe_checkpoint(model, "test_checkpoint");
+        CHECK(saved);
+
+        // Cleanup
+        std::remove("test_checkpoint.json");
+    }
+
+    // 33. ModelCheckpoint: immediate save and reset_timer
+    {
+        ModelCheckpoint checkpoint("./", std::chrono::seconds(60)); // long interval
+
+        MlModel model;
+        model.w = {0.25, 0.5, 0.75};
+        model.b = 0.125;
+        model.threshold = 0.5;
+
+        // save_now should work regardless of timer
+        bool saved = checkpoint.save_now(model, "immediate_test");
+        CHECK(saved);
+
+        // Verify file exists and loads correctly
+        MlModel loaded = MlModel::load_file("immediate_test.json");
+        CHECK(loaded.valid());
+        CHECK(loaded.w.size() == 3);
+
+        // Reset timer
+        checkpoint.reset_timer();
+
+        // Cleanup
+        std::remove("immediate_test.json");
+    }
+
+    if (failures == 0) {
+        std::printf("ALL TESTS PASSED\n");
+        return 0;
+    }
+    std::printf("%d FAILURE(S)\n", failures);
+    return 1;
+}
