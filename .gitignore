@@ -33,3 +33,4 @@ live_ab_run*.log
 
 # Linux build dir (WSL trial)
 build_linux/
+*.bak
