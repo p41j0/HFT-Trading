@@ -165,6 +165,8 @@ AppConfig load_app_config(const std::string& path) {
     cfg.close_after_sec   = get_int(s, "close_after_sec", cfg.close_after_sec);
     cfg.startup_cooldown_sec = get_int(s, "startup_cooldown_sec",
                                        cfg.startup_cooldown_sec);
+    cfg.cfix_discover = get_int(s, "cfix_discover", 0) != 0;
+    cfg.cfix_chunk    = get_int(s, "cfix_chunk", 100);
     cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
     return cfg;
 }

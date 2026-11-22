@@ -404,11 +404,22 @@ int main(int argc, char** argv) {
         sc.sender_sub_id   = "QUOTE";
         sc.username        = cfg.cfix_username;
         sc.md_update_type_incremental = true;
+        sc.md_chunk_size              = cfg.cfix_chunk;
         if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) sc.password = pw;
-        for (std::size_t i = 0; i < symbol_names.size(); ++i)
-            sc.symbols.emplace_back(
-                i < cfix_ids.size() ? cfix_ids[i] : cfix_ids.back(),
-                symbol_names[i]);
+        if (cfg.cfix_discover) {
+            // symbol-id discovery: subscribe EVERY candidate id with a
+            // provisional name "F<id>" — the tick log then reveals which id
+            // quotes the instrument we are looking for (match by price range)
+            for (const auto& key : cfix_ids)
+                sc.symbols.emplace_back(key, "F" + key);
+            std::printf("cfix DISCOVERY: %zu candidate ids subscribed\n",
+                        sc.symbols.size());
+        } else {
+            for (std::size_t i = 0; i < symbol_names.size(); ++i)
+                sc.symbols.emplace_back(
+                    i < cfix_ids.size() ? cfix_ids[i] : cfix_ids.back(),
+                    symbol_names[i]);
+        }
         cfix_quote_session = std::make_unique<FixMarketDataSession>(sc, venue_id);
         sources.push_back(std::make_unique<SessionView>(cfix_quote_session.get()));
     };
@@ -1054,7 +1065,7 @@ int main(int argc, char** argv) {
                 if (exit_now) {
                     // close EVERY open ticket (stacked pairs = several
                     // positions per engine on hedging accounts)
-                    close_all_positions(eng, "combined exit");
+                    close_all_positions(eng, eng->exit_mode.c_str());
                 }
             }
 

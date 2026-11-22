@@ -271,25 +271,38 @@ void FixMarketDataSession::connect_and_logon() {
 }
 
 void FixMarketDataSession::subscribe() {
-    auto f = header("V");
-    f.push_back("262=" + std::to_string(++md_req_seq_)); // MDReqID (echoed in 35=W)
-    f.push_back("263=1");                                // subscribe snapshot+updates
-    f.push_back("264=1");                                // MarketDepth=1: Top of Book L1
-    if (cfg_.md_update_type_incremental)
-        f.push_back("265=1");                            // cFIX: incremental only
-    f.push_back("267=2");                                // NoMDEntryTypes
-    f.push_back("269=0");                                // bid
-    f.push_back("269=1");                                // ask
-    // NoRelatedSym + repeated 55= wire keys (multi-symbol)
-    const bool multi = !cfg_.symbols.empty();
-    f.push_back(std::string("146=") + (multi ? std::to_string(cfg_.symbols.size())
-                                             : std::string("1")));
-    if (multi) {
-        for (const auto& kn : cfg_.symbols) f.push_back("55=" + kn.first);
-    } else {
-        f.push_back("55=" + symbol_key_); // hftfeed EURUSD=1013, cFIX EURUSD=1
-    }
-    send_frame(std::move(f));
+    // cServer silently drops oversized MarketDataRequests — large discovery
+    // lists are split into chunks, one request each (same MDReqID counter).
+    const std::size_t kChunk =
+        static_cast<std::size_t>(cfg_.md_chunk_size > 0 ? cfg_.md_chunk_size : 100);
+    std::size_t done = 0;
+    do {
+        const std::size_t batch =
+            (std::min)(kChunk, cfg_.symbols.size() - done);
+        auto f = header("V");
+        f.push_back("262=" + std::to_string(++md_req_seq_)); // MDReqID (echoed in 35=W)
+        f.push_back("263=1");                                // subscribe snapshot+updates
+        f.push_back("264=1");                                // MarketDepth=1: Top of Book L1
+        if (cfg_.md_update_type_incremental)
+            f.push_back("265=1");                            // cFIX: incremental only
+        f.push_back("267=2");                                // NoMDEntryTypes
+        f.push_back("269=0");                                // bid
+        f.push_back("269=1");                                // ask
+        // NoRelatedSym + repeated 55= wire keys (multi-symbol)
+        const bool multi = !cfg_.symbols.empty();
+        f.push_back(std::string("146=") +
+                    (multi ? std::to_string(batch) : std::string("1")));
+        if (multi) {
+            for (std::size_t i = 0; i < batch; ++i)
+                f.push_back("55=" + cfg_.symbols[done + i].first);
+        } else {
+            f.push_back("55=" + symbol_key_); // hftfeed EURUSD=1013, cFIX EURUSD=1
+        }
+        send_frame(std::move(f));
+        done += batch;
+        std::printf("fixsession: subscribed %zu/%zu symbols\n", done,
+                    cfg_.symbols.size());
+    } while (done < cfg_.symbols.size());
     if (sock_ >= 0) state_ = State::Subscribed;
 }
 
@@ -339,8 +352,20 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
             if (seq >= 0) in_seq_.reset(seq + 1);
             subscribe();
             break;
+        case 'Y': // market data request REJECTED — server tells us why
+            std::printf("fixsession: 35=Y MD REJECT | %.200s\n", frame.c_str());
+            break;
+        case '3': // session reject
+            std::printf("fixsession: 35=3 SESSION REJECT | %.200s\n", frame.c_str());
+            break;
         case 'W':
         case 'X': { // snapshot (W) / incremental refresh (X)
+            static std::uint64_t dbg_quotes = 0;
+            if (++dbg_quotes % 100 == 1)
+                std::printf("fixsession: quote flow 35=%c count=%llu | %.80s\n",
+                            msg_type,
+                            static_cast<unsigned long long>(dbg_quotes),
+                            frame.c_str());
             const auto r = parser_.parse(frame.data(), frame.size(), venue_id_);
             if (r.ok) {
                 const auto it = name_by_key_.find(r.tick.symbol);

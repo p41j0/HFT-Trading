@@ -88,6 +88,9 @@ struct FixSessionConfig {
     // cTrader FIX API requires MDUpdateType 265=1 (only incremental refresh
     // is supported); hftfeed rejects unknown tags — keep it opt-in.
     bool          md_update_type_incremental = false;
+    // Symbols per MarketDataRequest: cServer silently drops oversized 146=N
+    // lists — symbol discovery uses small chunks (e.g. 20).
+    int           md_chunk_size = 100;
     // Multi-symbol subscription: (wire key on 55=, TickData.symbol name).
     // Empty -> fall back to the legacy single-symbol ctor arguments.
     std::vector<std::pair<std::string, std::string>> symbols;

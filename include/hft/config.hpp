@@ -107,6 +107,9 @@ struct AppConfig {
     int max_runtime_sec = 10; // safety stop for replay/udp; 0 = run until Ctrl-C
     int close_after_sec = 0;  // force exit N seconds after entry fill (0 = off;
                               // dedicated Open->Close connection test)
+    bool cfix_discover = false; // subscribe every cfix_symbol id as "F<id>"
+                                // (symbol-id discovery — find BTC by price)
+    int  cfix_chunk    = 100;   // symbols per MarketDataRequest (cServer cap)
     int startup_cooldown_sec = 5; // entries gated until feeders+executors are
                                   // connected, then this cooldown elapses
     // Venue staleness watchdog: entries are gated unless BOTH venues ticked
