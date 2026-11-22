@@ -61,9 +61,14 @@ public:
 
     // Exposed for tests / dashboards.
     double last_gap_points() const noexcept { return last_gap_points_; }
+    double min_gap_points() const noexcept {
+        return static_cast<double>(min_gap_points_);
+    }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
     Px   last_fast_bid() const noexcept { return have_fast_ ? fast_.bid : 0; }
+    Px   last_fast_ask() const noexcept { return have_fast_ ? fast_.ask : 0; }
     Px   last_slow_bid() const noexcept { return have_slow_ ? slow_.bid : 0; }
+    Px   last_slow_ask() const noexcept { return have_slow_ ? slow_.ask : 0; }
     double dev_metric() const override { return last_gap_points_; }
     const char* symbol_name() const override { return symbol_; }
 
@@ -115,6 +120,16 @@ public:
 
     double        last_gap_points() const noexcept { return last_gap_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // leg quote accessors (UI processor cards)
+    Px   last_a_bid() const noexcept { return have_a_ ? a_.bid : 0; }
+    Px   last_a_ask() const noexcept { return have_a_ ? a_.ask : 0; }
+    Px   last_b_bid() const noexcept { return have_b_ ? b_.bid : 0; }
+    Px   last_b_ask() const noexcept { return have_b_ ? b_.ask : 0; }
+    // locked entry gap in POINTS (not raw Px)
+    double pair_entry_gap_pts() const noexcept {
+        return static_cast<double>(pair_entry_gap_) /
+               static_cast<double>(point_px_);
+    }
     // Combined profit of the open pair in points (0 while no pair is open).
     double dev_metric() const override;
     const char* symbol_name() const override { return symbol_; }

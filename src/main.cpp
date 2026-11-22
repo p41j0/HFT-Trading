@@ -67,6 +67,7 @@ struct SymbolEngine {
     std::string  stg_type;
     std::string  exit_mode = "tpsl";
     bool         hedge_mirror = false; // twoleg: mirror opposite leg on sibling venue
+    bool         stopped = false;      // UI control: stop entries (exits continue)
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
@@ -631,6 +632,7 @@ int main(int argc, char** argv) {
     // connected, then a short cooldown lets quotes settle
     Nanos  ready_since      = 0;
     bool   ready_announced  = false;
+    bool   entries_paused   = false; // UI control (pause/resume)
     std::uint64_t orders_sent_local = 0;
     std::unordered_map<std::uint64_t, SymbolEngine*> order_owner_;
     std::unordered_map<std::uint32_t, Nanos> last_tick_ns;
@@ -692,6 +694,48 @@ int main(int argc, char** argv) {
             d.realized_cents = metrics_snap.sym_realized_cents[i].load(
                 std::memory_order_relaxed);
             d.active = metrics_snap.sym_active[i].load(std::memory_order_relaxed);
+        }
+        // processor block: first active engine's strategy state per type
+        for (const auto& e : engines) {
+            if (e->open_pos.empty() && !e->pair_armed) continue;
+            std::snprintf(s.proc_name, sizeof(s.proc_name), "%s", e->name.c_str());
+            std::snprintf(s.proc_symbol, sizeof(s.proc_symbol), "%s",
+                          e->symbol.c_str());
+            s.proc_stopped = e->stopped ? 1 : 0;
+            s.proc_open_tickets = static_cast<std::int32_t>(e->open_pos.size());
+            if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(e->strat.get())) {
+                s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::TwoLegHedge);
+                s.proc_armed = e->pair_armed ? 1 : 0;
+                s.two_leg.a_bid = static_cast<float>(tl->last_a_bid()) / 1e8f;
+                s.two_leg.a_ask = static_cast<float>(tl->last_a_ask()) / 1e8f;
+                s.two_leg.b_bid = static_cast<float>(tl->last_b_bid()) / 1e8f;
+                s.two_leg.b_ask = static_cast<float>(tl->last_b_ask()) / 1e8f;
+                s.two_leg.entry_gap_pts = static_cast<float>(tl->pair_entry_gap_pts());
+                s.two_leg.combined_pts = static_cast<float>(tl->dev_metric());
+                s.two_leg.combined_target = static_cast<float>(e->combined_target);
+                s.two_leg.leg_tp = static_cast<float>(e->leg_tp);
+                s.two_leg.leg_sl = static_cast<float>(e->leg_sl);
+                s.two_leg.stack = static_cast<std::int32_t>(e->open_pos.size());
+                s.two_leg.stack_max = limits.max_open_positions;
+            } else if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                                e->strat.get())) {
+                s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::OneLeg);
+                s.one_leg.fast_px = static_cast<float>(mo->last_fast_bid()) / 1e8f;
+                s.one_leg.slow_px = static_cast<float>(mo->last_slow_bid()) / 1e8f;
+                s.one_leg.gap_pts = static_cast<float>(mo->last_gap_points());
+                s.one_leg.min_gap_pts = static_cast<float>(mo->min_gap_points());
+            } else if (auto* ml = dynamic_cast<MlAlphaStrategy*>(e->strat.get())) {
+                s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::MLAlpha);
+                const MlModel mm = ml->model();
+                s.ml.w0 = static_cast<float>(mm.w.size() > 0 ? mm.w[0] : 0);
+                s.ml.w1 = static_cast<float>(mm.w.size() > 1 ? mm.w[1] : 0);
+                s.ml.w2 = static_cast<float>(mm.w.size() > 2 ? mm.w[2] : 0);
+                s.ml.w3 = static_cast<float>(mm.w.size() > 3 ? mm.w[3] : 0);
+                s.ml.b = static_cast<float>(mm.b);
+                s.ml.threshold = static_cast<float>(mm.threshold);
+                s.ml.last_score = static_cast<float>(ml->last_score());
+            }
+            break; // first active processor only
         }
         ui_publisher.publish(s);
     };
@@ -785,6 +829,57 @@ int main(int argc, char** argv) {
     TickData tick;
     while (true) {
         ui_publish();
+
+        // UI->engine command drain (one command per loop pass; never blocks)
+        ui_publisher.drain_commands([&](const hft::UiCommand& c) {
+            const auto find_engine = [&](const char* nm) -> SymbolEngine* {
+                if (nm == nullptr || nm[0] == '\0') return nullptr;
+                for (const auto& e : engines)
+                    if (e->name == nm) return e.get();
+                return nullptr;
+            };
+            switch (c.kind) {
+                case hft::UiCmdStrategyStart: {
+                    SymbolEngine* e = find_engine(c.engine);
+                    if (e != nullptr) {
+                        e->stopped = false;
+                        std::printf("UI    START %s\n", e->name.c_str());
+                        ui_audit(hft::UiAudit_System, e->name, "START (UI)");
+                    }
+                    break;
+                }
+                case hft::UiCmdStrategyStop: {
+                    SymbolEngine* e = find_engine(c.engine);
+                    if (e != nullptr) {
+                        e->stopped = true;
+                        std::printf("UI    STOP %s (open legs still managed)\n",
+                                    e->name.c_str());
+                        ui_audit(hft::UiAudit_System, e->name,
+                                 "STOP (UI) - exits continue");
+                    }
+                    break;
+                }
+                case hft::UiCmdFlattenAll: {
+                    std::printf("UI    FLATTEN ALL\n");
+                    ui_audit(hft::UiAudit_System, "", "FLATTEN ALL (UI)");
+                    for (const auto& e : engines)
+                        if (!e->open_pos.empty())
+                            close_all_positions(e.get(), "flatten all (UI)");
+                    break;
+                }
+                case hft::UiCmdPauseEntries:
+                    entries_paused = true;
+                    std::printf("UI    entries PAUSED\n");
+                    ui_audit(hft::UiAudit_System, "", "entries PAUSED (UI)");
+                    break;
+                case hft::UiCmdResumeEntries:
+                    entries_paused = false;
+                    std::printf("UI    entries RESUMED\n");
+                    ui_audit(hft::UiAudit_System, "", "entries RESUMED (UI)");
+                    break;
+                default: break;
+            }
+        });
         while (auto rep = venue->poll_report()) {
             SymbolEngine* eng = nullptr;
             {
@@ -1130,6 +1225,8 @@ int main(int argc, char** argv) {
             if (auto sig = eng->strat->poll_signal()) {
                 // startup readiness gate — no entries until everything wired
                 if (!entries_enabled) continue;
+                if (entries_paused) continue;          // UI pause/resume control
+                if (eng->stopped) continue;            // UI per-engine start/stop
                 // TwoLeg: both engines share the same spread strategy; each
                 // executes only the side for its own venue (legacy strategies
                 // always signal their own venue, so this is a no-op for them).

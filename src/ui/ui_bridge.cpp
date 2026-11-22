@@ -14,7 +14,12 @@ namespace {
 constexpr std::uint64_t kSnapBytes = static_cast<std::uint64_t>(sizeof(UiSnapshot));
 constexpr std::uint64_t kAuditBytes =
     static_cast<std::uint64_t>(sizeof(UiAuditEvent)) * kUiAuditCapacity;
-constexpr std::uint64_t kTotalBytes = sizeof(UiBridgeHeader) + kSnapBytes + kAuditBytes;
+constexpr std::uint64_t kCmdBytes =
+    static_cast<std::uint64_t>(sizeof(UiCommand)) * kUiCommandCapacity;
+constexpr std::uint64_t kTotalBytes = sizeof(UiBridgeHeader) + kSnapBytes +
+                                      kAuditBytes + sizeof(UiCommandHeader) +
+                                      kCmdBytes;
+constexpr std::uint64_t kCmdHdrOffset = sizeof(UiBridgeHeader) + kSnapBytes + kAuditBytes;
 } // namespace
 
 #ifdef _WIN32
@@ -26,11 +31,11 @@ UiPublisher::UiPublisher() {
     if (map == nullptr) return;
     void* base = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (base == nullptr) { CloseHandle(map); return; }
-    // keep handles alive for the process lifetime (no UnmapViewOfFile)
+    // handles stay alive for the process lifetime (no UnmapViewOfFile)
     mapping_ = map;
     base_ = base;
     hdr_ = static_cast<UiBridgeHeader*>(base);
-    if (hdr_->magic != kUiBridgeMagic) {
+    if (hdr_->magic != kUiBridgeMagic || hdr_->version != kUiBridgeVersion) {
         ZeroMemory(base, static_cast<std::size_t>(kTotalBytes));
         hdr_->magic = kUiBridgeMagic;
         hdr_->version = kUiBridgeVersion;
@@ -39,6 +44,10 @@ UiPublisher::UiPublisher() {
                                           sizeof(UiBridgeHeader));
     audit_ = reinterpret_cast<UiAuditEvent*>(static_cast<char*>(base) +
                                              sizeof(UiBridgeHeader) + kSnapBytes);
+    cmd_hdr_ = reinterpret_cast<UiCommandHeader*>(static_cast<char*>(base) +
+                                                  kCmdHdrOffset);
+    cmd_ring_ = reinterpret_cast<UiCommand*>(static_cast<char*>(base) +
+                                             kCmdHdrOffset + sizeof(UiCommandHeader));
 }
 
 UiPublisher::~UiPublisher() {
@@ -72,6 +81,45 @@ void UiPublisher::push_audit(std::uint32_t kind, const char* engine,
     std::snprintf(ev.text, sizeof(ev.text), "%s", text != nullptr ? text : "");
     slot = ev;
     hdr_->audit_write_idx = idx + 1;
+}
+
+UiControls::UiControls() {
+    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kUiBridgeName);
+    if (map == nullptr) return;
+    void* base = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (base == nullptr) { CloseHandle(map); return; }
+    mapping_ = map;
+    base_ = base;
+    hdr_ = static_cast<UiBridgeHeader*>(base);
+    if (hdr_->magic != kUiBridgeMagic) { mapping_ = nullptr; base_ = nullptr;
+                                         hdr_ = nullptr; return; }
+    cmd_hdr_ = reinterpret_cast<UiCommandHeader*>(static_cast<char*>(base) +
+                                                  kCmdHdrOffset);
+    cmd_ring_ = reinterpret_cast<UiCommand*>(static_cast<char*>(base) +
+                                             kCmdHdrOffset + sizeof(UiCommandHeader));
+}
+
+UiControls::~UiControls() {
+#ifdef _WIN32
+    if (base_ != nullptr) UnmapViewOfFile(base_);
+    if (mapping_ != nullptr) CloseHandle(static_cast<HANDLE>(mapping_));
+#endif
+}
+
+bool UiControls::valid() const noexcept { return mapping_ != nullptr; }
+
+void UiControls::push_command(std::uint32_t kind, const char* engine) {
+    if (cmd_hdr_ == nullptr || cmd_ring_ == nullptr) return;
+    const std::uint64_t idx = cmd_hdr_->cmd_write_idx;
+    UiCommand c{};
+    c.ts_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    c.kind = kind;
+    std::snprintf(c.engine, sizeof(c.engine), "%s",
+                  engine != nullptr ? engine : "");
+    cmd_ring_[idx % kUiCommandCapacity] = c;
+    cmd_hdr_->cmd_write_idx = idx + 1;
 }
 
 UiReader::UiReader() {
@@ -142,6 +190,10 @@ UiPublisher::~UiPublisher() {}
 void UiPublisher::publish(const UiSnapshot&) {}
 void UiPublisher::push_audit(std::uint32_t, const char*, const char*,
                              std::uint32_t) {}
+UiControls::UiControls() {}
+UiControls::~UiControls() {}
+bool UiControls::valid() const noexcept { return false; }
+void UiControls::push_command(std::uint32_t, const char*) {}
 UiReader::UiReader() {}
 UiReader::~UiReader() {}
 bool UiReader::read_latest(UiSnapshot&) const { return false; }

@@ -1,0 +1,21 @@
+{
+  "mode": "replay",
+  "fast_venue_id": 1,
+  "slow_venue_id": 2,
+  "fast_replay_path": "data/fast_feed.fix",
+  "slow_replay_path": "data/slow_feed.fix",
+  "order_venue": "stub",
+  "symbols": "BTCUSD",
+  "point": 0.01,
+  "min_gap_points": 0.0,
+  "lot": 0.01,
+  "tp_points": 1000.0,
+  "sl_points": 3000.0,
+  "max_runtime_sec": 60,
+  "stale_limit_sec": 5.0,
+  "metrics_port": 9096,
+  "persist_ticks": false,
+  "startup_cooldown_sec": 2,
+  "BTCUSD.engines": "momentum",
+  "BTCUSD.contract_size": 1
+}

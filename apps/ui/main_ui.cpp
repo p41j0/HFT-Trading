@@ -351,7 +351,10 @@ const char* audit_kind_name(std::uint32_t kind) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     hft::UiReader ui_reader;
+    hft::UiControls ui_controls;         // UI -> engine command push
     hft::UiSnapshot snap{};
+    bool entries_pause_ui = false;
+    bool flatten_confirm = false;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -452,8 +455,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // ---- Navigation bar --------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
         ImGui::BeginChild("nav", ImVec2(0, 38), ImGuiChildFlags_Borders);
-        const char* tabs[] = {"Dashboard", "Processors", "Orders / Audit"};
-        for (int i = 0; i < 3; ++i) {
+        const char* tabs[] = {"Dashboard", "Processors", "Orders / Audit",
+                              "Backtester"};
+        for (int i = 0; i < 4; ++i) {
             if (i) ImGui::SameLine();
             ImGui::SetCursorPosY(6);
             const bool sel = current_tab == i;
@@ -557,31 +561,149 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::BeginChild("proc", content_sz);
             ImGui::TextUnformatted("Trading processors — live state from engine snapshot");
             ImGui::Spacing();
-            if (ImGui::BeginTable("eng", 5, ImGuiTableFlags_Borders |
-                                                ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableSetupColumn("processor");
+
+            // ---- TwoLegHedge card (per-type details) ----
+            if (ImGui::BeginTable("tl", 4, ImGuiTableFlags_Borders |
+                                            ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("TwoLegHedge (BTCUSD)");
                 ImGui::TableSetupColumn("state");
-                ImGui::TableSetupColumn("armed");
-                ImGui::TableSetupColumn("open tickets");
-                ImGui::TableSetupColumn("combined target pts");
+                ImGui::TableSetupColumn("legs");
+                ImGui::TableSetupColumn("gap");
                 ImGui::TableHeadersRow();
                 ImGui::TableNextRow(ImGuiTableRowFlags_None, kRowHeight);
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted("TwoLegHedge (BTCUSD)");
+                status_pill(s.proc_kind == 2 && !s.proc_stopped, "RUNNING",
+                            s.proc_stopped ? "STOPPED (UI)" : "IDLE");
                 ImGui::TableNextColumn();
-                status_pill(s.entries_enabled != 0, "RUNNING", "STOPPED");
+                ImGui::Text("armed %s | tickets %d | stack %d/%d",
+                            s.proc_armed ? "YES" : "no", s.proc_open_tickets,
+                            s.two_leg.stack, s.two_leg.stack_max);
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(s.ready ? "PER-LEG TP/SL" : "OFFLINE");
+                if (g_font_mono != nullptr) ImGui::PushFont(g_font_mono);
+                ImGui::Text("A %.2f/%.2f  B %.2f/%.2f",
+                            s.two_leg.a_bid, s.two_leg.a_ask,
+                            s.two_leg.b_bid, s.two_leg.b_ask);
+                if (g_font_mono != nullptr) ImGui::PopFont();
                 ImGui::TableNextColumn();
-                ImGui::Text("%d", s.entries_enabled ? 2 : 0);
-                ImGui::TableNextColumn();
-                ImGui::Text("%d", 50);
+                ImGui::Text("entry %.2f | combined %.2f/%.0f",
+                            s.two_leg.entry_gap_pts, s.two_leg.combined_pts,
+                            s.two_leg.combined_target);
                 ImGui::EndTable();
             }
             ImGui::Spacing();
-            ImGui::TextDisabled("OneLeg / MLAlpha processors appear here with their "
-                                "live snapshot state");
+
+            // ---- OneLeg card (momentum: fast vs slow venue gap) ----
+            if (ImGui::BeginTable("ol", 3, ImGuiTableFlags_Borders |
+                                             ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("OneLeg momentum (BTCUSD)");
+                ImGui::TableSetupColumn("fast / slow px");
+                ImGui::TableSetupColumn("gap pts");
+                ImGui::TableHeadersRow();
+                ImGui::TableNextRow(ImGuiTableRowFlags_None, kRowHeight);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(s.proc_kind == 1 ? "active" : "idle");
+                ImGui::TableNextColumn();
+                if (g_font_mono != nullptr) ImGui::PushFont(g_font_mono);
+                ImGui::Text("%.2f / %.2f", s.one_leg.fast_px, s.one_leg.slow_px);
+                if (g_font_mono != nullptr) ImGui::PopFont();
+                ImGui::TableNextColumn();
+                ImGui::Text("%.2f (min %.2f)", s.one_leg.gap_pts,
+                            s.one_leg.min_gap_pts);
+                ImGui::EndTable();
+            }
+            ImGui::Spacing();
+
+            // ---- MLAlpha card (online learner weights) ----
+            if (ImGui::BeginTable("ml", 4, ImGuiTableFlags_Borders |
+                                             ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("MLAlpha (BTCUSD)");
+                ImGui::TableSetupColumn("weights w0..w3 + b");
+                ImGui::TableSetupColumn("score / threshold");
+                ImGui::TableSetupColumn("online updates");
+                ImGui::TableHeadersRow();
+                ImGui::TableNextRow(ImGuiTableRowFlags_None, kRowHeight);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(s.proc_kind == 3 ? "active" : "idle");
+                ImGui::TableNextColumn();
+                if (g_font_mono != nullptr) ImGui::PushFont(g_font_mono);
+                ImGui::Text("%.3f %.3f %.3f %.3f | b %.3f",
+                            s.ml.w0, s.ml.w1, s.ml.w2, s.ml.w3, s.ml.b);
+                if (g_font_mono != nullptr) ImGui::PopFont();
+                ImGui::TableNextColumn();
+                ImGui::Text("%.3f / %.2f", s.ml.last_score, s.ml.threshold);
+                ImGui::TableNextColumn();
+                ImGui::Text("%llu", (unsigned long long)s.ml.online_updates);
+                ImGui::EndTable();
+            }
+
+            // ---- controls: Start/Stop per processor + Flatten All ----
+            ImGui::Spacing();
+            const bool twoleg_active = s.proc_kind == 2 && !s.proc_stopped;
+            if (twoleg_active) {
+                if (ImGui::Button("STOP TwoLegHedge", ImVec2(180, 28)))
+                    ui_controls.push_command(hft::UiCmdStrategyStop, s.proc_name);
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Button, kColMuted);
+                if (ImGui::Button("START TwoLegHedge", ImVec2(180, 28)))
+                    ui_controls.push_command(hft::UiCmdStrategyStart, "BTCUSD/A");
+                ImGui::PopStyleColor();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(entries_pause_ui ? "Resume entries" : "Pause entries",
+                              ImVec2(160, 28)))
+                ui_controls.push_command(entries_pause_ui
+                                             ? hft::UiCmdResumeEntries
+                                             : hft::UiCmdPauseEntries);
+            // Flatten All: red border, double-confirm, top-right always visible
+            const float fx = ImGui::GetWindowWidth() - 190;
+            ImGui::SameLine(fx);
+            ImGui::PushStyleColor(ImGuiCol_Button, kColDestructive);
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+            ImGui::PushStyleColor(ImGuiCol_Border, kColDestructive);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
+            if (ImGui::Button(flatten_confirm ? "CONFIRM FLATTEN ALL" : "FLATTEN ALL",
+                              ImVec2(180, 28))) {
+                if (flatten_confirm) {
+                    ui_controls.push_command(hft::UiCmdFlattenAll);
+                    flatten_confirm = false;
+                } else {
+                    flatten_confirm = true; // second click confirms
+                }
+            }
+            if (flatten_confirm) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColDestructive), "click again to confirm");
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(3);
+            ImGui::EndChild();
+        } else if (current_tab == 3) {
+            // Backtester: launch a replay-mode engine run and watch results
+            ImGui::BeginChild("bt", content_sz);
+            ImGui::TextUnformatted("Backtester — replay-mode engine run");
+            ImGui::Spacing();
+            if (ImGui::Button("RUN BACKTEST (replay fixtures)", ImVec2(280, 30))) {
+                STARTUPINFOW si{}; si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                CreateProcessW(L"C:\\workspace\\hft-platform\\build_release\\Release\\hft_mvp.exe",
+                               (LPWSTR)L"hft_mvp.exe config\\backtest_replay.json",
+                               nullptr, nullptr, FALSE, 0, nullptr,
+                               L"C:\\workspace\\hft-platform\\build_release\\Release",
+                               &si, &pi);
+                if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
+                if (pi.hThread != nullptr) CloseHandle(pi.hThread);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("runs hft_mvp config\\backtest_replay.json (stub fills)");
+            ImGui::Spacing();
+            ImGui::Text("replay session: ticks %llu | orders %llu | fills %llu "
+                        "| rejects %llu",
+                        (unsigned long long)s.ticks_popped,
+                        (unsigned long long)s.orders_sent,
+                        (unsigned long long)s.fills,
+                        (unsigned long long)s.rejects);
+            ImGui::Text("realized $%.2f",
+                        (double)s.sym[0].realized_cents / 100.0);
             ImGui::EndChild();
         } else {
             ImGui::BeginChild("audit", content_sz);
