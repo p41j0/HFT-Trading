@@ -17,8 +17,10 @@
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
+#include <imgui_stdlib.h>
 
 #include "hft/ui_bridge.hpp"
+#include "hft/connections.hpp"
 #include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 
 #include <atomic>
@@ -352,9 +354,11 @@ const char* audit_kind_name(std::uint32_t kind) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     hft::UiReader ui_reader;
     hft::UiControls ui_controls;         // UI -> engine command push
+    hft::Connections conns = hft::load_connections(); // editors (saved via Save)
     hft::UiSnapshot snap{};
     bool entries_pause_ui = false;
     bool flatten_confirm = false;
+    float conns_saved_flash = 0.0f;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -364,7 +368,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpszClassName = L"hft_ui";
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName,
-                                L"hft-platform — Low Latency",
+                                L"hft-platform - Low Latency",
                                 WS_OVERLAPPEDWINDOW, 80, 60, 1480, 900, nullptr,
                                 nullptr, wc.hInstance, nullptr);
     if (hwnd == nullptr) return 1;
@@ -455,9 +459,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // ---- Navigation bar --------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
         ImGui::BeginChild("nav", ImVec2(0, 38), ImGuiChildFlags_Borders);
-        const char* tabs[] = {"Dashboard", "Processors", "Orders / Audit",
-                              "Backtester"};
-        for (int i = 0; i < 4; ++i) {
+        const char* tabs[] = {"Dashboard", "Processors", "Connections",
+                              "Orders / Audit", "Backtester"};
+        for (int i = 0; i < 5; ++i) {
             if (i) ImGui::SameLine();
             ImGui::SetCursorPosY(6);
             const bool sel = current_tab == i;
@@ -677,7 +681,69 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::PopStyleVar();
             ImGui::PopStyleColor(3);
             ImGui::EndChild();
-        } else if (current_tab == 3) {
+        } else if (current_tab == 2) {
+            ImGui::BeginChild("conn", content_sz);
+            if (conns_saved_flash > 0.0f) {
+                conns_saved_flash -= ImGui::GetIO().DeltaTime;
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColAccent),
+                                   "connections saved (takes effect on engine restart)");
+            }
+            ImGui::TextDisabled("Passwords DPAPI-encrypted in "
+                                "%%LOCALAPPDATA%%\\hft-platform\\connections.json");
+            ImGui::Spacing();
+
+            if (ImGui::CollapsingHeader("MT5 Connection (TradeQuo)",
+                                        ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::InputText("Name", &conns.mt5.name);
+                ImGui::InputText("Login (MT5 account)", &conns.mt5.login);
+                ImGui::InputText("Password (terminal login)", &conns.mt5.password,
+                                 ImGuiInputTextFlags_Password);
+                ImGui::InputText("Server", &conns.mt5.server);
+                int fp = conns.mt5.feeder_port;
+                int xp = conns.mt5.executor_port;
+                if (ImGui::InputInt("Feeder port (EA)", &fp))
+                    conns.mt5.feeder_port = static_cast<std::uint16_t>(fp);
+                if (ImGui::InputInt("Executor port (EA)", &xp))
+                    conns.mt5.executor_port = static_cast<std::uint16_t>(xp);
+                ImGui::TextDisabled("login/password/server = terminal login "
+                                    "(bridge EA only needs the ports)");
+            }
+            if (ImGui::CollapsingHeader("cTrader FIX API (ICMarkets)",
+                                        ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::InputText("Host", &conns.cfix.host);
+                int pp = conns.cfix.port_plain, ps = conns.cfix.port_ssl;
+                ImGui::InputInt("Port (plain)", &pp);
+                ImGui::InputInt("Port (SSL)", &ps);
+                conns.cfix.port_plain = static_cast<std::uint16_t>(pp);
+                conns.cfix.port_ssl = static_cast<std::uint16_t>(ps);
+                ImGui::InputText("Password (FIX API)", &conns.cfix.password,
+                                 ImGuiInputTextFlags_Password);
+                ImGui::InputText("SenderCompID", &conns.cfix.sender_comp_id);
+                ImGui::InputText("TargetCompID", &conns.cfix.target_comp_id);
+                ImGui::InputText("SenderSubID (QUOTE/TRADE)", &conns.cfix.sender_sub_id);
+                ImGui::TextDisabled("SSL port stored (plain %d used until "
+                                    "TlsSocket wiring)", conns.cfix.port_plain);
+            }
+            if (ImGui::CollapsingHeader("hftfeed Connection (FIX 4.4)")) {
+                ImGui::InputText("Login (email, 553=)", &conns.hftfeed.login);
+                ImGui::InputText("Password", &conns.hftfeed.password,
+                                 ImGuiInputTextFlags_Password);
+                ImGui::InputText("Host", &conns.hftfeed.host);
+                int hp = conns.hftfeed.port;
+                ImGui::InputInt("Port (9030 plain / 9031 SSL)", &hp);
+                conns.hftfeed.port = hp;
+                ImGui::InputText("SenderCompID", &conns.hftfeed.sender_comp_id);
+                ImGui::InputText("TargetCompID", &conns.hftfeed.target_comp_id);
+                ImGui::InputText("SenderSubID", &conns.hftfeed.sender_sub_id);
+                ImGui::InputText("TargetSubID", &conns.hftfeed.target_sub_id);
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Save connections", ImVec2(200, 28))) {
+                hft::save_connections(conns);
+                conns_saved_flash = 3.0f;
+            }
+            ImGui::EndChild();
+        } else if (current_tab == 4) {
             // Backtester: launch a replay-mode engine run and watch results
             ImGui::BeginChild("bt", content_sz);
             ImGui::TextUnformatted("Backtester — replay-mode engine run");
@@ -705,7 +771,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::Text("realized $%.2f",
                         (double)s.sym[0].realized_cents / 100.0);
             ImGui::EndChild();
-        } else {
+        } else if (current_tab == 3) {
             ImGui::BeginChild("audit", content_sz);
             hft::UiAuditEvent ev[128];
             std::uint64_t missed = 0;

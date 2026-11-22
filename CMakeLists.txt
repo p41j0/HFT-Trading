@@ -57,9 +57,13 @@ add_library(hft_core
     src/persistence/tick_writer.cpp
     src/config/config.cpp
     src/ui/ui_bridge.cpp
+    src/ui/connections.cpp
 )
 target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hft_core PUBLIC mbedtls_vendored)
+if(WIN32)
+    target_link_libraries(hft_core PUBLIC crypt32) # DPAPI (connections passwords)
+endif()
 
 # ----------------------------------------------------------------------------
 # hft_ui — desktop observer/control surface (Dear ImGui, Win32 + DX11).
@@ -73,10 +77,12 @@ if(WIN32)
         ${IMGUI_DIR}/imgui_draw.cpp
         ${IMGUI_DIR}/imgui_tables.cpp
         ${IMGUI_DIR}/imgui_widgets.cpp
+        ${IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp
         ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
         ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
     )
-    target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+    target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends
+        ${IMGUI_DIR}/misc/cpp)
     add_executable(hft_ui WIN32 apps/ui/main_ui.cpp)
     target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi)

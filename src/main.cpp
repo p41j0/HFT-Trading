@@ -47,6 +47,7 @@
 #include <optional>
 #include <vector>
 #include "hft/ui_bridge.hpp"
+#include "hft/connections.hpp"
 
 using namespace hft;
 
@@ -178,8 +179,33 @@ int main(int argc, char** argv) {
         if (slash != std::string::npos) cfg_dir = cfg_path.substr(0, slash);
     }
     const std::string risk_path = cfg_dir + "/risk_limits.json";
-    const AppConfig   cfg       = load_app_config(cfg_path);
+    AppConfig         cfg       = load_app_config(cfg_path);
     const RiskLimits  limits    = load_risk_limits(risk_path);
+
+    // Connections window overrides (desktop UI -> engine). Passwords arrive
+    // DPAPI-decrypted from %LOCALAPPDATA%\hft-platform\connections.json —
+    // never from the repo config directory.
+    {
+        const Connections conns = load_connections();
+        if (conns.cfix.host.empty() == false) {
+            cfg.cfix_host           = conns.cfix.host;
+            cfg.cfix_quote_port     = static_cast<std::uint16_t>(
+                conns.cfix.use_ssl ? conns.cfix.port_ssl : conns.cfix.port_plain);
+            if (conns.cfix.sender_comp_id.empty() == false)
+                cfg.cfix_sender_comp_id = conns.cfix.sender_comp_id;
+            cfg.cfix_target_comp_id = conns.cfix.target_comp_id;
+        }
+        cfg.cfix_password = conns.cfix.password; // may be empty
+        if (conns.mt5.feeder_port != 0) cfg.slow_tcp_port = conns.mt5.feeder_port;
+        if (conns.mt5.executor_port != 0) cfg.ea_port = conns.mt5.executor_port;
+        if (conns.hftfeed.host.empty() == false) {
+            cfg.hftfeed_host = conns.hftfeed.host;
+            cfg.hftfeed_port = static_cast<std::uint16_t>(conns.hftfeed.port);
+            if (conns.hftfeed.sender_comp_id.empty() == false)
+                cfg.hftfeed_sender_comp_id = conns.hftfeed.sender_comp_id;
+        }
+        cfg.hftfeed_password = conns.hftfeed.password;
+    }
 
     const auto symbol_names = split_list(cfg.symbols);
     const auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
@@ -388,7 +414,10 @@ int main(int argc, char** argv) {
         sc.port           = cfg.hftfeed_port;
         sc.sender_comp_id = cfg.hftfeed_sender_comp_id;
         sc.username       = cfg.hftfeed_username;
-        if (const char* pw = std::getenv("HFTFEED_PASSWORD")) sc.password = pw;
+        sc.password = cfg.hftfeed_password; // Connections window (DPAPI)
+        if (sc.password.empty()) {
+            if (const char* pw = std::getenv("HFTFEED_PASSWORD")) sc.password = pw;
+        }
         for (std::size_t i = 0; i < symbol_names.size(); ++i)
             sc.symbols.emplace_back(
                 i < hftfeed_keys.size() ? hftfeed_keys[i] : hftfeed_keys.back(),
@@ -407,7 +436,10 @@ int main(int argc, char** argv) {
         sc.username        = cfg.cfix_username;
         sc.md_update_type_incremental = true;
         sc.md_chunk_size              = cfg.cfix_chunk;
-        if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) sc.password = pw;
+        sc.password = cfg.cfix_password; // Connections window (DPAPI)
+        if (sc.password.empty()) {
+            if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) sc.password = pw;
+        }
         if (cfg.cfix_discover) {
             // symbol-id discovery: subscribe EVERY candidate id with a
             // provisional name "F<id>" — the tick log then reveals which id
@@ -532,7 +564,10 @@ int main(int argc, char** argv) {
         fc.volume_in_units    = true;
         fc.omit_time_in_force = true;
         fc.omit_handl_inst    = true;
-        if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) fc.password = pw;
+        fc.password = cfg.cfix_password; // Connections window (DPAPI)
+        if (fc.password.empty()) {
+            if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) fc.password = pw;
+        }
         for (std::size_t i = 0; i < symbol_names.size(); ++i)
             fc.symbols.emplace_back(symbol_names[i],
                                     i < cfix_ids.size() ? cfix_ids[i] : cfix_ids.back());
@@ -695,36 +730,51 @@ int main(int argc, char** argv) {
                 std::memory_order_relaxed);
             d.active = metrics_snap.sym_active[i].load(std::memory_order_relaxed);
         }
-        // processor block: first active engine's strategy state per type
+        // processor block: prefer an engine with open positions or an armed
+        // pair; when everything is flat, publish the first engine anyway so
+        // the processor card shows the LIVE gap (that is the point of the
+        // processor view — see the setup before it fires)
+        const SymbolEngine* picked = nullptr;
         for (const auto& e : engines) {
-            if (e->open_pos.empty() && !e->pair_armed) continue;
-            std::snprintf(s.proc_name, sizeof(s.proc_name), "%s", e->name.c_str());
+            if (!e->open_pos.empty() || e->pair_armed) {
+                picked = e.get();
+                break;
+            }
+        }
+        if (picked == nullptr && !engines.empty()) picked = engines.front().get();
+        s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::None);
+        s.proc_stopped = 0;
+        s.proc_armed = 0;
+        s.proc_open_tickets = 0;
+        if (picked != nullptr && picked->strat != nullptr) {
+            const auto& e = *picked;
+            std::snprintf(s.proc_name, sizeof(s.proc_name), "%s", e.name.c_str());
             std::snprintf(s.proc_symbol, sizeof(s.proc_symbol), "%s",
-                          e->symbol.c_str());
-            s.proc_stopped = e->stopped ? 1 : 0;
-            s.proc_open_tickets = static_cast<std::int32_t>(e->open_pos.size());
-            if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(e->strat.get())) {
+                          e.symbol.c_str());
+            s.proc_stopped = e.stopped ? 1 : 0;
+            s.proc_open_tickets = static_cast<std::int32_t>(e.open_pos.size());
+            if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(e.strat.get())) {
                 s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::TwoLegHedge);
-                s.proc_armed = e->pair_armed ? 1 : 0;
+                s.proc_armed = e.pair_armed ? 1 : 0;
                 s.two_leg.a_bid = static_cast<float>(tl->last_a_bid()) / 1e8f;
                 s.two_leg.a_ask = static_cast<float>(tl->last_a_ask()) / 1e8f;
                 s.two_leg.b_bid = static_cast<float>(tl->last_b_bid()) / 1e8f;
                 s.two_leg.b_ask = static_cast<float>(tl->last_b_ask()) / 1e8f;
                 s.two_leg.entry_gap_pts = static_cast<float>(tl->pair_entry_gap_pts());
                 s.two_leg.combined_pts = static_cast<float>(tl->dev_metric());
-                s.two_leg.combined_target = static_cast<float>(e->combined_target);
-                s.two_leg.leg_tp = static_cast<float>(e->leg_tp);
-                s.two_leg.leg_sl = static_cast<float>(e->leg_sl);
-                s.two_leg.stack = static_cast<std::int32_t>(e->open_pos.size());
+                s.two_leg.combined_target = static_cast<float>(e.combined_target);
+                s.two_leg.leg_tp = static_cast<float>(e.leg_tp);
+                s.two_leg.leg_sl = static_cast<float>(e.leg_sl);
+                s.two_leg.stack = static_cast<std::int32_t>(e.open_pos.size());
                 s.two_leg.stack_max = limits.max_open_positions;
             } else if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
-                                e->strat.get())) {
+                                e.strat.get())) {
                 s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::OneLeg);
                 s.one_leg.fast_px = static_cast<float>(mo->last_fast_bid()) / 1e8f;
                 s.one_leg.slow_px = static_cast<float>(mo->last_slow_bid()) / 1e8f;
                 s.one_leg.gap_pts = static_cast<float>(mo->last_gap_points());
                 s.one_leg.min_gap_pts = static_cast<float>(mo->min_gap_points());
-            } else if (auto* ml = dynamic_cast<MlAlphaStrategy*>(e->strat.get())) {
+            } else if (auto* ml = dynamic_cast<MlAlphaStrategy*>(e.strat.get())) {
                 s.proc_kind = static_cast<std::int32_t>(hft::UiProcKind::MLAlpha);
                 const MlModel mm = ml->model();
                 s.ml.w0 = static_cast<float>(mm.w.size() > 0 ? mm.w[0] : 0);
@@ -735,7 +785,6 @@ int main(int argc, char** argv) {
                 s.ml.threshold = static_cast<float>(mm.threshold);
                 s.ml.last_score = static_cast<float>(ml->last_score());
             }
-            break; // first active processor only
         }
         ui_publisher.publish(s);
     };

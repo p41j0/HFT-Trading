@@ -41,6 +41,10 @@ struct AppConfig {
     std::string   hftfeed_sender_comp_id = "CLIENT1"; // assigned by the hftfeed portal
     std::string   hftfeed_username;                   // portal e-mail (tag 553)
     std::string   hftfeed_symbol_key   = "1013";      // EURUSD numeric key (tag 55)
+    // runtime-only password (from Connections window DPAPI store or env
+    // HFTFEED_PASSWORD) — never persisted in repo config files
+    std::string   hftfeed_password;
+    std::string   cfix_password;                      // same policy (CFIXAPI_PASSWORD)
 
     // cTrader Open API (Spotware) connector — 2-leg slow leg / execution.
     // Protobuf requires TLS port 5035. Secrets via env vars CTRADER_CLIENT_SECRET
