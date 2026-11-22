@@ -44,6 +44,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <optional>
 #include <vector>
 
 using namespace hft;
@@ -72,13 +73,18 @@ struct SymbolEngine {
     PositionKeeper keeper;
     RiskManager    risk;
     std::int64_t   exit_dev = 5;
-    std::uint64_t entry_order_id   = 0;
-    std::uint64_t open_position_id = 0;
-    Nanos         entry_filled_ns  = 0; // close_after_sec timing anchor
-    std::uint64_t closes           = 0;
-    std::uint64_t orders_sent      = 0;
-    std::int64_t  combined_target  = 30;   // gap-narrowing take-profit, points
-    std::int64_t  combined_stop    = 3000; // gap-widening stop, points
+    // per-ticket position book (hedging accounts: every fill = its own
+    // position ticket; closes must target tickets, never netting)
+    std::vector<std::pair<std::uint64_t, Lots>> open_pos;    // ticket, volume
+    std::vector<std::uint64_t>                  closing_tickets; // sent, awaiting fill
+    bool          pair_armed      = false; // a leg met its MaxTP/SL (latch)
+    Px            last_trade_px   = 0;     // latest close-side px on trade venue
+    Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
+    std::uint64_t closes          = 0;
+    std::uint64_t orders_sent     = 0;
+    std::int64_t  combined_target = 30;    // gap-narrowing take-profit, points
+    std::int64_t  leg_tp          = 3000;  // per-leg max take-profit, points (arms exit)
+    std::int64_t  leg_sl          = 3000;  // per-leg max stop-loss, points (arms exit)
     SymbolEngine(const RiskLimits& limits, double contract_size)
         : keeper(contract_size), risk(limits) {}
 };
@@ -87,8 +93,20 @@ struct SymbolEngine {
 // by the order's venue_id (fallback = the single default venue), poll_report
 // drains every member executor in turn. Single-venue setups are unaffected:
 // with one member it behaves exactly like the venue itself.
-class MultiVenueExecutor final : public IOrderVenue {
-public:
+// Hedge pair linkage for PARALLEL execution (ORDER_INTENT semantics): the
+// primary and its mirror fire simultaneously; each terminal report resolves
+// the pair. One leg filled while its sibling was rejected = an ORPHAN — the
+// anti-unhedged rule closes the filled leg immediately.
+struct HedgePair {
+    std::uint64_t primary_id;              // engine id of the primary leg
+    std::uint64_t mirror_id;               // engine id of the mirror (0 = dispatch failed)
+    SymbolEngine* prim_eng;
+    SymbolEngine* mir_eng;                 // null when dispatch failed
+    bool prim_done = false, mir_done = false;
+    bool prim_filled = false, mir_filled = false;
+};
+
+class MultiVenueExecutor final : public IOrderVenue {public:
     void set_fallback(IOrderVenue* v) { fallback_ = v; }
     void add(IOrderVenue* v) {
         if (v == nullptr) return;
@@ -258,16 +276,19 @@ int main(int argc, char** argv) {
                                           "combined_gap");
                 e->combined_target = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "combined_target_points", 30.0)));
-                e->combined_stop = static_cast<std::int64_t>(std::llround(
-                    lookup_num(cfg.raw, pf + "combined_stop_points", 3000.0)));
-                std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld stop=%lld\n",
+                e->leg_tp = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "leg_tp_points", 3000.0)));
+                e->leg_sl = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "leg_sl_points", 3000.0)));
+                std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld legTP=%lld legSL=%lld\n",
                             e->name.c_str(), cfg.slow_venue_id,
                             cfg.legb_venue_id, static_cast<long long>(gap_i),
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str(), venue_i,
                             e->exit_mode.c_str(),
                             static_cast<long long>(e->combined_target),
-                            static_cast<long long>(e->combined_stop));
+                            static_cast<long long>(e->leg_tp),
+                            static_cast<long long>(e->leg_sl));
             } else if (stype == "meanrev") {
                 const std::int64_t dev_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "entry_dev_points", 30)));
@@ -354,6 +375,8 @@ int main(int argc, char** argv) {
     }
 
     std::vector<std::unique_ptr<IMarketDataSource>> sources;
+    TcpSource* feeder_a = nullptr; // twoleg readiness gate (raw views)
+    TcpSource* feeder_b = nullptr;
     std::unique_ptr<CTraderSpotSession>   ctrader_session;
     std::unique_ptr<FixMarketDataSession> cfix_quote_session;
 
@@ -453,10 +476,14 @@ int main(int argc, char** argv) {
     } else if (cfg.mode == "twoleg") {
         // Two MT5 broker legs: venue 2 = broker A feeder, venue 3 = broker B
         // feeder; executors (order_venue "ea") pair per venue below.
-        sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
-                                                      cfg.slow_venue_id));
-        sources.push_back(std::make_unique<TcpSource>(cfg.legb_tcp_port,
-                                                      cfg.legb_venue_id));
+        auto fa = std::make_unique<TcpSource>(cfg.slow_tcp_port,
+                                              cfg.slow_venue_id);
+        auto fb = std::make_unique<TcpSource>(cfg.legb_tcp_port,
+                                              cfg.legb_venue_id);
+        feeder_a = fa.get();
+        feeder_b = fb.get();
+        sources.push_back(std::move(fa));
+        sources.push_back(std::move(fb));
         std::printf("twoleg mode: MT5 feeder v%u :%u + v%u :%u\n",
                     cfg.slow_venue_id, static_cast<unsigned>(cfg.slow_tcp_port),
                     cfg.legb_venue_id, static_cast<unsigned>(cfg.legb_tcp_port));
@@ -543,6 +570,16 @@ int main(int argc, char** argv) {
     if (ea_venue_b) multi.add(ea_venue_b.get());
     venue = &multi;
 
+    // Startup readiness probe: twoleg needs BOTH feeder terminals attached
+    // AND both EA executors connected before any entry may fire.
+    const auto system_ready = [&]() -> bool {
+        if (feeder_a != nullptr && !feeder_a->feeder_connected()) return false;
+        if (feeder_b != nullptr && !feeder_b->feeder_connected()) return false;
+        if (ea_venue != nullptr && !ea_venue->ea_connected()) return false;
+        if (ea_venue_b != nullptr && !ea_venue_b->ea_connected()) return false;
+        return true;
+    };
+
     // Optional wire-symbol remap: brokers quote the same instrument under
     // different names ("BTCUSD" vs "BTCUSD.m") — canonicalize at the door so
     // both venues feed one strategy symbol. "symbol_map": "FROM=TO, ..."
@@ -578,6 +615,10 @@ int main(int argc, char** argv) {
 
     const auto    t_start           = std::chrono::steady_clock::now();
     std::uint64_t ticks_popped      = 0;
+    // startup readiness: entries gated until feeders + executors are all
+    // connected, then a short cooldown lets quotes settle
+    Nanos  ready_since      = 0;
+    bool   ready_announced  = false;
     std::uint64_t orders_sent_local = 0;
     std::unordered_map<std::uint64_t, SymbolEngine*> order_owner_;
     std::unordered_map<std::uint32_t, Nanos> last_tick_ns;
@@ -593,12 +634,88 @@ int main(int argc, char** argv) {
     const std::int64_t sl_pts =
         static_cast<std::int64_t>(std::llround(cfg.sl_points));
 
+    // Hedge pairs in flight (parallel ORDER_INTENT dispatch)
+    std::vector<HedgePair> hedge_pairs;
+
     const auto bind_order = [&](std::uint64_t id, SymbolEngine* eng) {
         order_owner_[id] = eng;
         eng->orders_sent++;
         ++orders_sent_local;
         metrics_snap.orders_sent.fetch_add(1, std::memory_order_relaxed);
         metrics_snap.sym_orders[eng->slot].fetch_add(1, std::memory_order_relaxed);
+    };
+
+    // Close EVERY open ticket of an engine (close-by-position — the only
+    // reliable close on hedging accounts). Returns false if any close was
+    // rejected (those tickets stay in open_pos for a retry).
+    const auto close_all_positions = [&](SymbolEngine* eng,
+                                         const char* reason) -> bool {
+        if (eng->open_pos.empty()) return true;
+        bool all_ok = true;
+        std::vector<std::pair<std::uint64_t, Lots>> remaining;
+        const Side        pside = eng->keeper.side();
+        const Px          px    = eng->last_trade_px;
+        for (const auto& [ticket, vol] : eng->open_pos) {
+            OrderRequest o{};
+            o.venue_id    = eng->trade_venue;
+            o.side        = pside == Side::Buy ? Side::Sell : Side::Buy;
+            o.qty         = vol;
+            o.limit_price = px;
+            o.type        = OrderType::Market;
+            o.tif         = TimeInForce::IOC;
+            o.created_ns  = now_ns();
+            o.position_id = ticket;
+            std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
+            const auto id = venue->send_order(o);
+            if (id != 0) {
+                bind_order(id, eng);
+                eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
+                                           px);
+                eng->closing_tickets.push_back(ticket);
+                eng->closes++;
+                metrics_snap.sym_closes[eng->slot].fetch_add(
+                    1, std::memory_order_relaxed);
+                std::printf("CLOSE sent [%s] %s @ %s  pos=%llu id=%llu (%s)\n",
+                            eng->name.c_str(),
+                            lots_to_string(o.qty).c_str(),
+                            px_to_string(px).c_str(),
+                            static_cast<unsigned long long>(ticket),
+                            static_cast<unsigned long long>(id), reason);
+            } else {
+                remaining.emplace_back(ticket, vol);
+                all_ok = false;
+            }
+        }
+        eng->open_pos = std::move(remaining);
+        return all_ok;
+    };
+
+    // Targeted close of ONE position ticket (orphan revert): the EA derives
+    // the close direction from the position itself — the side here is a hint.
+    const auto close_one_ticket = [&](SymbolEngine* eng, std::uint64_t ticket,
+                                      Lots vol, const char* reason) -> bool {
+        OrderRequest o{};
+        o.venue_id    = eng->trade_venue;
+        o.side        = eng->keeper.side() == Side::Buy ? Side::Sell : Side::Buy;
+        o.qty         = vol;
+        o.type        = OrderType::Market;
+        o.tif         = TimeInForce::IOC;
+        o.created_ns  = now_ns();
+        o.position_id = ticket;
+        std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
+        const auto id = venue->send_order(o);
+        if (id == 0) return false;
+        bind_order(id, eng);
+        eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
+                                   eng->last_trade_px);
+        eng->closing_tickets.push_back(ticket);
+        eng->closes++;
+        metrics_snap.sym_closes[eng->slot].fetch_add(1, std::memory_order_relaxed);
+        std::printf("REVERT sent [%s] %s pos=%llu id=%llu (%s)\n",
+                    eng->name.c_str(), lots_to_string(vol).c_str(),
+                    static_cast<unsigned long long>(ticket),
+                    static_cast<unsigned long long>(id), reason);
+        return true;
     };
 
     TickData tick;
@@ -727,14 +844,91 @@ int main(int argc, char** argv) {
                     metrics_snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
                 }
 
-                if (rep->client_order_id == eng->entry_order_id && rep->position_id) {
-                    eng->open_position_id = rep->position_id;
-                    eng->entry_order_id   = 0;
-                    eng->entry_filled_ns  = now_ns();
+                // Hedge pair resolution (parallel ORDER_INTENT): each terminal
+                // report updates the pair it belongs to. An ORPHAN — one leg
+                // filled while its sibling was rejected — triggers the
+                // anti-unhedged revert: the filled leg is closed immediately.
+                // Both filled = hedge locked (entry gap frozen for the
+                // combined exit). Both rejected = clean discard.
+                {
+                    auto pit = std::find_if(
+                        hedge_pairs.begin(), hedge_pairs.end(),
+                        [&](const HedgePair& hp) {
+                            return hp.primary_id == rep->client_order_id ||
+                                   hp.mirror_id == rep->client_order_id;
+                        });
+                    if (pit != hedge_pairs.end()) {
+                        const bool is_prim =
+                            pit->primary_id == rep->client_order_id;
+                        const bool rejected =
+                            std::strcmp(rep->status, "REJECTED") == 0;
+                        const bool filled = !rejected && rep->position_id != 0;
+                        if (is_prim) {
+                            pit->prim_done   = true;
+                            pit->prim_filled = filled;
+                        } else {
+                            pit->mir_done    = true;
+                            pit->mir_filled  = filled;
+                        }
+                        if (pit->prim_done && pit->mir_done) {
+                            if (pit->prim_filled != pit->mir_filled) {
+                                SymbolEngine* orphan = pit->prim_filled
+                                                           ? pit->prim_eng
+                                                           : pit->mir_eng;
+                                std::printf("REVERT  orphan pair id=%llu/%llu — closing unhedged leg\n",
+                                            static_cast<unsigned long long>(pit->primary_id),
+                                            static_cast<unsigned long long>(pit->mirror_id));
+                                if (orphan != nullptr && !orphan->open_pos.empty())
+                                    close_one_ticket(
+                                        orphan, orphan->open_pos.back().first,
+                                        orphan->open_pos.back().second,
+                                        "orphan revert");
+                            } else if (pit->prim_filled) {
+                                // hedge locked: freeze the entry gap on BOTH
+                                // strategy instances for the combined exit
+                                if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                        pit->prim_eng->strat.get()))
+                                    tl->begin_pair();
+                                if (pit->mir_eng != nullptr)
+                                    if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
+                                            pit->mir_eng->strat.get()))
+                                        tl2->begin_pair();
+                                std::printf("PAIR   locked id=%llu/%llu\n",
+                                            static_cast<unsigned long long>(pit->primary_id),
+                                            static_cast<unsigned long long>(pit->mirror_id));
+                            } else {
+                                std::printf("PAIR   both rejected id=%llu/%llu — clean\n",
+                                            static_cast<unsigned long long>(pit->primary_id),
+                                            static_cast<unsigned long long>(pit->mirror_id));
+                            }
+                            hedge_pairs.erase(pit);
+                        }
+                    }
                 }
-                if (!eng->keeper.open()) {
-                    eng->open_position_id = 0;
-                    // pair leg closed: re-arm the strategy's entry detection
+
+                // per-ticket position book maintenance (hedging accounts):
+                // a fill whose position ticket is in closing_tickets = a
+                // confirmed close (drop the ticket); otherwise it is an
+                // entry position (new or volume update)
+                if (rep->position_id != 0) {
+                    auto& op  = eng->open_pos;
+                    auto& cl  = eng->closing_tickets;
+                    auto cit  = std::find(cl.begin(), cl.end(), rep->position_id);
+                    auto it   = std::find_if(op.begin(), op.end(),
+                        [&](const auto& p) { return p.first == rep->position_id; });
+                    if (cit != cl.end()) {
+                        cl.erase(cit);
+                        if (it != op.end()) op.erase(it);
+                    } else if (it != op.end()) {
+                        it->second = rep->filled_qty; // partial-fill volume update
+                    } else {
+                        op.emplace_back(rep->position_id, rep->filled_qty);
+                        eng->entry_filled_ns = now_ns();
+                    }
+                }
+                if (eng->open_pos.empty()) {
+                    // all pair legs closed: re-arm the strategy's entry detection
+                    eng->pair_armed = false;
                     if (eng->stg_type == "twoleg")
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 eng->strat.get()))
@@ -782,6 +976,24 @@ int main(int argc, char** argv) {
             }
         }
 
+        // startup readiness (per tick): both feeders + executors connected,
+        // then a short cooldown before the first entry
+        const bool sys_conn = system_ready();
+        if (sys_conn && ready_since == 0) {
+            ready_since = now_ns();
+            std::printf("SYSTEM  ready — cooldown %ds before entries\n",
+                        cfg.startup_cooldown_sec);
+        }
+        if (!sys_conn) ready_since = 0;
+        const bool entries_enabled =
+            sys_conn && ready_since != 0 &&
+            now_ns() - ready_since >=
+                static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
+        if (sys_conn && !ready_announced && entries_enabled) {
+            ready_announced = true;
+            std::printf("SYSTEM  entries ENABLED\n");
+        }
+
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
             std::printf("route MISS symbol=%s engines=%zu\n",
@@ -798,21 +1010,28 @@ int main(int argc, char** argv) {
 
             // exit management per engine — only on the venue this engine
             // trades (TwoLeg: engine A exits on broker-A ticks, B on B)
-            if (eng->keeper.open() && !eng->keeper.busy(now_ns()) &&
+            if (!eng->open_pos.empty() && eng->closing_tickets.empty() &&
+                !eng->keeper.busy(now_ns()) &&
                 tick.venue_id == eng->trade_venue) {
                 const Side        pside = eng->keeper.side();
                 const Px          pent  = eng->keeper.avg_entry();
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
+                eng->last_trade_px = px;
                 bool              exit_now = false;
                 std::int64_t      pts = 0;
                 if (eng->exit_mode == "combined_gap") {
-                    // FH_RegPipe-style combined exit: close the WHOLE pair
-                    // when the entry gap narrows by target points (profit) or
-                    // widens by stop points (gap stop, closes both legs).
-                    pts = static_cast<std::int64_t>(std::llround(
-                        eng->strat->dev_metric()));
-                    exit_now = pts >= eng->combined_target ||
-                               pts <= -eng->combined_stop;
+                    // per-leg profit points arm the pair exit (MaxTP/SL —
+                    // latch: once armed, the pair is held until the combined
+                    // target is reached; there is NO loss-side pair stop —
+                    // the hedge is held)
+                    pts = pside == Side::Buy ? (px - pent) / point_px
+                                             : (pent - px) / point_px;
+                    if (pts >= eng->leg_tp || pts <= -eng->leg_sl)
+                        eng->pair_armed = true;
+                    const std::int64_t gap_pts = static_cast<std::int64_t>(
+                        std::llround(eng->strat->dev_metric()));
+                    exit_now = eng->pair_armed &&
+                               gap_pts >= eng->combined_target;
                 } else if (eng->exit_mode == "at_mean") {
                     pts = static_cast<std::int64_t>(std::llround(
                         eng->strat->dev_metric()));
@@ -833,50 +1052,25 @@ int main(int argc, char** argv) {
                                              : (pent - px) / point_px;
                 }
                 if (exit_now) {
-                    OrderRequest o{};
-                    o.venue_id    = eng->trade_venue;
-                    o.side        = pside == Side::Buy ? Side::Sell : Side::Buy;
-                    o.qty         = eng->keeper.net_lots() < 0 ? -eng->keeper.net_lots()
-                                                               : eng->keeper.net_lots();
-                    o.limit_price = px;
-                    o.type        = OrderType::Market;
-                    o.tif         = TimeInForce::IOC;
-                    o.created_ns  = now_ns();
-                    o.position_id = eng->open_position_id;
-                    std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
-                    const auto id = venue->send_order(o);
-                    if (id != 0) {
-                        ++orders_sent_local;
-                        bind_order(id, eng);
-                        eng->keeper.register_order(id, /*is_exit=*/true, o.side,
-                                                   o.qty, px);
-                        eng->closes++;
-                        metrics_snap.sym_closes[eng->slot].fetch_add(
-                            1, std::memory_order_relaxed);
-                        std::printf("CLOSE sent [%s] %s @ %s  %+lld pts  id=%llu\n",
-                                    eng->name.c_str(),
-                                    lots_to_string(o.qty).c_str(),
-                                    px_to_string(px).c_str(),
-                                    static_cast<long long>(pts),
-                                    static_cast<unsigned long long>(id));
-                    } else {
-                        std::printf("CLOSE rejected by venue (not connected?)\n");
-                    }
+                    // close EVERY open ticket (stacked pairs = several
+                    // positions per engine on hedging accounts)
+                    close_all_positions(eng, "combined exit");
                 }
             }
 
             eng->strat->on_tick(tick);
 
             if (auto sig = eng->strat->poll_signal()) {
+                // startup readiness gate — no entries until everything wired
+                if (!entries_enabled) continue;
                 // TwoLeg: both engines share the same spread strategy; each
                 // executes only the side for its own venue (legacy strategies
                 // always signal their own venue, so this is a no-op for them).
                 if (sig->venue_id != eng->trade_venue) continue;
-                if (eng->keeper.open() || eng->keeper.busy(now_ns()))
-                    continue;
+                if (eng->keeper.busy(now_ns())) continue; // own order in flight
 
-                // TwoLeg hedge gate: the pair fires only when BOTH engines
-                // are flat — a one-sided entry would leave the book unhedged.
+                // Twin engine for the mirror leg (stacking allowed — the twin
+                // may already carry legs; each fill is its own hedged ticket).
                 SymbolEngine* twin = nullptr;
                 if (eng->stg_type == "twoleg" && eng->hedge_mirror) {
                     const std::uint32_t mirror_venue =
@@ -888,37 +1082,45 @@ int main(int argc, char** argv) {
                             e2->stg_type == "twoleg" &&
                             e2->trade_venue == mirror_venue)
                             twin = e2.get();
-                    if (twin == nullptr || twin == eng ||
-                        twin->keeper.open() || twin->keeper.busy(now_ns())) {
-                        static Nanos last_pair_skip = 0;
-                        if (now_ns() - last_pair_skip > 5000000000LL) {
-                            std::printf("SKIP  [%s] hedge pair — twin [%s] not flat\n",
-                                        eng->name.c_str(),
-                                        twin ? twin->name.c_str() : "?");
-                            last_pair_skip = now_ns();
-                        }
+                    if (twin == nullptr || twin == eng) {
+                        std::printf("SKIP  [%s] no twin engine for hedge pair\n",
+                                    eng->name.c_str());
                         continue;
                     }
                 }
 
-                // Hard cap on concurrently open positions per symbol
-                // (TwoLeg hedge pair = 2 engines = 2 positions).
-                {
-                    std::size_t open_count = 0;
-                    for (const auto& e2 : engines)
-                        if (e2->symbol == eng->symbol && e2->keeper.open())
-                            ++open_count;
-                    if (open_count >=
-                        static_cast<std::size_t>(limits.max_open_positions)) {
-                        static Nanos last_cap_warn = 0;
-                        if (now_ns() - last_cap_warn > 5000000000LL) {
-                            std::printf("SKIP  [%s] max_open_positions=%d reached (%zu open)\n",
-                                        eng->symbol.c_str(),
-                                        limits.max_open_positions, open_count);
-                            last_cap_warn = now_ns();
-                        }
-                        continue;
+                // Rule #2 — on a new gap event:
+                //   any leg met its MaxTP/SL  -> HOLD (combined target running)
+                //   otherwise                -> stack another hedge pair up to
+                //                               max_open_positions, with the
+                //                               min_order_time_sec cooldown
+                bool any_armed = false;
+                std::size_t open_count = 0;
+                for (const auto& e2 : engines)
+                    if (e2->symbol == eng->symbol) {
+                        if (!e2->open_pos.empty()) ++open_count;
+                        if (e2->pair_armed) any_armed = true;
                     }
+                if (any_armed) {
+                    static Nanos last_hold = 0;
+                    if (now_ns() - last_hold > 5000000000LL) {
+                        std::printf("HOLD  [%s] leg MaxTP/SL met — running combined target %lld pts\n",
+                                    eng->symbol.c_str(),
+                                    static_cast<long long>(eng->combined_target));
+                        last_hold = now_ns();
+                    }
+                    continue;
+                }
+                if (open_count >=
+                    static_cast<std::size_t>(limits.max_open_positions)) {
+                    static Nanos last_cap = 0;
+                    if (now_ns() - last_cap > 5000000000LL) {
+                        std::printf("SKIP  [%s] max_open_positions=%d reached (%zu open)\n",
+                                    eng->symbol.c_str(),
+                                    limits.max_open_positions, open_count);
+                        last_cap = now_ns();
+                    }
+                    continue;
                 }
                 const bool both_fresh = stale_limit_ns <= 0 ||
                     ([&] {
@@ -977,16 +1179,16 @@ int main(int argc, char** argv) {
                 bind_order(id, eng);
                 eng->keeper.register_order(id, /*is_exit=*/false, sig->side,
                                            sig->qty, sig->reference_price);
-                eng->entry_order_id = id;
                 std::printf("OPEN  sent [%s] %s ref=%s conf=%.2f id=%llu\n",
                             eng->name.c_str(), lots_to_string(sig->qty).c_str(),
                             px_to_string(sig->reference_price).c_str(),
                             sig->confidence, static_cast<unsigned long long>(id));
 
-                // TwoLeg hedge pair (FH_RegPipe ORDER_INTENT semantics): the
-                // gate above guaranteed the twin engine is flat — fire the
-                // OPPOSITE entry on the sibling venue so the combined book is
-                // market-neutral. The mirror leg exits via its own TP/SL.
+                // TwoLeg hedge pair (parallel ORDER_INTENT): the OPPOSITE entry
+                // fires SIMULTANEOUSLY with the primary — zero wait for the
+                // primary's broker RTT. Orphan protection lives in the report
+                // handler: one leg filled + sibling rejected = the filled leg
+                // is reverted immediately.
                 if (eng->stg_type == "twoleg" && eng->hedge_mirror &&
                     twin != nullptr) {
                     OrderRequest m{};
@@ -997,31 +1199,21 @@ int main(int argc, char** argv) {
                     m.tif        = TimeInForce::FOK;
                     m.created_ns = now_ns();
                     std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
-                        const auto mid = venue->send_order(m);
-                        if (mid != 0) {
-                            bind_order(mid, twin);
-                            twin->keeper.register_order(mid, /*is_exit=*/false,
-                                                        m.side, m.qty, 0);
-                            twin->entry_order_id = mid;
-                            std::printf("MIRROR sent [%s] %s %s id=%llu\n",
-                                        twin->name.c_str(),
-                                        m.side == Side::Buy ? "BUY" : "SELL",
-                                        lots_to_string(m.qty).c_str(),
-                                        static_cast<unsigned long long>(mid));
-                            // pair is live: freeze the entry gap on BOTH
-                            // strategy instances for the combined exit
-                            if (auto* tl =
-                                    dynamic_cast<TwoLegSpreadStrategy*>(
-                                        eng->strat.get()))
-                                tl->begin_pair();
-                            if (auto* tl2 =
-                                    dynamic_cast<TwoLegSpreadStrategy*>(
-                                        twin->strat.get()))
-                                tl2->begin_pair();
-                        } else {
-                        std::printf(
-                            "WARN  [%s] mirror leg FAILED — book UNHEDGED\n",
-                            eng->name.c_str());
+                    const auto mid = venue->send_order(m);
+                    hedge_pairs.push_back({id, mid, eng, twin, false, false,
+                                           false, false});
+                    if (mid != 0) {
+                        bind_order(mid, twin);
+                        twin->keeper.register_order(mid, /*is_exit=*/false,
+                                                    m.side, m.qty, 0);
+                        std::printf("MIRROR sent [%s] %s %s id=%llu (parallel)\n",
+                                    twin->name.c_str(),
+                                    m.side == Side::Buy ? "BUY" : "SELL",
+                                    lots_to_string(m.qty).c_str(),
+                                    static_cast<unsigned long long>(mid));
+                    } else {
+                        std::printf("WARN  [%s] mirror dispatch FAILED — orphan machinery armed\n",
+                                    twin->name.c_str());
                     }
                 }
             }

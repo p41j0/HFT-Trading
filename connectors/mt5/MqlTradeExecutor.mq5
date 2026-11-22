@@ -225,6 +225,15 @@ void HandleCommand(string line)
    double lots     = StringToDouble(parts[4]);
    ulong posTicket = (ulong)StringToInteger(parts[5]);
 
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ||
+      !MQLInfoInteger(MQL_TRADE_ALLOWED))
+     {
+      PrintFormat("❌ ORDER %I64u: ALGO TRADING OFF — aktifkan tombol Algo Trading "
+                  "di toolbar terminal + ceklis 'Allow Algo Trading' pada EA", cmdId);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
+
    double lotsNorm = NormalizeVolume(lots);
    if(lotsNorm <= 0)
      {

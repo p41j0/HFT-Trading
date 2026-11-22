@@ -107,6 +107,8 @@ struct AppConfig {
     int max_runtime_sec = 10; // safety stop for replay/udp; 0 = run until Ctrl-C
     int close_after_sec = 0;  // force exit N seconds after entry fill (0 = off;
                               // dedicated Open->Close connection test)
+    int startup_cooldown_sec = 5; // entries gated until feeders+executors are
+                                  // connected, then this cooldown elapses
     // Venue staleness watchdog: entries are gated unless BOTH venues ticked
     // within this window (seconds; 0 = disabled). Prevents trading on stale
     // feeds (plan Risk 2: market data gaps).

@@ -136,6 +136,7 @@ public:
     TcpSource& operator=(const TcpSource&) = delete;
 
     std::size_t poll(TickBuffer& sink) override;
+    bool feeder_connected() const noexcept { return client_fd_ >= 0; }
 
 private:
     std::uint16_t       port_;

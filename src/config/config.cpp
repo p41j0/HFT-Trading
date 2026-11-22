@@ -163,6 +163,8 @@ AppConfig load_app_config(const std::string& path) {
     cfg.sl_points         = get_num(s, "sl_points", cfg.sl_points);
     cfg.max_runtime_sec   = get_int(s, "max_runtime_sec", cfg.max_runtime_sec);
     cfg.close_after_sec   = get_int(s, "close_after_sec", cfg.close_after_sec);
+    cfg.startup_cooldown_sec = get_int(s, "startup_cooldown_sec",
+                                       cfg.startup_cooldown_sec);
     cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
     return cfg;
 }
