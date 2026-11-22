@@ -237,11 +237,13 @@ public:
     ModelCheckpoint(const std::string& dir, std::chrono::seconds interval)
         : dir_(dir), interval_(interval), last_save_(std::chrono::steady_clock::now()) {}
 
-    // Check if checkpoint is due and save if needed
+    // Check if checkpoint is due and save if needed. The first call always
+    // saves (startup snapshot); afterwards the interval gates it.
     bool maybe_checkpoint(const MlModel& model, const std::string& base_name) {
         std::lock_guard<std::mutex> lock(save_mutex_);
         auto now = std::chrono::steady_clock::now();
-        if (now - last_save_ < interval_) return false;
+        if (!first_call_ && now - last_save_ < interval_) return false;
+        first_call_ = false;
 
         std::string path = dir_ + "/" + base_name + ".json";
         std::ofstream f(path);
@@ -284,13 +286,14 @@ public:
 
     void reset_timer() {
         std::lock_guard<std::mutex> lock(save_mutex_);
-        last_save_ = std::chrono::steady_clock::now();
+        last_save_ = std::chrono::steady_clock::now() - interval_; // due now
     }
 
 private:
     std::string dir_;
     std::chrono::seconds interval_;
     std::chrono::steady_clock::time_point last_save_;
+    bool first_call_ = true;
     std::mutex save_mutex_;
 };
 

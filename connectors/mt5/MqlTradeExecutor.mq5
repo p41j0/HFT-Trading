@@ -1,0 +1,440 @@
+//+------------------------------------------------------------------+
+//|                                             MqlTradeExecutor.mq5 |
+//|  HFT Platform — MT5 executor EA (engine → EA order leg)          |
+//|                                                                  |
+//|  Connects as a TCP CLIENT to the platform's EaOrderVenue         |
+//|  (order_venue "ea", ea_port default 127.0.0.1:21003). The engine |
+//|  sends one command per line ('|' separator):                     |
+//|                                                                  |
+//|    ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket> |
+//|    ORDER|7|BUY|EURUSD|0.01|0        → market buy 0.01 (open)     |
+//|    ORDER|8|SELL|EURUSD|0.01|123456  → close 0.01 of position     |
+//|                                                                  |
+//|  and the EA answers, one line per deal:                          |
+//|                                                                  |
+//|    REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|    |
+//|    <position_ticket>                                             |
+//|    REPORT|7|FILLED|0.01|1.08456|987654321                        |
+//|                                                                  |
+//|  Execution: OrderSendAsync + OnTradeTransaction (same fast path  |
+//|  as FH_RegPipe v4.10: async, sub-ms handler, µs telemetry).      |
+//|  Volume: command lots are in LOTS (engine sends exact decimals); |
+//|  fill reports carry the deal volume actually executed.           |
+//|                                                                  |
+//|  Setup: attach to a chart of the symbol to trade, allow          |
+//|  "Algorithmic trading", keep hft_mvp running with                |
+//|  order_venue "ea" (ea_port must match InpPort).                  |
+//+------------------------------------------------------------------+
+#property copyright "HFT Platform MVP"
+#property version   "1.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+
+input string InpHost           = "127.0.0.1"; // Platform host (EaOrderVenue)
+input int    InpPort           = 21003;       // EaOrderVenue port (ea_port)
+input int    InpReconnectSec   = 5;           // Reconnect delay, seconds
+input ulong  InpMaxSlippage    = 10;          // Deviation, points
+input string InpSymbolOverride = "";          // Trade this instead of chart symbol ("" = chart)
+
+int      g_socket       = INVALID_HANDLE;
+datetime g_last_attempt = 0;
+string   g_trade_symbol = "";
+
+CTrade            g_trade;
+MqlTradeRequest   g_req_tpl;
+uchar             g_rx[];
+
+// pending command tracking: command id → order ticket (FH_RegPipe pattern)
+#define TRACK_CAP 64
+ulong  g_cmdId[TRACK_CAP];
+ulong  g_ticket[TRACK_CAP];
+ulong  g_tSent[TRACK_CAP];
+int    g_side[TRACK_CAP];       // 1 = in use, 0 = free
+
+ulong  g_nextUnknownWarn = 0;
+
+int OnInit()
+  {
+   g_trade_symbol = (InpSymbolOverride != "" ? InpSymbolOverride : _Symbol);
+
+   ZeroMemory(g_req_tpl);
+   g_req_tpl.action    = TRADE_ACTION_DEAL;
+   g_req_tpl.symbol    = g_trade_symbol;
+   g_req_tpl.deviation = InpMaxSlippage;
+   g_req_tpl.magic     = 0;     // manual-look: no magic, no comment
+   g_req_tpl.comment   = "";
+
+   long filling = SymbolInfoInteger(g_trade_symbol, SYMBOL_FILLING_MODE);
+   if((filling & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
+      g_req_tpl.type_filling = ORDER_FILLING_FOK;
+   else if((filling & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
+      g_req_tpl.type_filling = ORDER_FILLING_IOC;
+   else
+      g_req_tpl.type_filling = ORDER_FILLING_RETURN;
+
+   EventSetMillisecondTimer(5);   // 5 ms command drain (FH_RegPipe cadence)
+   PrintFormat("EA executor: symbol=%s → %s:%d", g_trade_symbol, InpHost, InpPort);
+   return INIT_SUCCEEDED;
+  }
+
+void OnDeinit(const int reason)
+  {
+   EventKillTimer();
+   if(g_socket != INVALID_HANDLE)
+     {
+      SocketClose(g_socket);
+      g_socket = INVALID_HANDLE;
+     }
+  }
+
+void OnTimer() { ProcessSocket(); PushAudit(); }
+void OnTick()  { ProcessSocket(); }
+
+//-------------------------------------------------------------------
+// AUDIT push (ground truth): every ~5s tell the engine how many positions
+// THIS terminal actually holds for the trade symbol and the net volume.
+// Engine books say flat? Terminal says otherwise? This line settles it.
+//-------------------------------------------------------------------
+int g_auditTick = 0;
+int g_auditLastCount = -1;
+
+void PushAudit()
+  {
+   if(g_socket == INVALID_HANDLE) return;
+   if(++g_auditTick < 400) return;    // 5 ms timer -> ~every 2 s
+   g_auditTick = 0;
+
+   int    count = 0;
+   double net   = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(PositionGetTicket(i) == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_trade_symbol) continue;
+      count++;
+      long   type = PositionGetInteger(POSITION_TYPE);
+      double vol  = PositionGetDouble(POSITION_VOLUME);
+      net += (type == POSITION_TYPE_BUY) ? vol : -vol;
+     }
+   if(count != g_auditLastCount)
+      PrintFormat("📊 positions %s: %d open (net %.2f)", g_trade_symbol, count, net);
+   g_auditLastCount = count;
+   string frame = StringFormat("AUDIT|%s|%d|%.2f\n",
+                               g_trade_symbol, count, net);
+   uchar bytes[];
+   int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
+   if(len > 0 && bytes[len - 1] == 0) len--;
+   SocketSend(g_socket, bytes, len);
+  }
+
+void ProcessSocket()
+  {
+   // self-healing: a socket handle whose TCP peer is gone (engine restart)
+   // must be closed or the EA never retries — same guard as the feeder
+   if(g_socket != INVALID_HANDLE && !SocketIsConnected(g_socket))
+     {
+      PrintFormat("EA executor: connection lost — reconnecting");
+      SocketClose(g_socket);
+      g_socket = INVALID_HANDLE;
+     }
+
+   if(g_socket == INVALID_HANDLE)
+     {
+      datetime now = TimeLocal();
+      if(now - g_last_attempt < InpReconnectSec) return;
+      g_last_attempt = now;
+      g_socket = SocketCreate();
+      if(g_socket == INVALID_HANDLE) return;
+      if(!SocketConnect(g_socket, InpHost, InpPort, 3000))
+        {
+         PrintFormat("EA executor: connect %s:%d failed (err %d) — retry %ds",
+                     InpHost, InpPort, GetLastError(), InpReconnectSec);
+         SocketClose(g_socket);
+         g_socket = INVALID_HANDLE;
+         return;
+        }
+      PrintFormat("EA executor: CONNECTED to %s:%d", InpHost, InpPort);
+      return;
+     }
+
+   //---------------------------------------------------------------
+   // Drain command stream (may contain several frames per read).
+   //---------------------------------------------------------------
+   uint avail = SocketIsReadable(g_socket);
+   if(avail == 0) return;
+
+   uchar data[];
+   uint read = SocketRead(g_socket, data, avail, 100);
+   if(read == 0) return;
+
+   int old = ArraySize(g_rx);
+   ArrayResize(g_rx, old + (int)read);
+   for(int i = 0; i < (int)read; i++) g_rx[old + i] = data[i];
+   ProcessBuffer();
+  }
+
+void ProcessBuffer()
+  {
+   int size  = ArraySize(g_rx);
+   int start = 0;
+   while(true)
+     {
+      int nl = -1;
+      for(int i = start; i < size; i++)
+         if(g_rx[i] == '\n') { nl = i; break; }
+      if(nl < 0) break;
+
+      string line = "";
+      for(int i = start; i < nl; i++)
+         line += CharToString((uchar)g_rx[i]);
+      StringReplace(line, "\r", "");
+      start = nl + 1;
+
+      if(StringLen(line) > 0)
+         HandleCommand(line);
+     }
+   if(start > 0)
+     {
+      int rem = size - start;
+      ArrayResize(g_rx, rem);
+      for(int i = 0; i < rem; i++) g_rx[i] = g_rx[start + i];
+     }
+   if(ArraySize(g_rx) > 65536) ArrayResize(g_rx, 0); // runaway — drop
+  }
+
+//-------------------------------------------------------------------
+// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+//-------------------------------------------------------------------
+void HandleCommand(string line)
+  {
+   string parts[];
+   int n = StringSplit(line, '|', parts);
+   if(n < 6 || parts[0] != "ORDER")
+     {
+      ulong now = GetTickCount64();
+      if(now > g_nextUnknownWarn)
+        {
+         PrintFormat("⚠️ unknown line from engine: '%s'", line);
+         g_nextUnknownWarn = now + 10000;
+        }
+      return;
+     }
+
+   ulong cmdId     = (ulong)StringToInteger(parts[1]);
+   string sideS    = parts[2];
+   double lots     = StringToDouble(parts[4]);
+   ulong posTicket = (ulong)StringToInteger(parts[5]);
+
+   double lotsNorm = NormalizeVolume(lots);
+   if(lotsNorm <= 0)
+     {
+      PrintFormat("❌ ORDER %I64u: volume %.2f below min/step", cmdId, lots);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
+
+   MqlTradeRequest req = g_req_tpl;
+   MqlTradeResult  res = {};
+   req.volume = lotsNorm;
+
+   bool sent = false;
+   if(posTicket > 0)
+     {
+      //---------------------------------------------------------------
+      // CLOSE-BY-POSITION (the ONLY reliable close on a HEDGING account):
+      // an opposite-side order would OPEN a new position, not close. Any
+      // command carrying a position ticket closes that exact position —
+      // direction is derived from the position itself.
+      //---------------------------------------------------------------
+      if(!PositionSelectByTicket(posTicket))
+        {
+         PrintFormat("❌ ORDER %I64u: position %I64u not found", cmdId, posTicket);
+         SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+         return;
+        }
+      long ptype  = PositionGetInteger(POSITION_TYPE);
+      req.position = posTicket;
+      req.type     = (ptype == POSITION_TYPE_BUY) ? ORDER_TYPE_SELL
+                                                  : ORDER_TYPE_BUY;
+      req.price    = (ptype == POSITION_TYPE_BUY)
+                     ? SymbolInfoDouble(g_trade_symbol, SYMBOL_BID)
+                     : SymbolInfoDouble(g_trade_symbol, SYMBOL_ASK);
+      sent = OrderSendAsync(req, res);
+     }
+   else if(sideS == "BUY")
+     {
+      req.type  = ORDER_TYPE_BUY;
+      req.price = SymbolInfoDouble(g_trade_symbol, SYMBOL_ASK);
+      sent      = OrderSendAsync(req, res);
+     }
+   else if(sideS == "SELL")
+     {
+      req.type  = ORDER_TYPE_SELL;
+      req.price = SymbolInfoDouble(g_trade_symbol, SYMBOL_BID);
+      sent      = OrderSendAsync(req, res);
+     }
+   else
+     {
+      PrintFormat("❌ ORDER %I64u: unknown side '%s'", cmdId, sideS);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
+
+   if(!sent)
+     {
+      PrintFormat("❌ ORDER %I64u: OrderSendAsync failed (err %d)",
+                  cmdId, GetLastError());
+      SendReport(cmdId, "REJECTED", 0.0,
+                 SymbolInfoDouble(g_trade_symbol, SYMBOL_BID), posTicket);
+      return;
+     }
+
+   TrackPushPending(cmdId, GetMicrosecondCount());
+   PrintFormat("⚡ ORDER %I64u %s %.2f sent (async)",
+               cmdId, sideS, lotsNorm);
+  }
+
+//-------------------------------------------------------------------
+// Track helpers (FH_RegPipe v4.10 pattern): OrderSendAsync returns the
+// ticket via TRADE_TRANSACTION_ORDER_ADD, NOT in res.order — so sent
+// commands wait in a FIFO; ORDER_ADD binds the real ticket, DEAL_ADD
+// matches by it and reports.
+//-------------------------------------------------------------------
+ulong g_fifoCmd[TRACK_CAP];  // commands awaiting their ticket
+ulong g_fifoTS[TRACK_CAP];
+int   g_fifoHead = 0, g_fifoTail = 0, g_fifoCount = 0;
+
+void TrackPushPending(ulong cmdId, ulong tSent)
+  {
+   if(g_fifoCount >= TRACK_CAP)   // overwrite oldest
+     { g_fifoHead = (g_fifoHead + 1) % TRACK_CAP; g_fifoCount--; }
+   g_fifoCmd[g_fifoTail]  = cmdId;
+   g_fifoTS[g_fifoTail]   = tSent;
+   g_fifoTail = (g_fifoTail + 1) % TRACK_CAP;
+   g_fifoCount++;
+  }
+
+bool TrackPopPending(ulong &cmdId, ulong &tSent)
+  {
+   if(g_fifoCount <= 0) return false;
+   cmdId  = g_fifoCmd[g_fifoHead];
+   tSent  = g_fifoTS[g_fifoHead];
+   g_fifoHead = (g_fifoHead + 1) % TRACK_CAP;
+   g_fifoCount--;
+   return true;
+  }
+
+void TrackBind(ulong cmdId, ulong ticket, ulong tSent)
+  {
+   int slot = -1;
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(g_side[i] == 0) { slot = i; break; }
+   if(slot < 0) slot = 0;   // overwrite oldest
+   g_cmdId[slot]  = cmdId;
+   g_ticket[slot] = ticket;
+   g_tSent[slot]  = tSent;
+   g_side[slot]   = 1;
+  }
+
+int TrackFindByTicket(ulong ticket)
+  {
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(g_side[i] != 0 && g_ticket[i] == ticket) return i;
+   return -1;
+  }
+
+void TrackFree(int idx)
+  {
+   if(idx >= 0 && idx < TRACK_CAP) g_side[idx] = 0;
+  }
+
+//-------------------------------------------------------------------
+// Report line back to the engine
+//-------------------------------------------------------------------
+void SendReport(ulong cmdId, string status, double lots, double price,
+                ulong posTicket)
+  {
+   if(g_socket == INVALID_HANDLE) return;
+   string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u\n",
+                               cmdId, status, lots, price, posTicket);
+   uchar bytes[];
+   int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
+   if(len > 0 && bytes[len - 1] == 0) len--; // drop the NUL terminator
+   SocketSend(g_socket, bytes, len);
+   PrintFormat("→ %s", frame);
+  }
+
+//-------------------------------------------------------------------
+// OnTradeTransaction: async fills → REPORT lines (FH_RegPipe pattern)
+//-------------------------------------------------------------------
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+  {
+   if(trans.type == TRADE_TRANSACTION_ORDER_ADD)
+     {
+      // bind the async command to its real ticket (FIFO order — one
+      // order in flight at a time: engine paces via risk spacing)
+      ulong cmdId = 0, tSent = 0;
+      if(TrackPopPending(cmdId, tSent))
+        {
+         TrackBind(cmdId, trans.order, tSent);
+         PrintFormat("⚡ ORDER %I64u accepted as order %I64u", cmdId, trans.order);
+        }
+      return;
+     }
+
+   if(trans.type == TRADE_TRANSACTION_ORDER_DELETE)
+     {
+      // rejected orders land in history immediately (async rejects too)
+      long state = -1;
+      if(HistoryOrderSelect(trans.order))
+         state = HistoryOrderGetInteger(trans.order, ORDER_STATE);
+      if(state == ORDER_STATE_REJECTED)
+        {
+         int idx = TrackFindByTicket(trans.order);
+         if(idx >= 0)
+           {
+            PrintFormat("❌ ORDER %I64u (ticket %I64u) REJECTED",
+                        g_cmdId[idx], trans.order);
+            SendReport(g_cmdId[idx], "REJECTED", 0.0,
+                       SymbolInfoDouble(g_trade_symbol, SYMBOL_BID), 0);
+            TrackFree(idx);
+           }
+        }
+      return;
+     }
+
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
+
+   ulong dealTicket = trans.deal;
+   if(!HistoryDealSelect(dealTicket)) return;
+   ulong orderTicket = HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+   ulong posTicket   = HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+
+   int idx = TrackFindByTicket(orderTicket);
+   if(idx < 0) return;                       // not an order we sent
+
+   double dealLots  = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+   double dealPrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+   ulong  cmdId     = g_cmdId[idx];
+
+   PrintFormat("🎯 ORDER %I64u filled %.2f @ %.8f (pos %I64u) | %.3f ms",
+               cmdId, dealLots, dealPrice, posTicket,
+               (GetMicrosecondCount() - g_tSent[idx]) / 1000.0);
+
+   SendReport(cmdId, "FILLED", dealLots, dealPrice, posTicket);
+   TrackFree(idx);
+  }
+
+//-------------------------------------------------------------------
+double NormalizeVolume(double vol)
+  {
+   double step   = SymbolInfoDouble(g_trade_symbol, SYMBOL_VOLUME_STEP);
+   double minLot = SymbolInfoDouble(g_trade_symbol, SYMBOL_VOLUME_MIN);
+   if(step <= 0) step = 0.01;
+   double norm = MathFloor(vol / step + 0.5) * step;
+   if(norm < minLot) return 0.0;
+   return norm;
+  }
+//+------------------------------------------------------------------+

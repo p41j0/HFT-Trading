@@ -1,0 +1,67 @@
+#pragma once
+// EA executor adapter — the engine→MT5 leg of the OneLeg/TwoLeg setup.
+//
+// The platform LISTENS on a TCP port; the MQL5 EA (MqlTradeExecutor.mq5,
+// connectors/mt5/) connects as a client (MQL5 sockets are client-only) and
+// acts on one command per line:
+//
+//   ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+//   e.g. ORDER|7|BUY|EURUSD|0.01|0        (market buy 0.01 lot, open)
+//        ORDER|8|SELL|EURUSD|0.01|123456  (close 0.01 from position 123456)
+//
+// and answers, one report per line:
+//
+//   REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<position_ticket>
+//   e.g. REPORT|7|FILLED|0.01|1.08456|987654321
+//
+// '|' is the field separator, '\n' the terminator — same wire style as
+// TcpSource/MqlPriceFeeder (FIX-ish frames, '|' as SOH substitute).
+// Prices/volumes are decimal strings parsed EXACTLY via parse_px/parse_lots
+// (no floats on the engine side; the EA formats with %.8f / %.2f).
+//
+// Order ids are engine-allocated. Orders sent while no EA client is
+// attached are allocated an id and immediately reported REJECTED
+// ("EA_DISCONNECTED") so PositionKeeper clears its pending state.
+#include "execution.hpp"
+
+#include <deque>
+#include <string>
+
+namespace hft {
+
+// Wire helpers (public for unit tests).
+std::string build_ea_command(const OrderRequest& req, std::uint64_t id);
+bool parse_ea_report(const std::string& line, ExecutionReport& out);
+
+// IOrderVenue over a listener that accepts one MQL5 EA client.
+class EaOrderVenue final : public IOrderVenue {
+public:
+    // id_base separates per-venue id spaces when several executors run in
+    // one process (TwoLeg): venue A base 1'000'000, venue B 2'000'000, ...
+    EaOrderVenue(std::uint16_t port, std::string symbol_note = "",
+                 std::uint64_t id_base = 1);
+    ~EaOrderVenue() override;
+
+    EaOrderVenue(const EaOrderVenue&)            = delete;
+    EaOrderVenue& operator=(const EaOrderVenue&) = delete;
+
+    std::uint64_t send_order(const OrderRequest& req) override;
+    std::optional<ExecutionReport> poll_report() override;
+
+    bool ea_connected() const noexcept { return client_fd_ >= 0; }
+    std::uint64_t dropped_orders() const noexcept { return dropped_; }
+
+private:
+    void accept_client();
+
+    std::uint16_t port_;
+    std::string   symbol_note_;
+    std::intptr_t listen_fd_ = -1;
+    std::intptr_t client_fd_ = -1;
+    std::string   acc_;
+    std::deque<ExecutionReport> reports_;
+    std::uint64_t next_id_  = 1;   // starts at id_base
+    std::uint64_t dropped_  = 0;
+};
+
+} // namespace hft

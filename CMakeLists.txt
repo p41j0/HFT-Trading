@@ -46,11 +46,13 @@ add_library(hft_core
     src/market_data/ctrader_session.cpp
     src/market_data/truefx_source.cpp
     src/strategy/momentum_arbitrage.cpp
+    src/strategy/two_leg_spread.cpp
     src/strategy/ml_strategy.cpp
     src/risk/risk_manager.cpp
     src/risk/position.cpp
     src/execution/fix_gateway.cpp
     src/execution/fix_order_session.cpp
+    src/execution/ea_executor.cpp
     src/metrics/metrics.cpp
     src/persistence/tick_writer.cpp
     src/config/config.cpp
@@ -65,6 +67,11 @@ endif()
 if(HFT_ENABLE_DPDK)
     target_include_directories(hft_core SYSTEM PUBLIC ${DPDK_INCLUDE_DIRS})
     target_link_libraries(hft_core PUBLIC ${DPDK_LIBRARIES})
+    # DPDK headers (rte_memcpy et al.) use SSSE3 intrinsics — the TU that
+    # includes them must enable the target feature, the rest of the binary
+    # keeps the baseline ISA.
+    set_source_files_properties(src/market_data/sources.cpp PROPERTIES
+        COMPILE_OPTIONS "-mssse3")
 endif()
 
 add_executable(hft_mvp src/main.cpp)

@@ -1,0 +1,19 @@
+{
+  "mode": "replay",
+  "fast_venue_id": 1,
+  "slow_venue_id": 2,
+  "fast_replay_path": "data/fast_feed.fix",
+  "slow_replay_path": "data/slow_feed.fix",
+  "order_venue": "ea",
+  "ea_port": 21003,
+  "symbols": "EURUSD",
+  "point": 1e-05,
+  "min_gap_points": 25.0,
+  "lot": 0.01,
+  "tp_points": 1.0,
+  "sl_points": 7.0,
+  "max_runtime_sec": 20,
+  "metrics_port": 0,
+  "persist_ticks": false,
+  "EURUSD.engines": "momentum"
+}

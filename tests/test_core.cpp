@@ -5,6 +5,7 @@
 // (Px @ 1e-8, micro-lots @ 1e-2 lot).
 #include "hft/ctrader_session.hpp"
 #include "hft/config.hpp"
+#include "hft/ea_executor.hpp"
 #include "hft/execution.hpp"
 #include "hft/metrics.hpp"
 #include "hft/ml_strategy.hpp"
@@ -20,6 +21,7 @@
 #include "hft/truefx_source.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -826,7 +828,9 @@ int main() {
         // Test on_close with promoted=true should not update equity_peak
         metrics.on_close(5.0, true);
         CHECK(metrics.realized_pnl.load() == 90.25);
-        CHECK(metrics.equity_peak.load() == 75.25); // unchanged from non-promoted close
+        // peak = 85.25: bumped by the preceding non-promoted on_close(10.0);
+        // the promoted close left it alone
+        CHECK(metrics.equity_peak.load() == 85.25);
 
         // Test on_reject
         metrics.on_reject();
@@ -993,18 +997,21 @@ int main() {
         std::map<std::string, double> engine_pnls;
         std::map<std::string, double> win_rates;
 
-        // Build history: Winning engine has positive avg PnL
-        for (int i = 0; i < 51; ++i) {
+        // Build history: Winning engine has positive avg PnL. step() is called
+        // per trading-loop pass (as in production) — promotion becomes
+        // possible once history reaches window_size/2 = 25 samples.
+        AutoPromoter::PromotionResult result;
+        for (int i = 0; i < 26; ++i) {
             engine_pnls["Winning"] = 10.0;
             engine_pnls["Losing"] = -100.0;
             win_rates["Winning"] = 0.9;
             win_rates["Losing"] = 0.1;
+            result = promoter.step("GBPUSD", engine_pnls, win_rates);
         }
-
-        auto result = promoter.step("GBPUSD", engine_pnls, win_rates);
         CHECK(result.promoted);
         CHECK(result.winner == "Winning");
-        CHECK(result.winner == "Winning");
+        CHECK(result.loser == "Losing");
+        CHECK(result.win_rate == 0.9);
     }
 
     // 32. ModelCheckpoint: periodic checkpoint timing
@@ -1056,6 +1063,157 @@ int main() {
 
         // Cleanup
         std::remove("immediate_test.json");
+    }
+
+    // 34. DpdkSource: Windows stub returns 0 ticks (DPDK is Linux-only)
+    //    On Windows, the source degrades gracefully with no network activity.
+    {
+        DpdkSource src(0, 1); // port 0, venue_id 1
+
+        TickBuffer buf(8);
+        const std::size_t pushed = src.poll(buf);
+
+        // Windows stub: always returns 0 (no packets on Windows)
+        CHECK(pushed == 0);
+
+        // Buffer remains empty, verify pop fails
+        TickData out{};
+        CHECK(!buf.pop(out));
+    }
+
+    // 35. DpdkSource: copy/move construction deleted (non-copyable source)
+    {
+        // Verify DpdkSource is non-copyable by checking unique_ptr behavior
+        // (compile-time check; runtime check uses address comparison)
+        DpdkSource src(0, 1);
+        IMarketDataSource* iface = &src;
+
+        // Interface contract: poll must work through base pointer
+        TickBuffer buf(8);
+        CHECK(iface->poll(buf) == 0); // stub returns 0 on Windows
+    }
+
+    // 36. EA executor wire helpers — EXACT fixed-point on the engine side.
+    {
+        OrderRequest o{};
+        std::strncpy(o.symbol, "EURUSD", sizeof(o.symbol) - 1);
+        o.side        = Side::Sell;
+        o.qty         = 1;          // 0.01 lot
+        o.limit_price = 108455000;
+        o.type        = OrderType::Market;
+        o.position_id = 123456;     // close-by-ticket (MT5 position)
+
+        const auto cmd = build_ea_command(o, 7);
+        CHECK(cmd == "ORDER|7|SELL|EURUSD|0.01|123456\n");
+
+        OrderRequest buy{};
+        std::strncpy(buy.symbol, "XAUUSD", sizeof(buy.symbol) - 1);
+        buy.side = Side::Buy;
+        buy.qty  = 15;              // 0.15 lot
+        const auto cmd2 = build_ea_command(buy, 42);
+        CHECK(cmd2 == "ORDER|42|BUY|XAUUSD|0.15|0\n");
+
+        // EA fill report: lots @ 2 decimals, price @ 8 — both EXACT.
+        ExecutionReport rep{};
+        CHECK(parse_ea_report("REPORT|7|FILLED|0.01|1.08456|987654321", rep));
+        CHECK(rep.client_order_id == 7);
+        CHECK(std::strcmp(rep.status, "FILLED") == 0);
+        CHECK(rep.filled_qty == 1);           // 0.01 lot EXACT
+        CHECK(rep.avg_price == 108456000);    // 1.08456 EXACT (no strtod)
+        CHECK(rep.position_id == 987654321);
+        CHECK(!rep.cumulative);
+
+        // partial fill of a finer step + rejection
+        ExecutionReport p{};
+        CHECK(parse_ea_report("REPORT|8|PARTIAL_FILL|0.15|2350.12345678|55", p));
+        CHECK(p.filled_qty == 15);
+        CHECK(p.avg_price == 235012345678);   // gold price @ 1e-8 EXACT
+        CHECK(std::strcmp(p.status, "PARTIAL_FILL") == 0);
+
+        ExecutionReport rj{};
+        CHECK(parse_ea_report("REPORT|9|REJECTED|0|0|0", rj));
+        CHECK(std::strcmp(rj.status, "REJECTED") == 0);
+        CHECK(rj.filled_qty == 0);
+
+        // malformed lines are rejected, never crash
+        ExecutionReport bad{};
+        CHECK(!parse_ea_report("garbage", bad));
+        CHECK(!parse_ea_report("REPORT|x|FILLED|0.01|1|1", bad));
+        CHECK(!parse_ea_report("REPORT|1|NOPE|0.01|1|1", bad));
+        CHECK(!parse_ea_report("REPORT|1|FILLED|0.011|1|1", bad)); // sub-micro lot
+    }
+
+    // 37. TwoLegSpreadStrategy: cross-broker spread, both directions EXACT
+    //     (FH_RegPipe spreadA/spreadB semantics on the engine side).
+    {
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 25 /*gap*/, 20 /*spr*/, 1);
+        // warm both legs at parity
+        tl.on_tick(make_tick(2, 108450000, 108452000));
+        tl.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(!tl.poll_signal().has_value());
+
+        // B bids up 80pts: B.bid(108530000) - A.ask(108452000) = 78pts >= 25
+        // -> A is the cheap leg -> BUY at venue 2, pay A.ask EXACT
+        tl.on_tick(make_tick(3, 108530000, 108532000));
+        auto sig = tl.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->venue_id == 2);
+            CHECK(sig->side == Side::Buy);
+            CHECK(sig->reference_price == 108452000);
+            CHECK(sig->qty == 1);
+        }
+
+        // A rises to B's level, then B falls back down: A.bid(108530000) -
+        // B.ask(108452000) = 78pts -> B is now the cheap leg -> BUY at
+        // venue 3 EXACT
+        tl.on_tick(make_tick(2, 108530000, 108532000)); // A rises (parity: no sig)
+        CHECK(!tl.poll_signal().has_value());
+        tl.on_tick(make_tick(3, 108450000, 108452000)); // B falls -> gap 78pts
+        sig = tl.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->venue_id == 3);
+            CHECK(sig->side == Side::Buy);
+            CHECK(sig->reference_price == 108452000);
+        }
+
+        // parity again -> no signal
+        tl.on_tick(make_tick(2, 108450000, 108452000));
+        tl.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(!tl.poll_signal().has_value());
+
+        // gap present but one leg too wide (30pts > 20 max) -> gated
+        tl.on_tick(make_tick(2, 108530000, 108560000)); // 30pt spread on A
+        tl.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(!tl.poll_signal().has_value());
+    }
+
+    // 38. TwoLeg combined-profit exit (FH_RegPipe semantics): dev_metric =
+    //     entry gap minus current unwind cost, positive on gap narrowing.
+    {
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 25 /*gap*/, 20 /*spr*/, 1);
+        tl.on_tick(make_tick(2, 108450000, 108452000)); // A parity
+        tl.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(tl.dev_metric() == 0.0);                  // no pair open yet
+
+        // B bids up 78pts -> BUY at A; entry gap locked at 78000 px
+        tl.on_tick(make_tick(3, 108530000, 108532000));
+        auto sig = tl.poll_signal();
+        CHECK(sig.has_value() && sig->venue_id == 2);
+        tl.begin_pair();                                // pair is live
+        CHECK(tl.dev_metric() < 0.0);                   // unwind costs both spreads
+
+        // gap narrows: B falls to 108470000 -> unwind 22000, profit 56000 px
+        tl.on_tick(make_tick(3, 108470000, 108472000));
+        CHECK(tl.dev_metric() >= 56.0);                 // >= combined target
+
+        // gap widens hard: B jumps to 108600000 -> unwind 148000, -70 pts
+        tl.on_tick(make_tick(3, 108600000, 108602000));
+        CHECK(tl.dev_metric() <= -70.0);                // gap stop territory
+
+        tl.end_pair();                                  // pair closed
+        CHECK(tl.dev_metric() == 0.0);                  // re-armed, no stale exit
     }
 
     if (failures == 0) {

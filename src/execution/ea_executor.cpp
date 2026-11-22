@@ -1,0 +1,337 @@
+#include "hft/ea_executor.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <utility>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace hft {
+namespace {
+
+#ifdef _WIN32
+// One shared WSA init for all sockets in the process (same as sources.cpp).
+struct WsaInit {
+    WsaInit() { WSAStartup(MAKEWORD(2, 2), &data); }
+    ~WsaInit() { WSACleanup(); }
+    WSADATA data;
+};
+WsaInit& wsa() {
+    static WsaInit init;
+    return init;
+}
+#endif
+
+constexpr int kMaxReportsPerPoll = 64;
+constexpr std::size_t kAccLimit  = 65536; // runaway stream — drop
+
+void close_socket(std::intptr_t fd) {
+#ifdef _WIN32
+    if (fd >= 0) closesocket(static_cast<SOCKET>(fd));
+#else
+    if (fd >= 0) ::close(static_cast<int>(fd));
+#endif
+}
+
+// Send a full buffer on a socket; false = peer gone (caller disconnects).
+bool send_all(std::intptr_t fd, const std::string& data) {
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+#ifdef _WIN32
+        const int n = ::send(static_cast<SOCKET>(fd), data.data() + sent,
+                             static_cast<int>(data.size() - sent), 0);
+#else
+        const auto n = ::send(static_cast<int>(fd), data.data() + sent,
+                              data.size() - sent, MSG_NOSIGNAL);
+#endif
+        if (n <= 0) return false;
+        sent += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+} // namespace
+
+// --- wire helpers -----------------------------------------------------------
+
+// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>\n
+std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
+    std::string cmd;
+    cmd.reserve(48);
+    cmd += "ORDER|";
+    cmd += std::to_string(id);
+    cmd += '|';
+    cmd += req.side == Side::Buy ? "BUY" : "SELL";
+    cmd += '|';
+    cmd += req.symbol;
+    cmd += '|';
+    cmd += lots_to_string(req.qty);
+    cmd += '|';
+    cmd += std::to_string(req.position_id);
+    cmd += '\n';
+    return cmd;
+}
+
+// REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<position_ticket>
+bool parse_ea_report(const std::string& line, ExecutionReport& out) {
+    out = ExecutionReport{};
+    if (line.rfind("REPORT|", 0) != 0) return false;
+
+    std::size_t pos = 7;
+    const auto next_field = [&line](std::size_t& p) {
+        const std::size_t nl = line.find('|', p);
+        std::string f;
+        if (nl == std::string::npos) {
+            f = line.substr(p);
+            p = std::string::npos;
+        } else {
+            f = line.substr(p, nl - p);
+            p = nl + 1;
+        }
+        return f;
+    };
+
+    const std::string id_f  = next_field(pos);
+    const std::string st_f  = next_field(pos);
+    const std::string qty_f = next_field(pos);
+    const std::string px_f  = next_field(pos);
+    const std::string pos_f = next_field(pos);
+
+    if (id_f.empty() ||
+        std::any_of(id_f.begin(), id_f.end(),
+                    [](unsigned char c) { return c < '0' || c > '9'; }))
+        return false; // ids are engine-allocated positive integers
+
+    ExecutionReport rep{};
+    rep.client_order_id = std::strtoull(id_f.c_str(), nullptr, 10);
+    if (st_f == "FILLED")            std::strcpy(rep.status, "FILLED");
+    else if (st_f == "PARTIAL_FILL") std::strcpy(rep.status, "PARTIAL_FILL");
+    else if (st_f == "REJECTED")     std::strcpy(rep.status, "REJECTED");
+    else return false;
+    if (!parse_lots(qty_f, rep.filled_qty)) return false;
+    rep.avg_price   = parse_px(px_f);
+    rep.done_ns     = now_ns();
+    rep.cumulative  = false; // EA reports the volume OF THIS deal
+    rep.position_id = std::strtoull(pos_f.c_str(), nullptr, 10);
+    out = rep;
+    return true;
+}
+
+// --- venue ------------------------------------------------------------------
+
+EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
+                           std::uint64_t id_base)
+    : port_(port), symbol_note_(std::move(symbol_note)), next_id_(id_base) {
+#ifdef _WIN32
+    wsa();
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    listen_fd_ = static_cast<std::intptr_t>(s);
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return;
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    listen_fd_ = static_cast<std::intptr_t>(s);
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port_);
+
+#ifdef _WIN32
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(s, 1) == SOCKET_ERROR) {
+        std::printf("ea executor: bind/listen :%u FAILED (WSA err %d)\n",
+                    static_cast<unsigned>(port_), WSAGetLastError());
+        closesocket(s);
+        listen_fd_ = -1;
+    }
+#else
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+        listen(s, 1) < 0) {
+        std::printf("ea executor: bind/listen :%u FAILED (errno %d)\n",
+                    static_cast<unsigned>(port_), errno);
+        ::close(s);
+        listen_fd_ = -1;
+    }
+#endif
+}
+
+EaOrderVenue::~EaOrderVenue() {
+    close_socket(client_fd_);
+    close_socket(listen_fd_);
+}
+
+void EaOrderVenue::accept_client() {
+    if (listen_fd_ < 0) return;
+    if (client_fd_ >= 0) {
+        // slot taken: a SECOND EA (terminal pointing at the wrong venue port)
+        // is closed right away — loud failure beats a zombie connection
+#ifdef _WIN32
+        SOCKET extra = accept(static_cast<SOCKET>(listen_fd_), nullptr, nullptr);
+        if (extra != INVALID_SOCKET) {
+            std::printf("ea executor :%u: SECOND EA rejected (port already served)\n",
+                        static_cast<unsigned>(port_));
+            closesocket(extra);
+        }
+#else
+        const int extra = static_cast<int>(
+            accept(static_cast<int>(listen_fd_), nullptr, nullptr));
+        if (extra >= 0) {
+            std::printf("ea executor :%u: SECOND EA rejected (port already served)\n",
+                        static_cast<unsigned>(port_));
+            ::close(extra);
+        }
+#endif
+        return;
+    }
+#ifdef _WIN32
+    SOCKET c = accept(static_cast<SOCKET>(listen_fd_), nullptr, nullptr);
+    if (c != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(c, FIONBIO, &nb);
+        client_fd_ = static_cast<std::intptr_t>(c);
+        std::printf("ea executor :%u: EA client connected\n",
+                    static_cast<unsigned>(port_));
+    }
+#else
+    const int c = static_cast<int>(
+        accept(static_cast<int>(listen_fd_), nullptr, nullptr));
+    if (c >= 0) {
+        fcntl(c, F_SETFL, fcntl(c, F_GETFL, 0) | O_NONBLOCK);
+        client_fd_ = static_cast<std::intptr_t>(c);
+        std::printf("ea executor :%u: EA client connected\n",
+                    static_cast<unsigned>(port_));
+    }
+#endif
+}
+
+std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
+    accept_client(); // pick up a just-attached EA without waiting a poll
+    const auto id = next_id_++;
+    if (client_fd_ < 0) {
+        // No EA attached: reject immediately so the keeper clears pending.
+        ExecutionReport rej{};
+        rej.client_order_id = id;
+        std::strncpy(rej.status, "REJECTED", sizeof(rej.status) - 1);
+        rej.avg_price  = req.limit_price;
+        rej.done_ns    = now_ns();
+        reports_.push_back(std::move(rej));
+        ++dropped_;
+        return id;
+    }
+    const std::string cmd = build_ea_command(req, id);
+    if (!send_all(client_fd_, cmd)) {
+        // Peer vanished mid-send: disconnect; reject to keep books consistent.
+        close_socket(client_fd_);
+        client_fd_ = -1;
+        ExecutionReport rej{};
+        rej.client_order_id = id;
+        std::strncpy(rej.status, "REJECTED", sizeof(rej.status) - 1);
+        rej.avg_price  = req.limit_price;
+        rej.done_ns    = now_ns();
+        reports_.push_back(std::move(rej));
+        ++dropped_;
+        return id;
+    }
+    return id;
+}
+
+std::optional<ExecutionReport> EaOrderVenue::poll_report() {
+    accept_client();
+
+    // Drain socket -> lines -> parsed reports.
+    char buf[2048];
+    while (reports_.size() < kMaxReportsPerPoll) {
+        if (client_fd_ < 0) break;
+#ifdef _WIN32
+        const int n = ::recv(static_cast<SOCKET>(client_fd_), buf, sizeof(buf), 0);
+#else
+        const auto n = ::recv(static_cast<int>(client_fd_), buf, sizeof(buf), 0);
+#endif
+        if (n == 0) { // EA closed the connection
+            std::printf("ea executor :%u: EA client disconnected\n",
+                        static_cast<unsigned>(port_));
+            close_socket(client_fd_);
+            client_fd_ = -1;
+            acc_.clear();
+            break;
+        }
+        if (n < 0) {
+            // not merely would-block: a reset/aborted peer (EA crash, terminal
+            // restart) must free the slot or the venue goes deaf forever
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                std::printf("ea executor :%u: EA connection lost (err %d)\n",
+                            static_cast<unsigned>(port_), err);
+                close_socket(client_fd_);
+                client_fd_ = -1;
+                acc_.clear();
+                break;
+            }
+#else
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                std::printf("ea executor :%u: EA connection lost (err %d)\n",
+                            static_cast<unsigned>(port_), errno);
+                close_socket(client_fd_);
+                client_fd_ = -1;
+                acc_.clear();
+                break;
+            }
+#endif
+            break; // would-block — nothing more this poll
+        }
+        acc_.append(buf, static_cast<std::size_t>(n));
+
+        std::size_t start = 0;
+        while (true) {
+            const std::size_t nl = acc_.find('\n', start);
+            if (nl == std::string::npos) break;
+            std::string line = acc_.substr(start, nl - start);
+            start = nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line.rfind("AUDIT|", 0) == 0) {
+                // ground truth from the terminal: its real open positions —
+                // settles any engine-books vs MT5 discrepancy immediately
+                std::printf("ea audit :%u %s\n",
+                            static_cast<unsigned>(port_), line.c_str() + 6);
+                continue;
+            }
+            ExecutionReport rep;
+            if (parse_ea_report(line, rep)) reports_.push_back(std::move(rep));
+        }
+        acc_.erase(0, start);
+        if (acc_.size() > kAccLimit) acc_.clear();
+    }
+    if (reports_.empty()) return std::nullopt;
+
+    ExecutionReport out = std::move(reports_.front());
+    reports_.pop_front();
+    return out;
+}
+
+} // namespace hft

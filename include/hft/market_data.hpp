@@ -90,6 +90,23 @@ private:
     FixMarketDataParser parser_;
 };
 
+// Symbol-name remapper: wraps any source and renames wire symbols
+// ("BTCUSD.m" -> "BTCUSD") so venues quoting different names feed one
+// canonical strategy symbol. Config "symbol_map": "FROM=TO,FROM2=TO2".
+class SymbolRemapSource final : public IMarketDataSource {
+public:
+    SymbolRemapSource(std::unique_ptr<IMarketDataSource> inner,
+                      std::vector<std::pair<std::string, std::string>> map);
+
+    std::size_t poll(TickBuffer& sink) override;
+    bool done() const noexcept override { return inner_->done(); }
+
+private:
+    std::unique_ptr<IMarketDataSource> inner_;
+    std::vector<std::pair<std::string, std::string>> map_;
+    TickBuffer stash_;
+};
+
 // Plain non-blocking UDP listener — placeholder until the DPDK backend
 // (Linux, Phase 2) replaces the kernel network stack.
 class UdpSource final : public IMarketDataSource {
@@ -127,6 +144,34 @@ private:
     std::intptr_t       client_fd_ = -1;
     std::string         acc_;
     FixMarketDataParser parser_;
+};
+
+// --- DpdkSource --------------------------------------------------------------
+// Linux DPDK packet source (zero-copy, <10μs target latency). Stubs compile
+// everywhere and return 0 ticks; the real fast path only builds with
+// -DHFT_ENABLE_DPDK=ON (Linux + libdpdk via pkg-config). Frames are expected
+// as UDP/FIX datagrams; Ethernet/IPv4/UDP headers are stripped before
+// FixMarketDataParser::parse. Requires DPDK 22.11+.
+class DpdkSource final : public IMarketDataSource {
+public:
+    DpdkSource(int port, std::uint32_t venue_id);
+    ~DpdkSource() override;
+    DpdkSource(const DpdkSource&)            = delete;
+    DpdkSource& operator=(const DpdkSource&) = delete;
+
+    std::size_t poll(TickBuffer& sink) override;
+
+private:
+    int                 port_;    // DPDK NIC port id
+    std::uint32_t       venue_id_;
+    FixMarketDataParser parser_;
+#if defined(_WIN32) || !defined(HFT_ENABLE_DPDK)
+    // Stub build: no DPDK resources exist; poll() always returns 0.
+#else
+    std::uint16_t port_id_{ 0xffff };
+    void*         mbuf_pool_{ nullptr };
+    bool          initialized_{ false };
+#endif
 };
 
 } // namespace hft

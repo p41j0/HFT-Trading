@@ -1,0 +1,23 @@
+{
+  "mode": "twoleg",
+  "fast_venue_id": 1,
+  "slow_venue_id": 2,
+  "legb_venue_id": 3,
+  "slow_tcp_port": 20003,
+  "legb_tcp_port": 20004,
+  "ea_port": 21003,
+  "ea_port_b": 21004,
+  "order_venue": "ea",
+  "symbols": "EURUSD",
+  "point": 1e-05,
+  "min_gap_points": 25.0,
+  "lot": 0.01,
+  "tp_points": 1.0,
+  "sl_points": 7.0,
+  "max_runtime_sec": 30,
+  "stale_limit_sec": 5.0,
+  "metrics_port": 0,
+  "persist_ticks": false,
+  "EURUSD.engines": "twoleg,twoleg",
+  "EURUSD.engine_venues": "2,3"
+}

@@ -18,12 +18,20 @@ struct AppConfig {
     std::string   fast_venue_name  = "FastFeed";
     std::string   fast_replay_path;        // replay mode
     std::uint16_t fast_udp_port    = 20001; // udp mode
+    int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
 
     std::uint32_t slow_venue_id    = 2;
     std::string   slow_venue_name  = "SlowBroker";
     std::string   slow_replay_path;
     std::uint16_t slow_udp_port    = 20002;
     std::uint16_t slow_tcp_port    = 20003; // TcpSource for the MT5 EA feeder
+    std::uint16_t ea_port          = 21003; // EaOrderVenue for the MT5 EA executor (order_venue "ea")
+
+    // TwoLeg second MT5 broker (venue 3): feeder + executor pair. Venue 2 is
+    // broker A (slow_tcp_port/ea_port), venue 3 broker B.
+    std::uint32_t legb_venue_id    = 3;
+    std::uint16_t legb_tcp_port    = 20004; // TcpSource feeder for broker B
+    std::uint16_t ea_port_b        = 21004; // EaOrderVenue executor for broker B
 
     // hftfeed.com FIX 4.4 fast feed (Top of Book L1, plain TCP).
     // Password is NOT stored here — read the HFTFEED_PASSWORD environment
@@ -97,6 +105,8 @@ struct AppConfig {
     double     sl_points      = 7.0;   // main.xml Close: FixSL
 
     int max_runtime_sec = 10; // safety stop for replay/udp; 0 = run until Ctrl-C
+    int close_after_sec = 0;  // force exit N seconds after entry fill (0 = off;
+                              // dedicated Open->Close connection test)
     // Venue staleness watchdog: entries are gated unless BOTH venues ticked
     // within this window (seconds; 0 = disabled). Prevents trading on stale
     // feeds (plan Risk 2: market data gaps).

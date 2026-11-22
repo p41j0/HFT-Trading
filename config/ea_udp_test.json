@@ -1,0 +1,20 @@
+{
+  "mode": "udp",
+  "fast_venue_id": 1,
+  "slow_venue_id": 2,
+  "fast_udp_port": 20001,
+  "slow_udp_port": 20002,
+  "order_venue": "ea",
+  "ea_port": 21003,
+  "symbols": "EURUSD",
+  "point": 1e-05,
+  "min_gap_points": 25.0,
+  "lot": 0.01,
+  "tp_points": 1.0,
+  "sl_points": 7.0,
+  "max_runtime_sec": 25,
+  "stale_limit_sec": 5.0,
+  "metrics_port": 0,
+  "persist_ticks": false,
+  "EURUSD.engines": "momentum"
+}

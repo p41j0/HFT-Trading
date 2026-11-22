@@ -16,6 +16,7 @@
 #endif
 
 #include "hft/config.hpp"
+#include "hft/ea_executor.hpp"
 #include "hft/ctrader_session.hpp"
 #include "hft/execution.hpp"
 #include "hft/fix_order_session.hpp"
@@ -63,16 +64,59 @@ struct SymbolEngine {
     std::string  group;
     std::string  stg_type;
     std::string  exit_mode = "tpsl";
+    bool         hedge_mirror = false; // twoleg: mirror opposite leg on sibling venue
     std::size_t  slot   = 0;
+    std::uint32_t trade_venue = 0;               // executor venue this engine trades on
+    std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
     std::unique_ptr<IStrategy> strat;
     PositionKeeper keeper;
     RiskManager    risk;
     std::int64_t   exit_dev = 5;
     std::uint64_t entry_order_id   = 0;
     std::uint64_t open_position_id = 0;
+    Nanos         entry_filled_ns  = 0; // close_after_sec timing anchor
     std::uint64_t closes           = 0;
     std::uint64_t orders_sent      = 0;
-    SymbolEngine(const RiskLimits& limits) : risk(limits) {}
+    std::int64_t  combined_target  = 30;   // gap-narrowing take-profit, points
+    std::int64_t  combined_stop    = 3000; // gap-widening stop, points
+    SymbolEngine(const RiskLimits& limits, double contract_size)
+        : keeper(contract_size), risk(limits) {}
+};
+
+// Executor facade for per-venue order routing (TwoLeg): send_order dispatches
+// by the order's venue_id (fallback = the single default venue), poll_report
+// drains every member executor in turn. Single-venue setups are unaffected:
+// with one member it behaves exactly like the venue itself.
+class MultiVenueExecutor final : public IOrderVenue {
+public:
+    void set_fallback(IOrderVenue* v) { fallback_ = v; }
+    void add(IOrderVenue* v) {
+        if (v == nullptr) return;
+        for (IOrderVenue* m : members_)
+            if (m == v) return; // dedupe
+        members_.push_back(v);
+    }
+
+    std::uint64_t send_order(const OrderRequest& o) override {
+        const auto it = by_venue_.find(o.venue_id);
+        return (it != by_venue_.end() ? it->second : fallback_)->send_order(o);
+    }
+
+    std::optional<ExecutionReport> poll_report() override {
+        for (IOrderVenue* m : members_) {
+            if (auto r = m->poll_report()) return r;
+        }
+        return std::nullopt;
+    }
+
+    void set_route(std::uint32_t venue_id, IOrderVenue* v) {
+        by_venue_[venue_id] = v;
+    }
+
+private:
+    std::unordered_map<std::uint32_t, IOrderVenue*> by_venue_;
+    IOrderVenue*                    fallback_ = nullptr;
+    std::vector<IOrderVenue*>       members_;
 };
 
 } // namespace
@@ -160,12 +204,6 @@ int main(int argc, char** argv) {
                     cfg.mode.c_str());
         std::uint8_t group_idx = 0;
         for (const auto& stype : split_list(engines_list)) {
-            auto e = std::make_unique<SymbolEngine>(limits);
-            e->symbol   = nm;
-            e->group    = std::string(1, 'A' + group_idx);
-            e->name     = nm + "/" + e->group;
-            e->slot     = slot_i++;
-            e->stg_type = stype;
             const std::string pf(nm + ".");
             const std::int64_t gap_i = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "min_gap_points", cfg.min_gap_points)));
@@ -173,6 +211,30 @@ int main(int argc, char** argv) {
                 lookup_num(cfg.raw, pf + "max_spread_points", limits.max_spread_points)));
             const Lots lot_i = static_cast<Lots>(std::llround(
                 lookup_num(cfg.raw, pf + "lot", cfg.lot) * LOT_SCALE));
+            // Contract size per symbol for exact P&L (EURUSD 100000, crypto 1
+            // unit per lot); default keeps the EURUSD behaviour.
+            const double contract_i =
+                lookup_num(cfg.raw, pf + "contract_size", 100000.0);
+            auto e = std::make_unique<SymbolEngine>(limits, contract_i);
+            e->symbol   = nm;
+            e->group    = std::string(1, 'A' + group_idx);
+            e->name     = nm + "/" + e->group;
+            e->slot     = slot_i++;
+            e->stg_type = stype;
+
+            // Per-engine trade venue ("<SYM>.engine_venues": "2,3", index-
+            // aligned with engines list; default = slow venue). Signals whose
+            // venue_id differs are consumed and skipped — this is what makes
+            // TwoLeg work: both engines run the same two-leg spread strategy,
+            // each executes only on its own venue.
+            const auto venue_list =
+                split_list(lookup_str(cfg.raw, pf + "engine_venues", ""));
+            const std::uint32_t venue_i =
+                (group_idx < venue_list.size())
+                    ? static_cast<std::uint32_t>(std::strtoul(
+                          venue_list[group_idx].c_str(), nullptr, 10))
+                    : cfg.slow_venue_id;
+
             if (stype == "ml_alpha") {
                 const std::string model_path = lookup_str(
                     cfg.raw, pf + "ml_model", "models/eurusd_linear.json");
@@ -182,6 +244,30 @@ int main(int argc, char** argv) {
                 e->strat = std::make_unique<MlAlphaStrategy>(
                     cfg.slow_venue_id, nm.c_str(), point_px, model, lot_i,
                     static_cast<std::size_t>(win_i > 0 ? win_i : 32));
+                std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s\n",
+                            e->name.c_str(), static_cast<long long>(win_i),
+                            lots_to_string(lot_i).c_str(), model_path.c_str());
+            } else if (stype == "twoleg") {
+                // Cross-broker spread between MT5 leg A (venue 2) and leg B
+                // (venue 3); the engine only executes the side matching its
+                // trade_venue (set via engine_venues).
+                e->strat = std::make_unique<TwoLegSpreadStrategy>(
+                    cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(), point_px,
+                    gap_i, spread_i, lot_i);
+                e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
+                                          "combined_gap");
+                e->combined_target = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "combined_target_points", 30.0)));
+                e->combined_stop = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "combined_stop_points", 3000.0)));
+                std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld stop=%lld\n",
+                            e->name.c_str(), cfg.slow_venue_id,
+                            cfg.legb_venue_id, static_cast<long long>(gap_i),
+                            static_cast<long long>(spread_i),
+                            lots_to_string(lot_i).c_str(), venue_i,
+                            e->exit_mode.c_str(),
+                            static_cast<long long>(e->combined_target),
+                            static_cast<long long>(e->combined_stop));
             } else if (stype == "meanrev") {
                 const std::int64_t dev_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "entry_dev_points", 30)));
@@ -208,14 +294,31 @@ int main(int argc, char** argv) {
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str());
             }
+            e->hedge_mirror =
+                lookup_num(cfg.raw, pf + "hedge_mirror", 0.0) != 0.0;
+
+            // Venue assignment + per-engine freshness set (staleness gate
+            // checks these venues instead of the global fast/slow pair).
+            e->trade_venue = venue_i;
+            if (stype == "twoleg") {
+                e->fresh_venues = {cfg.slow_venue_id, cfg.legb_venue_id};
+            } else if (stype == "momentum") {
+                e->fresh_venues = {cfg.fast_venue_id, cfg.slow_venue_id};
+            } else {
+                e->fresh_venues = {venue_i != 0 ? venue_i : cfg.slow_venue_id};
+            }
             scheduler.add(nm, e->strat.get(), 0);
             metrics_snap.sym_active[e->slot].store(1, std::memory_order_relaxed);
             engines.push_back(std::move(e));
             ++group_idx;
         }
     }
-    std::unordered_map<std::string, SymbolEngine*> engine_by_symbol;
-    for (auto& e : engines) engine_by_symbol[e->name] = e.get();
+    // Tick path: route_all hands back strategy pointers — map each strategy
+    // to its owning engine (keying by NAME here broke A/B routing: names are
+    // "EURUSD/A" while the lookup used symbol_name() == "EURUSD", so every
+    // tick silently skipped the strategy).
+    std::unordered_map<IStrategy*, SymbolEngine*> engine_by_strat;
+    for (auto& e : engines) engine_by_strat[e->strat.get()] = e.get();
 
     std::unique_ptr<MetricsServer> metrics_server;
     if (cfg.metrics_port > 0) {
@@ -337,6 +440,26 @@ int main(int argc, char** argv) {
         std::printf("listening: udp :%u (fast) :%u (slow)\n",
                     static_cast<unsigned>(cfg.fast_udp_port),
                     static_cast<unsigned>(cfg.slow_udp_port));
+    } else if (cfg.mode == "dpdk") {
+        // Linux DPDK fast leg (stub builds degrade to an empty source).
+        // Extra EAL args (vdevs, PCI allow-list, --no-huge) via the
+        // HFT_DPDK_EAL_ARGS environment variable — host-specific.
+        sources.push_back(
+            std::make_unique<DpdkSource>(cfg.dpdk_port, cfg.fast_venue_id));
+        sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
+                                                      cfg.slow_venue_id));
+        std::printf("dpdk mode: port %d (fast, zero-copy) + tcp :%u (slow, MT5 EA)\n",
+                    cfg.dpdk_port, static_cast<unsigned>(cfg.slow_tcp_port));
+    } else if (cfg.mode == "twoleg") {
+        // Two MT5 broker legs: venue 2 = broker A feeder, venue 3 = broker B
+        // feeder; executors (order_venue "ea") pair per venue below.
+        sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
+                                                      cfg.slow_venue_id));
+        sources.push_back(std::make_unique<TcpSource>(cfg.legb_tcp_port,
+                                                      cfg.legb_venue_id));
+        std::printf("twoleg mode: MT5 feeder v%u :%u + v%u :%u\n",
+                    cfg.slow_venue_id, static_cast<unsigned>(cfg.slow_tcp_port),
+                    cfg.legb_venue_id, static_cast<unsigned>(cfg.legb_tcp_port));
     } else {
         sources.push_back(std::make_unique<ReplaySource>(cfg.fast_replay_path, cfg.fast_venue_id));
         sources.push_back(std::make_unique<ReplaySource>(cfg.slow_replay_path, cfg.slow_venue_id));
@@ -346,6 +469,9 @@ int main(int argc, char** argv) {
 
     MarketFokGateway                 gateway;
     std::unique_ptr<FixOrderSession> fix_venue;
+    std::unique_ptr<EaOrderVenue>    ea_venue;
+    std::unique_ptr<EaOrderVenue>    ea_venue_b;
+    MultiVenueExecutor               multi;
     IOrderVenue*                     venue = &gateway;
     if (cfg.order_venue == "ctrader") {
         if (ctrader_session) {
@@ -382,8 +508,59 @@ int main(int argc, char** argv) {
         if (const char* pw = std::getenv("FIXORDER_PASSWORD")) fc.password = pw;
         fix_venue = std::make_unique<FixOrderSession>(fc);
         venue     = fix_venue.get();
+    } else if (cfg.order_venue == "ea") {
+        // MT5 EA executors (connectors/mt5/MqlTradeExecutor.mq5): each EA
+        // connects to its listener and trades on ORDER|... commands.
+        // Venue 2 = broker A (:ea_port), venue 3 = broker B (:ea_port_b,
+        // created in twoleg mode). Per-venue id spaces avoid collisions.
+        ea_venue = std::make_unique<EaOrderVenue>(cfg.ea_port,
+                                                  symbol_names.empty()
+                                                      ? "EURUSD"
+                                                      : symbol_names[0],
+                                                  1000000);
+        venue    = ea_venue.get();
+        multi.set_route(cfg.slow_venue_id, venue);
+        std::printf("ea executor A: listening :%u (venue %u)\n",
+                    static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
+        if (cfg.mode == "twoleg") {
+            ea_venue_b = std::make_unique<EaOrderVenue>(cfg.ea_port_b,
+                                                        symbol_names.empty()
+                                                            ? "EURUSD"
+                                                            : symbol_names[0],
+                                                        2000000);
+            multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
+            std::printf("ea executor B: listening :%u (venue %u)\n",
+                        static_cast<unsigned>(cfg.ea_port_b),
+                        cfg.legb_venue_id);
+        }
     }
     std::printf("order venue: %s\n", cfg.order_venue.c_str());
+
+    // Wrap executors: orders dispatch by venue_id (TwoLeg broker A/B), report
+    // drains round-robin all members. Single-venue setups see no difference.
+    multi.set_fallback(venue);
+    multi.add(venue);
+    if (ea_venue_b) multi.add(ea_venue_b.get());
+    venue = &multi;
+
+    // Optional wire-symbol remap: brokers quote the same instrument under
+    // different names ("BTCUSD" vs "BTCUSD.m") — canonicalize at the door so
+    // both venues feed one strategy symbol. "symbol_map": "FROM=TO, ..."
+    {
+        std::vector<std::pair<std::string, std::string>> symbol_map;
+        for (const auto& kv :
+             split_list(lookup_str(cfg.raw, "symbol_map", ""))) {
+            const auto eq = kv.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < kv.size())
+                symbol_map.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
+        if (!symbol_map.empty()) {
+            for (auto& s : sources)
+                s = std::make_unique<SymbolRemapSource>(std::move(s),
+                                                        symbol_map);
+            std::printf("symbol map: %zu rule(s) applied\n", symbol_map.size());
+        }
+    }
 
     std::atomic<bool> stop{false};
     std::thread feed([&] {
@@ -522,13 +699,18 @@ int main(int argc, char** argv) {
                         metrics_snap.ml_auto_promotions_total.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    // Periodic checkpoint
-                    if (checkpoint_mgr.maybe_checkpoint(
-                            dynamic_cast<MlAlphaStrategy*>(eng->strat.get())->model(),
-                            eng->symbol)) {
-                        std::printf("ML    checkpoint saved for %s\n", eng->symbol.c_str());
-                        // Update ML checkpoint save metric
-                        metrics_snap.ml_checkpoint_saves_total.fetch_add(1, std::memory_order_relaxed);
+                    // Periodic checkpoint — ML engines only; other engine
+                    // types (twoleg etc.) have no model to save
+                    if (auto* ml_stg =
+                            dynamic_cast<MlAlphaStrategy*>(eng->strat.get())) {
+                        if (checkpoint_mgr.maybe_checkpoint(ml_stg->model(),
+                                                            eng->symbol)) {
+                            std::printf("ML    checkpoint saved for %s\n",
+                                        eng->symbol.c_str());
+                            // Update ML checkpoint save metric
+                            metrics_snap.ml_checkpoint_saves_total.fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
                     }
                 }
 
@@ -548,8 +730,16 @@ int main(int argc, char** argv) {
                 if (rep->client_order_id == eng->entry_order_id && rep->position_id) {
                     eng->open_position_id = rep->position_id;
                     eng->entry_order_id   = 0;
+                    eng->entry_filled_ns  = now_ns();
                 }
-                if (!eng->keeper.open()) eng->open_position_id = 0;
+                if (!eng->keeper.open()) {
+                    eng->open_position_id = 0;
+                    // pair leg closed: re-arm the strategy's entry detection
+                    if (eng->stg_type == "twoleg")
+                        if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                eng->strat.get()))
+                            tl->end_pair();
+                }
                 metrics_snap.fills.fetch_add(1, std::memory_order_relaxed);
                 metrics_snap.sym_net_lots[eng->slot].store(
                     eng->keeper.net_lots(), std::memory_order_relaxed);
@@ -595,26 +785,35 @@ int main(int argc, char** argv) {
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
             std::printf("route MISS symbol=%s engines=%zu\n",
-                        tick.symbol, engine_by_symbol.size());
+                        tick.symbol, engine_by_strat.size());
             route_miss_warned = true;
         }
         for (IStrategy* strat : eng_strats) {
             SymbolEngine* eng = nullptr;
             {
-                const auto it = engine_by_symbol.find(strat->symbol_name());
-                if (it != engine_by_symbol.end()) eng = it->second;
+                const auto it = engine_by_strat.find(strat);
+                if (it != engine_by_strat.end()) eng = it->second;
             }
             if (!eng) continue;
 
-            // exit management per engine
+            // exit management per engine — only on the venue this engine
+            // trades (TwoLeg: engine A exits on broker-A ticks, B on B)
             if (eng->keeper.open() && !eng->keeper.busy(now_ns()) &&
-                tick.venue_id == cfg.slow_venue_id) {
+                tick.venue_id == eng->trade_venue) {
                 const Side        pside = eng->keeper.side();
                 const Px          pent  = eng->keeper.avg_entry();
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
                 bool              exit_now = false;
                 std::int64_t      pts = 0;
-                if (eng->exit_mode == "at_mean") {
+                if (eng->exit_mode == "combined_gap") {
+                    // FH_RegPipe-style combined exit: close the WHOLE pair
+                    // when the entry gap narrows by target points (profit) or
+                    // widens by stop points (gap stop, closes both legs).
+                    pts = static_cast<std::int64_t>(std::llround(
+                        eng->strat->dev_metric()));
+                    exit_now = pts >= eng->combined_target ||
+                               pts <= -eng->combined_stop;
+                } else if (eng->exit_mode == "at_mean") {
                     pts = static_cast<std::int64_t>(std::llround(
                         eng->strat->dev_metric()));
                     exit_now = pts <= eng->exit_dev && pts >= -eng->exit_dev;
@@ -623,9 +822,19 @@ int main(int argc, char** argv) {
                                              : (pent - px) / point_px;
                     exit_now = pts >= tp_pts || pts <= -sl_pts;
                 }
+                // dedicated close test: force the exit N seconds after the
+                // entry fill, regardless of TP/SL
+                if (!exit_now && cfg.close_after_sec > 0 &&
+                    eng->entry_filled_ns != 0 &&
+                    now_ns() - eng->entry_filled_ns >=
+                        static_cast<Nanos>(cfg.close_after_sec) * 1000000000LL) {
+                    exit_now = true;
+                    pts = pside == Side::Buy ? (px - pent) / point_px
+                                             : (pent - px) / point_px;
+                }
                 if (exit_now) {
                     OrderRequest o{};
-                    o.venue_id    = cfg.slow_venue_id;
+                    o.venue_id    = eng->trade_venue;
                     o.side        = pside == Side::Buy ? Side::Sell : Side::Buy;
                     o.qty         = eng->keeper.net_lots() < 0 ? -eng->keeper.net_lots()
                                                                : eng->keeper.net_lots();
@@ -659,8 +868,58 @@ int main(int argc, char** argv) {
             eng->strat->on_tick(tick);
 
             if (auto sig = eng->strat->poll_signal()) {
+                // TwoLeg: both engines share the same spread strategy; each
+                // executes only the side for its own venue (legacy strategies
+                // always signal their own venue, so this is a no-op for them).
+                if (sig->venue_id != eng->trade_venue) continue;
                 if (eng->keeper.open() || eng->keeper.busy(now_ns()))
                     continue;
+
+                // TwoLeg hedge gate: the pair fires only when BOTH engines
+                // are flat — a one-sided entry would leave the book unhedged.
+                SymbolEngine* twin = nullptr;
+                if (eng->stg_type == "twoleg" && eng->hedge_mirror) {
+                    const std::uint32_t mirror_venue =
+                        eng->trade_venue == cfg.slow_venue_id
+                            ? cfg.legb_venue_id
+                            : cfg.slow_venue_id;
+                    for (const auto& e2 : engines)
+                        if (e2->symbol == eng->symbol &&
+                            e2->stg_type == "twoleg" &&
+                            e2->trade_venue == mirror_venue)
+                            twin = e2.get();
+                    if (twin == nullptr || twin == eng ||
+                        twin->keeper.open() || twin->keeper.busy(now_ns())) {
+                        static Nanos last_pair_skip = 0;
+                        if (now_ns() - last_pair_skip > 5000000000LL) {
+                            std::printf("SKIP  [%s] hedge pair — twin [%s] not flat\n",
+                                        eng->name.c_str(),
+                                        twin ? twin->name.c_str() : "?");
+                            last_pair_skip = now_ns();
+                        }
+                        continue;
+                    }
+                }
+
+                // Hard cap on concurrently open positions per symbol
+                // (TwoLeg hedge pair = 2 engines = 2 positions).
+                {
+                    std::size_t open_count = 0;
+                    for (const auto& e2 : engines)
+                        if (e2->symbol == eng->symbol && e2->keeper.open())
+                            ++open_count;
+                    if (open_count >=
+                        static_cast<std::size_t>(limits.max_open_positions)) {
+                        static Nanos last_cap_warn = 0;
+                        if (now_ns() - last_cap_warn > 5000000000LL) {
+                            std::printf("SKIP  [%s] max_open_positions=%d reached (%zu open)\n",
+                                        eng->symbol.c_str(),
+                                        limits.max_open_positions, open_count);
+                            last_cap_warn = now_ns();
+                        }
+                        continue;
+                    }
+                }
                 const bool both_fresh = stale_limit_ns <= 0 ||
                     ([&] {
                         const auto check = [&](std::uint32_t v) {
@@ -668,7 +927,12 @@ int main(int argc, char** argv) {
                             return it != last_tick_ns.end() &&
                                    now_ns() - it->second <= stale_limit_ns;
                         };
-                        return check(cfg.fast_venue_id) && check(cfg.slow_venue_id);
+                        // per-engine venue set (TwoLeg: broker A + B legs;
+                        // momentum: fast + slow) — a missing set entry fails
+                        // closed, so unconfigured venues never pass stale.
+                        for (const std::uint32_t v : eng->fresh_venues)
+                            if (!check(v)) return false;
+                        return true;
                     })();
                 if (!both_fresh) {
                     if (!stale_warned) {
@@ -718,6 +982,48 @@ int main(int argc, char** argv) {
                             eng->name.c_str(), lots_to_string(sig->qty).c_str(),
                             px_to_string(sig->reference_price).c_str(),
                             sig->confidence, static_cast<unsigned long long>(id));
+
+                // TwoLeg hedge pair (FH_RegPipe ORDER_INTENT semantics): the
+                // gate above guaranteed the twin engine is flat — fire the
+                // OPPOSITE entry on the sibling venue so the combined book is
+                // market-neutral. The mirror leg exits via its own TP/SL.
+                if (eng->stg_type == "twoleg" && eng->hedge_mirror &&
+                    twin != nullptr) {
+                    OrderRequest m{};
+                    m.venue_id = twin->trade_venue;
+                    m.side = sig->side == Side::Buy ? Side::Sell : Side::Buy;
+                    m.qty        = sig->qty;
+                    m.type       = OrderType::Market;
+                    m.tif        = TimeInForce::FOK;
+                    m.created_ns = now_ns();
+                    std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
+                        const auto mid = venue->send_order(m);
+                        if (mid != 0) {
+                            bind_order(mid, twin);
+                            twin->keeper.register_order(mid, /*is_exit=*/false,
+                                                        m.side, m.qty, 0);
+                            twin->entry_order_id = mid;
+                            std::printf("MIRROR sent [%s] %s %s id=%llu\n",
+                                        twin->name.c_str(),
+                                        m.side == Side::Buy ? "BUY" : "SELL",
+                                        lots_to_string(m.qty).c_str(),
+                                        static_cast<unsigned long long>(mid));
+                            // pair is live: freeze the entry gap on BOTH
+                            // strategy instances for the combined exit
+                            if (auto* tl =
+                                    dynamic_cast<TwoLegSpreadStrategy*>(
+                                        eng->strat.get()))
+                                tl->begin_pair();
+                            if (auto* tl2 =
+                                    dynamic_cast<TwoLegSpreadStrategy*>(
+                                        twin->strat.get()))
+                                tl2->begin_pair();
+                        } else {
+                        std::printf(
+                            "WARN  [%s] mirror leg FAILED — book UNHEDGED\n",
+                            eng->name.c_str());
+                    }
+                }
             }
         }
     }

@@ -26,3 +26,10 @@ ticks/
 # Object files
 *.o
 *.obj
+
+# Runtime logs (live sessions)
+*.log
+live_ab_run*.log
+
+# Linux build dir (WSL trial)
+build_linux/

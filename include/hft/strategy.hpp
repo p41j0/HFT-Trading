@@ -1,7 +1,8 @@
 #pragma once
-// Strategy engine interfaces + the two MVP strategies:
+// Strategy engine interfaces + the MVP strategies:
 //   MomentumArbitrageStrategy — 1LEG latency arbitrage (fast vs slow venue)
 //   MeanReversionStrategy     — single-venue rolling-mean deviation
+//   TwoLegSpreadStrategy      — 2LEG cross-broker spread (buy at the cheap leg)
 // All price math is exact fixed-point (Px @ 1e-8, points = Px units).
 #include "types.hpp"
 
@@ -85,6 +86,67 @@ private:
     double                last_gap_points_ = 0.0; // display-only
     std::uint64_t         ticks_seen_      = 0;
     std::optional<Signal> pending_;
+};
+
+// Two-leg cross-broker spread (FH_RegPipe-style spreadA/spreadB, exact Px):
+// when leg B's bid exceeds leg A's ask by >= min_gap points, leg A is the
+// cheap side -> BUY at leg A (expect convergence); symmetrically BUY at leg B
+// when A leads upward. The signal carries the venue to execute on, so
+// per-venue engines pick up only their own side.
+//
+// Hedge pairing: after the engine opens BOTH legs (buy cheap + mirror sell),
+// it calls begin_pair() — the strategy freezes the entry gap and dev_metric()
+// becomes the COMBINED PROFIT in points (entry gap minus the current unwind
+// cost), positive when the gap narrows. exit_mode "combined_gap" exits the
+// whole pair on that number (target / widening stop). end_pair() re-arms
+// entry detection.
+class TwoLegSpreadStrategy final : public IStrategy {
+public:
+    TwoLegSpreadStrategy(std::uint32_t venue_a,       // broker A (venue 2)
+                         std::uint32_t venue_b,       // broker B (venue 3)
+                         const char*   symbol,
+                         std::int64_t  point_px,
+                         std::int64_t  min_gap_points,    // InpSelisih (0.80 -> pts)
+                         std::int64_t  max_spread_points, // both legs
+                         Lots          lot_micro);
+
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+
+    double        last_gap_points() const noexcept { return last_gap_points_; }
+    std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // Combined profit of the open pair in points (0 while no pair is open).
+    double dev_metric() const override;
+    const char* symbol_name() const override { return symbol_; }
+
+    // Hedge-pair lifecycle (called by main once the pair is live / closed).
+    void begin_pair() { pair_open_ = true; }
+    void end_pair() { pair_open_ = false; }
+
+private:
+    void evaluate();
+
+    std::uint32_t venue_a_;
+    std::uint32_t venue_b_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  min_gap_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+
+    bool     have_a_ = false;
+    bool     have_b_ = false;
+    TickData a_{};
+    TickData b_{};
+
+    double                last_gap_points_ = 0.0; // display-only
+    std::uint64_t         ticks_seen_      = 0;
+    std::optional<Signal> pending_;
+
+    // hedge pair state (armed at signal emission, frozen by begin_pair)
+    bool        pair_open_       = false;
+    int         pair_kind_       = 0; // 0 = A cheap (buy A/sell B), 1 = B cheap
+    Px          pair_entry_gap_  = 0; // locked entry gap in Px
 };
 
 // Mean reversion on a single venue stream: rolling window of mid prices;

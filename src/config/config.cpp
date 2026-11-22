@@ -108,11 +108,16 @@ AppConfig load_app_config(const std::string& path) {
     cfg.fast_venue_name   = get_str(s, "fast_venue_name", cfg.fast_venue_name);
     cfg.fast_replay_path  = get_str(s, "fast_replay_path", cfg.fast_replay_path);
     cfg.fast_udp_port     = get_u16(s, "fast_udp_port", cfg.fast_udp_port);
+    cfg.dpdk_port         = get_int(s, "dpdk_port", cfg.dpdk_port);
     cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);
     cfg.slow_venue_name   = get_str(s, "slow_venue_name", cfg.slow_venue_name);
     cfg.slow_replay_path  = get_str(s, "slow_replay_path", cfg.slow_replay_path);
     cfg.slow_udp_port     = get_u16(s, "slow_udp_port", cfg.slow_udp_port);
     cfg.slow_tcp_port     = get_u16(s, "slow_tcp_port", cfg.slow_tcp_port);
+    cfg.ea_port           = get_u16(s, "ea_port", cfg.ea_port);
+    cfg.legb_venue_id     = get_u32(s, "legb_venue_id", cfg.legb_venue_id);
+    cfg.legb_tcp_port     = get_u16(s, "legb_tcp_port", cfg.legb_tcp_port);
+    cfg.ea_port_b         = get_u16(s, "ea_port_b", cfg.ea_port_b);
     cfg.hftfeed_host      = get_str(s, "hftfeed_host", cfg.hftfeed_host);
     cfg.hftfeed_port      = get_u16(s, "hftfeed_port", cfg.hftfeed_port);
     cfg.hftfeed_sender_comp_id =
@@ -157,6 +162,7 @@ AppConfig load_app_config(const std::string& path) {
     cfg.tp_points         = get_num(s, "tp_points", cfg.tp_points);
     cfg.sl_points         = get_num(s, "sl_points", cfg.sl_points);
     cfg.max_runtime_sec   = get_int(s, "max_runtime_sec", cfg.max_runtime_sec);
+    cfg.close_after_sec   = get_int(s, "close_after_sec", cfg.close_after_sec);
     cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
     return cfg;
 }
@@ -173,6 +179,7 @@ RiskLimits load_risk_limits(const std::string& path) {
     lim.max_position_micro  = static_cast<Lots>(std::llround(
         get_num(s, "max_position_per_symbol", 0.1) * LOT_SCALE));
     lim.max_orders_per_hour = get_int(s, "max_orders_per_hour", lim.max_orders_per_hour);
+    lim.max_open_positions  = get_int(s, "max_open_positions", lim.max_open_positions);
     lim.min_order_time_sec  = get_int(s, "min_order_time_sec", lim.min_order_time_sec);
     lim.max_spread_points   = get_num(s, "max_spread_slow_points", lim.max_spread_points);
     return lim;

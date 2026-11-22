@@ -13,6 +13,7 @@ struct RiskLimits {
     Lots   max_position_micro   = 10;    // |net position| per symbol (0.1 lot = 10)
     int    max_orders_per_hour  = 100;
     int    min_order_time_sec   = 120;   // main.xml: MinOrderTimeSec
+    int    max_open_positions   = 2;     // open engines per symbol (TwoLeg: 1 pair)
     double max_spread_points    = 20.0;  // main.xml: MaxSpread (also checked in strategy)
 };
 

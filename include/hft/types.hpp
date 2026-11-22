@@ -62,6 +62,57 @@ inline Px parse_px(const std::string& s) noexcept {
     return parse_px(s.data(), s.size());
 }
 
+// Exact decimal-string -> Lots (micro-lots @ 1e-2). Fraction digits beyond
+// 2 must be trailing zeros or the value is not representable — callers that
+// need the distinction re-parse with this bool overload. No floating point.
+inline bool parse_lots(const char* s, std::size_t len, Lots& out) noexcept {
+    bool neg = false;
+    std::size_t i = 0;
+    if (i < len && (s[i] == '+' || s[i] == '-')) {
+        neg = s[i] == '-';
+        ++i;
+    }
+    Lots intpart = 0;
+    bool any     = false;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        intpart = intpart * 10 + (s[i] - '0');
+        any = true;
+        ++i;
+    }
+    Lots frac = 0;
+    int digits = 0;
+    bool overflow_tail = false;
+    if (i < len && s[i] == '.') {
+        ++i;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            if (digits < 2) {
+                frac = frac * 10 + (s[i] - '0');
+                ++digits;
+            } else if (s[i] != '0') {
+                overflow_tail = true; // sub-micro-lot precision: reject
+            }
+            ++i;
+        }
+    }
+    if (!any || overflow_tail) return false;
+    for (int d = digits; d < 2; ++d) frac *= 10;
+    const Lots v = intpart * LOT_SCALE + frac;
+    out = neg ? -v : v;
+    return true;
+}
+
+inline bool parse_lots(const std::string& s, Lots& out) noexcept {
+    return parse_lots(s.data(), s.size(), out);
+}
+
+// Lenient variant for wire input we control ("0.01", "1.00"): never fails,
+// sub-micro tails are truncated (they cannot come from our own EA protocol).
+inline Lots parse_lots_lenient(const std::string& s) noexcept {
+    Lots v = 0;
+    parse_lots(s, v);
+    return v;
+}
+
 // Px -> printable decimal string (trailing zeros trimmed).
 inline std::string px_to_string(Px v) {
     const bool neg = v < 0;
