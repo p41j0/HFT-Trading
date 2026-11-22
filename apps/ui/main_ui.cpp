@@ -642,6 +642,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::PopStyleColor();
 
         ImGui::End(); // root
+        ImGui::PopStyleVar(2); // WindowRounding + WindowBorderSize (pushed pre-Begin)
         ImGui::Render();
 
         const float clear[4] = {0.008f, 0.024f, 0.090f, 1.0f};
