@@ -56,9 +56,31 @@ add_library(hft_core
     src/metrics/metrics.cpp
     src/persistence/tick_writer.cpp
     src/config/config.cpp
+    src/ui/ui_bridge.cpp
 )
 target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hft_core PUBLIC mbedtls_vendored)
+
+# ----------------------------------------------------------------------------
+# hft_ui — desktop observer/control surface (Dear ImGui, Win32 + DX11).
+# Runs the read-only UI bridge (shared-memory seqlock + audit ring): the
+# trading engine is never blocked by the UI. Windows-only for now.
+# ----------------------------------------------------------------------------
+if(WIN32)
+    set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+    add_library(imgui STATIC
+        ${IMGUI_DIR}/imgui.cpp
+        ${IMGUI_DIR}/imgui_draw.cpp
+        ${IMGUI_DIR}/imgui_tables.cpp
+        ${IMGUI_DIR}/imgui_widgets.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+    )
+    target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+    add_executable(hft_ui WIN32 apps/ui/main_ui.cpp)
+    target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi)
+endif()
 
 if(WIN32)
     target_link_libraries(hft_core PUBLIC ws2_32 bcrypt)

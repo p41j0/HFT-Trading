@@ -46,6 +46,7 @@
 #include <unordered_map>
 #include <optional>
 #include <vector>
+#include "hft/ui_bridge.hpp"
 
 using namespace hft;
 
@@ -648,6 +649,57 @@ int main(int argc, char** argv) {
     // Hedge pairs in flight (parallel ORDER_INTENT dispatch)
     std::vector<HedgePair> hedge_pairs;
 
+    // UI bridge: snapshot publisher (~100 ms seqlock write) + audit trail —
+    // read-only consumers (hft_ui process); engine never blocks on the UI
+    hft::UiPublisher ui_publisher;
+    Nanos last_ui_publish = 0;
+    const Nanos t_start_ns = now_ns();
+    const auto ui_publish = [&]() {
+        const Nanos nowp = now_ns();
+        if (nowp - last_ui_publish < 100000000LL) return;
+        last_ui_publish = nowp;
+        hft::UiSnapshot s{};
+        s.ts_ns = static_cast<std::uint64_t>(nowp);
+        s.uptime_ns = static_cast<std::uint64_t>(nowp - t_start_ns);
+        s.ready = ready_since != 0 ? 1 : 0;
+        s.entries_enabled =
+            (ready_since != 0 && nowp - ready_since >=
+                static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL)
+                ? 1 : 0;
+        s.ticks_popped = metrics_snap.ticks_popped.load(std::memory_order_relaxed);
+        s.ticks_pushed = metrics_snap.ticks_pushed.load(std::memory_order_relaxed);
+        s.orders_sent = metrics_snap.orders_sent.load(std::memory_order_relaxed);
+        s.fills = metrics_snap.fills.load(std::memory_order_relaxed);
+        s.rejects = metrics_snap.rejects.load(std::memory_order_relaxed);
+        s.risk_rejected = metrics_snap.risk_rejected.load(std::memory_order_relaxed);
+        s.stale_gated = metrics_snap.stale_gated.load(std::memory_order_relaxed);
+        s.unmatched = metrics_snap.unmatched.load(std::memory_order_relaxed);
+        s.latency_sum_ns = metrics_snap.latency_sum_ns.load(std::memory_order_relaxed);
+        s.latency_n = metrics_snap.latency_n.load(std::memory_order_relaxed);
+        s.latency_max_ns = metrics_snap.latency_max_ns.load(std::memory_order_relaxed);
+        s.ml_updates = metrics_snap.ml_online_updates_total.load(std::memory_order_relaxed);
+        s.ml_promotions = metrics_snap.ml_auto_promotions_total.load(std::memory_order_relaxed);
+        s.ml_checkpoints = metrics_snap.ml_checkpoint_saves_total.load(std::memory_order_relaxed);
+        for (std::size_t i = 0;
+             i < hft::kUiSymSlots && i < symbol_names.size(); ++i) {
+            auto& d = s.sym[i];
+            std::snprintf(d.name, sizeof(d.name), "%s", symbol_names[i].c_str());
+            d.net_lots = metrics_snap.sym_net_lots[i].load(std::memory_order_relaxed);
+            d.orders = metrics_snap.sym_orders[i].load(std::memory_order_relaxed);
+            d.fills = metrics_snap.sym_fills[i].load(std::memory_order_relaxed);
+            d.rejects = metrics_snap.sym_rejects[i].load(std::memory_order_relaxed);
+            d.closes = metrics_snap.sym_closes[i].load(std::memory_order_relaxed);
+            d.realized_cents = metrics_snap.sym_realized_cents[i].load(
+                std::memory_order_relaxed);
+            d.active = metrics_snap.sym_active[i].load(std::memory_order_relaxed);
+        }
+        ui_publisher.publish(s);
+    };
+    const auto ui_audit = [&](std::uint32_t kind, const std::string& eng_name,
+                              const std::string& text) {
+        ui_publisher.push_audit(kind, eng_name.c_str(), text.c_str());
+    };
+
     const auto bind_order = [&](std::uint64_t id, SymbolEngine* eng) {
         order_owner_[id] = eng;
         eng->orders_sent++;
@@ -692,6 +744,7 @@ int main(int argc, char** argv) {
                             px_to_string(px).c_str(),
                             static_cast<unsigned long long>(ticket),
                             static_cast<unsigned long long>(id), reason);
+                            ui_audit(hft::UiAudit_Close, eng->name, reason);
             } else {
                 remaining.emplace_back(ticket, vol);
                 all_ok = false;
@@ -731,6 +784,7 @@ int main(int argc, char** argv) {
 
     TickData tick;
     while (true) {
+        ui_publish();
         while (auto rep = venue->poll_report()) {
             SymbolEngine* eng = nullptr;
             {
@@ -889,6 +943,7 @@ int main(int argc, char** argv) {
                                 std::printf("REVERT  orphan pair id=%llu/%llu — closing unhedged leg\n",
                                             static_cast<unsigned long long>(pit->primary_id),
                                             static_cast<unsigned long long>(pit->mirror_id));
+                                            ui_audit(hft::UiAudit_Revert, eng->symbol, "orphan detected - unhedged leg closed");
                                 if (orphan != nullptr && !orphan->open_pos.empty())
                                     close_one_ticket(
                                         orphan, orphan->open_pos.back().first,
@@ -907,6 +962,7 @@ int main(int argc, char** argv) {
                                 std::printf("PAIR   locked id=%llu/%llu\n",
                                             static_cast<unsigned long long>(pit->primary_id),
                                             static_cast<unsigned long long>(pit->mirror_id));
+                                            ui_audit(hft::UiAudit_Pair, eng->symbol, "hedge locked (both legs filled)");
                             } else {
                                 std::printf("PAIR   both rejected id=%llu/%llu — clean\n",
                                             static_cast<unsigned long long>(pit->primary_id),
@@ -1118,6 +1174,7 @@ int main(int argc, char** argv) {
                         std::printf("HOLD  [%s] leg MaxTP/SL met — running combined target %lld pts\n",
                                     eng->symbol.c_str(),
                                     static_cast<long long>(eng->combined_target));
+                                    ui_audit(hft::UiAudit_Hold, eng->symbol, "leg MaxTP/SL met - holding for combined target");
                         last_hold = now_ns();
                     }
                     continue;
@@ -1194,6 +1251,7 @@ int main(int argc, char** argv) {
                             eng->name.c_str(), lots_to_string(sig->qty).c_str(),
                             px_to_string(sig->reference_price).c_str(),
                             sig->confidence, static_cast<unsigned long long>(id));
+                            ui_audit(hft::UiAudit_Open, eng->name, "entry dispatched (parallel ORDER_INTENT)");
 
                 // TwoLeg hedge pair (parallel ORDER_INTENT): the OPPOSITE entry
                 // fires SIMULTANEOUSLY with the primary — zero wait for the
@@ -1222,6 +1280,7 @@ int main(int argc, char** argv) {
                                     m.side == Side::Buy ? "BUY" : "SELL",
                                     lots_to_string(m.qty).c_str(),
                                     static_cast<unsigned long long>(mid));
+                                    ui_audit(hft::UiAudit_Mirror, twin->name, "mirror dispatched (parallel)");
                     } else {
                         std::printf("WARN  [%s] mirror dispatch FAILED — orphan machinery armed\n",
                                     twin->name.c_str());
