@@ -421,6 +421,9 @@ int main() {
 
         CHECK(CreditLimit::allow(500.0, 1000.0));
         CHECK(!CreditLimit::allow(1500.0, 1000.0));
+        // margin: 1 lot EURUSD @1.0845 with 1:100 leverage ~= 1084.5
+        CHECK(std::fabs(MarginModel::required(100, 100000.0, 108450000, 100.0) - 1084.5) < 1e-6);
+        CHECK(std::fabs(MarginModel::required(1, 100000.0, 108450000, 0.0)) == 0.0);
 
         SlippageTracker st;
         st.on_fill(Side::Buy, 1084550000, 1084560000, 1000);  // +1.0 pt adverse

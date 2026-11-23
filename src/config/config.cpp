@@ -165,6 +165,8 @@ AppConfig load_app_config(const std::string& path) {
     cfg.compliance_retention_days = get_int(s, "compliance_retention_days",
                                            cfg.compliance_retention_days);
     cfg.max_clock_offset_ms = get_num(s, "max_clock_offset_ms", cfg.max_clock_offset_ms);
+    cfg.account_leverage = get_num(s, "account_leverage", cfg.account_leverage);
+    cfg.max_margin = get_num(s, "max_margin", cfg.max_margin);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
     cfg.persist_encrypt = get_int(s, "persist_encrypt",

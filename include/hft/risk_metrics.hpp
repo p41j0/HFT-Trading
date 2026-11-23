@@ -84,6 +84,16 @@ public:
     }
 };
 
+// Margin requirement model (leverage-based, approximation for pre-trade checks).
+class MarginModel {
+public:
+    static double required(Lots micro_lots, double contract, Px price,
+                           double leverage) {
+        if (leverage <= 0.0) return 0.0;
+        return CreditLimit::notional(micro_lots, contract, price) / leverage;
+    }
+};
+
 // Execution-quality tracker: adverse slippage in points per fill.
 class SlippageTracker {
 public:

@@ -151,6 +151,8 @@ struct AppConfig {
     std::string compliance_path = "state/compliance/orders.csv";
     int         compliance_retention_days = 0; // 0 = keep forever
     double      max_clock_offset_ms = 0.0;     // 0 = clock guard off
+    double      account_leverage = 0.0;        // 0 = margin check off
+    double      max_margin = 0.0;              // account-ccy margin cap (0 = off)
 };
 
 AppConfig load_app_config(const std::string& path);

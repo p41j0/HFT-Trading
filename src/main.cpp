@@ -1647,6 +1647,28 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
+                if (cfg.account_leverage > 0.0 && cfg.max_margin > 0.0) {
+                    double used = 0.0;
+                    for (const auto& e2 : engines) {
+                        if (e2->open_pos.empty()) continue;
+                        const double c2 = lookup_num(cfg.raw,
+                            e2->symbol + ".contract_size", 100000.0);
+                        const Lots nl = e2->keeper.net_lots() < 0
+                                            ? -e2->keeper.net_lots()
+                                            : e2->keeper.net_lots();
+                        used += hft::MarginModel::required(
+                            nl, c2, e2->keeper.avg_entry(), cfg.account_leverage);
+                    }
+                    const double c2 = lookup_num(cfg.raw,
+                        eng->symbol + ".contract_size", 100000.0);
+                    const double need = used + hft::MarginModel::required(
+                        sig->qty, c2, sig->reference_price, cfg.account_leverage);
+                    if (need > cfg.max_margin) {
+                        metrics_snap.risk_rejected.fetch_add(1,
+                            std::memory_order_relaxed);
+                        continue;
+                    }
+                }
                 if (cfg.max_notional > 0) {
                     const double contract = lookup_num(cfg.raw,
                         eng->symbol + ".contract_size", 100000.0);

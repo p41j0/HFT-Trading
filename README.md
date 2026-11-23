@@ -140,7 +140,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 11 | Multi-account scheduler | DONE — AccountFanout follower EA ports × multipliers with per-account ticket translation (recovery=primary only) |
 | 12 | State persistence & supervisor | DONE — position+order journals, heartbeat file, tools/run_supervisor.ps1 (restart, log rotation, heartbeat staleness) |
 | 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | DONE — limit/stop/post-only wire + EA pending orders & cancel-on-watchdog, entry_order_type config; TWAP/VWAP planner (live slicing wiring pending) |
-| 14 | Full risk suite (VaR/DD/credit/slip/TCA) | DONE — drawdown breaker, vol filter, credit cap, unrealized MTM, slippage/TCA + VaR99 gauges (margin simulation N/A) |
+| 14 | Full risk suite (VaR/DD/credit/slip/TCA) | DONE — drawdown breaker, vol filter, credit cap, leverage margin cap, unrealized MTM, slippage/TCA + VaR99 gauges |
 | 15 | Multi-venue 5+ with scoring | DONE — extra_ea_ports/extra_feed_ports (venues 4,5,...) + SOR venue scoring |
 | 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain, hft_compliance exporter (RTS-style CSV + best-ex), surveillance (self-cross/reject spike/OTR), clock guard, retention; XML ARM submission + LEI registry still external |
 | 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
