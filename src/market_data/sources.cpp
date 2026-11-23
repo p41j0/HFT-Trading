@@ -332,6 +332,14 @@ std::size_t TcpSource::poll(TickBuffer& sink) {
     return pushed;
 }
 
+std::vector<std::string> split_eal_args(const std::string& args) {
+    std::vector<std::string> out;
+    std::istringstream iss(args);
+    std::string tok;
+    while (iss >> tok) out.push_back(std::move(tok));
+    return out;
+}
+
 // --- DpdkSource --------------------------------------------------------------
 // Linux DPDK packet source (zero-copy, <10μs target latency). The stub build
 // (Windows, or Linux without -DHFT_ENABLE_DPDK=ON) never initializes and
@@ -341,8 +349,8 @@ std::size_t TcpSource::poll(TickBuffer& sink) {
 // first DpdkSource instance; mbuf pools are per-port. One instance per port.
 #if defined(_WIN32) || !defined(HFT_ENABLE_DPDK)
 
-DpdkSource::DpdkSource(int port, std::uint32_t venue_id)
-    : port_(port), venue_id_(venue_id) {}
+DpdkSource::DpdkSource(int port, std::uint32_t venue_id, std::string eal_args)
+    : port_(port), venue_id_(venue_id), eal_args_(std::move(eal_args)) {}
 
 DpdkSource::~DpdkSource() = default;
 
@@ -418,8 +426,8 @@ const char* udp_payload(const char* data, std::size_t len, std::size_t* out_len)
 
 } // namespace
 
-DpdkSource::DpdkSource(int port, std::uint32_t venue_id)
-    : port_(port), venue_id_(venue_id) {
+DpdkSource::DpdkSource(int port, std::uint32_t venue_id, std::string eal_args)
+    : port_(port), venue_id_(venue_id), eal_args_(std::move(eal_args)) {
     // EAL: one per process, owned by the first DpdkSource. Minimal defaults —
     // single lcore (rte_eth_rx_burst runs on the calling feed thread) and
     // 4 memory channels. Host-specific extras (vdevs e.g. af_packet,
@@ -431,11 +439,12 @@ DpdkSource::DpdkSource(int port, std::uint32_t venue_id)
         static std::vector<char*>       argv;
         store.emplace_back("hft");
         for (const char* a : {"-l", "0", "-n", "4"}) store.emplace_back(a);
-        if (const char* extra = std::getenv("HFT_DPDK_EAL_ARGS")) {
-            std::istringstream iss(extra);
-            std::string tok;
-            while (iss >> tok) store.emplace_back(std::move(tok));
+        std::string extra = eal_args_;
+        if (extra.empty()) {
+            if (const char* env = std::getenv("HFT_DPDK_EAL_ARGS")) extra = env;
         }
+        for (auto& tok : split_eal_args(extra))
+            store.emplace_back(std::move(tok));
         argv.reserve(store.size());
         for (auto& s : store) argv.push_back(s.data());
         return rte_eal_init(static_cast<int>(argv.size()), argv.data()) >= 0;
@@ -468,6 +477,17 @@ DpdkSource::DpdkSource(int port, std::uint32_t venue_id)
     port_id_     = port_id;
     mbuf_pool_   = pool;
     initialized_ = true;
+
+    // bare-metal preflight visibility: NUMA socket + lcore count + hugepage
+    // mode (the EAL args decide); mismatch with the NIC socket is the classic
+    // silent throughput cliff.
+    const unsigned lcores = rte_lcore_count();
+    const int      socket = rte_socket_id();
+    const bool     no_huge = eal_args_.find("--no-huge") != std::string::npos;
+    std::printf("dpdk: port %d ready lcores=%u socket=%d hugepages=%s\n",
+                port_, lcores, socket, no_huge ? "no" : "yes");
+    if (lcores < 2)
+        std::printf("dpdk: WARN single lcore - feed thread shares the main core\n");
 }
 
 DpdkSource::~DpdkSource() {

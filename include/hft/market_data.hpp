@@ -165,7 +165,8 @@ private:
 // FixMarketDataParser::parse. Requires DPDK 22.11+.
 class DpdkSource final : public IMarketDataSource {
 public:
-    DpdkSource(int port, std::uint32_t venue_id);
+    // eal_args: space-separated extra EAL args (overrides HFT_DPDK_EAL_ARGS).
+    DpdkSource(int port, std::uint32_t venue_id, std::string eal_args = "");
     ~DpdkSource() override;
     DpdkSource(const DpdkSource&)            = delete;
     DpdkSource& operator=(const DpdkSource&) = delete;
@@ -174,6 +175,7 @@ public:
 
 private:
     int                 port_;    // DPDK NIC port id
+    std::string         eal_args_;
     std::uint32_t       venue_id_;
     FixMarketDataParser parser_;
 #if defined(_WIN32) || !defined(HFT_ENABLE_DPDK)
@@ -184,5 +186,8 @@ private:
     bool          initialized_{ false };
 #endif
 };
+
+// Split a space-separated EAL argument string ("--no-huge --vdev=... X").
+std::vector<std::string> split_eal_args(const std::string& args);
 
 } // namespace hft

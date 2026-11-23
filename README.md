@@ -132,10 +132,10 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 3 | AUDIT ticket list | DONE — POS/AUDITEND ticket lines (EA + parser) |
 | 4 | ONNX + feature store + benchmark | DONE — FeatureStore O(1) + <2us budget test; load_model() runs `.onnx` through ONNX Runtime when built `-DHFT_ENABLE_ONNX=ON` (linear weights extracted from the graph), otherwise falls back to sibling `.json` |
 | 5 | Smart order router | DONE — SmartOrderRouter (price+RTT+reject score, 60/40 split), entry routing + ticket→venue close mapping |
-| 6 | 10+ simultaneous strategies | Partial — 6 families (momentum/meanrev/ml_alpha/twoleg/breakout/imbalance), 12-engine scheduler stress; <10 distinct alphas |
+| 6 | 10+ simultaneous strategies | Partial — 6 families (momentum/meanrev/ml_alpha/twoleg/breakout/imbalance), 12-engine scheduler stress; <10 distinct alpha families |
 | 7 | L2/L3 book, microprice, delta encoding | DONE — FIX 35=W depth groups (269/270/271/279) parsed into per-key OrderBook, top-of-book replaced by book, microprice+imbalance on TickData, `use_microprice` switches momentum/twoleg scoring |
 | 8 | Co-location/VPS | Operational (docs/colocation.md) |
-| 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
+| 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified; `dpdk_eal_args` override + lcore/socket/hugepage preflight logging; physical-NIC run & hardware timestamping still need bare metal |
 | 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |
 | 11 | Multi-account scheduler | DONE — AccountFanout follower EA ports × multipliers with per-account ticket translation (recovery=primary only) |
 | 12 | State persistence & supervisor | DONE — position+order journals, heartbeat file, tools/run_supervisor.ps1 (restart, log rotation, heartbeat staleness) |
@@ -145,7 +145,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain, hft_compliance exporter (RTS-style CSV + best-ex), surveillance (self-cross/reject spike/OTR), clock guard, retention; XML ARM submission + LEI registry still external |
 | 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
 | 18 | CI/CD | DONE — .github/workflows/ci.yml (Win MSVC + Linux, ASan/UBSan, coverage, chaos, fuzz) |
-| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 20, ratchet toward 95) |
+| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 30 (gcov baseline 39.3%), ratchet toward 95) |
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (parse 8ns, strategy 14ns, risk 81ns, EA order 421ns) |
 | 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` (momentum/meanrev, latency/slippage/fees, JSON+CSV). TwoLeg not simulated |

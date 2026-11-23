@@ -110,6 +110,7 @@ AppConfig load_app_config(const std::string& path) {
     cfg.fast_udp_port     = get_u16(s, "fast_udp_port", cfg.fast_udp_port);
     cfg.fast_udp_group    = get_str(s, "fast_udp_group", cfg.fast_udp_group);
     cfg.dpdk_port         = get_int(s, "dpdk_port", cfg.dpdk_port);
+    cfg.dpdk_eal_args     = get_str(s, "dpdk_eal_args", cfg.dpdk_eal_args);
     cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);
     cfg.slow_venue_name   = get_str(s, "slow_venue_name", cfg.slow_venue_name);
     cfg.slow_replay_path  = get_str(s, "slow_replay_path", cfg.slow_replay_path);

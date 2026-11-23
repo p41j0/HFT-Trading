@@ -59,7 +59,7 @@ jobs:
         run: |
           gcovr --json-summary build_cov/coverage.json -r . \
             --exclude 'third_party/' --exclude 'tests/' --exclude 'build_cov/'
-          python3 tools/coverage_gate.py build_cov/coverage.json --min 20
+          python3 tools/coverage_gate.py build_cov/coverage.json --min 30
 
   chaos-ea:
     runs-on: ubuntu-latest

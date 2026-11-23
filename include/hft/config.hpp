@@ -20,6 +20,8 @@ struct AppConfig {
     std::uint16_t fast_udp_port    = 20001; // udp mode
     std::string   fast_udp_group;           // optional multicast group
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
+    std::string   dpdk_eal_args;           // overrides HFT_DPDK_EAL_ARGS
+
 
     std::uint32_t slow_venue_id    = 2;
     std::string   slow_venue_name  = "SlowBroker";

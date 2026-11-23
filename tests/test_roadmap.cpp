@@ -698,6 +698,22 @@ int main() {
         std::filesystem::remove_all(dir);
     }
 
+    // #9 DPDK: EAL arg override is parsed (hardware timestamp/socket flags
+    // pass through verbatim; defaults used only on an empty override).
+    {
+        auto args = split_eal_args("--no-huge --vdev=net_af_packet0,iface=lo");
+        CHECK(args.size() == 2);
+        CHECK(args[0] == "--no-huge");
+        CHECK(args[1] == "--vdev=net_af_packet0,iface=lo");
+        CHECK(split_eal_args("").empty());
+        auto hw = split_eal_args("-l 0 -n 4 --huge-dir=/dev/hugepages");
+        CHECK(hw.size() == 5);
+        CHECK(hw[2] == "-n");
+        DpdkSource stub(0, 1, "--no-huge");
+        TickBuffer tb;
+        CHECK(stub.poll(tb) == 0);
+    }
+
     if (failures == 0) {
         std::printf("ALL ROADMAP TESTS PASSED\n");
         return 0;

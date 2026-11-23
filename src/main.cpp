@@ -554,7 +554,8 @@ int main(int argc, char** argv) {
         // Extra EAL args (vdevs, PCI allow-list, --no-huge) via the
         // HFT_DPDK_EAL_ARGS environment variable — host-specific.
         sources.push_back(
-            std::make_unique<DpdkSource>(cfg.dpdk_port, cfg.fast_venue_id));
+            std::make_unique<DpdkSource>(cfg.dpdk_port, cfg.fast_venue_id,
+                                             cfg.dpdk_eal_args));
         sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
                                                       cfg.slow_venue_id));
         std::printf("dpdk mode: port %d (fast, zero-copy) + tcp :%u (slow, MT5 EA)\n",

@@ -81,7 +81,8 @@ Example configs: `config/oneleg_xauusd.json` (cFIX fast + TradeQuo MT5 slow),
   `logs/engine.log` by size and restarts when the heartbeat file is stale:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File toolsun_supervisor.ps1 ^
+powershell -ExecutionPolicy Bypass -File tools
+un_supervisor.ps1 ^
   -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe ^
   -Ui build_release\Release\hft_ui.exe
 ```
@@ -197,6 +198,27 @@ tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
   repo; it lives in `%LOCALAPPDATA%` by design — do not copy it into the tree.
 - Rotate `EA_AUTH_TOKEN` / `METRICS_TOKEN` per deployment; they are local
   loopback guards, not a substitute for TLS on untrusted networks.
+
+## 10b. DPDK bare-metal checklist (#9)
+
+Software path is complete and verified on Linux (WSL2 af_packet). Hardware
+bring-up still requires a bare-metal host; nothing in the repo needs changing:
+
+1. Hugepages: `echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`
+   (or 1G pages). Verify `grep Huge /proc/meminfo`. Use `--no-huge` only for
+   VMs/dev (the engine logs `hugepages=no` when present).
+2. Bind the NIC to a poll-mode driver: `dpdk-devbind.py --bind=vfio-pci <PCI>`
+   (or `uio_pci_generic`); enable VT-d/IOMMU for vfio.
+3. NUMA: confirm the NIC socket equals the core socket; the engine prints
+   `dpdk: ... lcores=N socket=S`. Pin the process/lcores to that socket.
+4. EAL args: set `dpdk_eal_args` in the config (overrides
+   `HFT_DPDK_EAL_ARGS`, e.g. `-l 0-1 -n 4 --huge-dir=/dev/hugepages`).
+5. Hardware timestamping: not yet wired into `DpdkSource` (RX timestamp
+   offload requires a timestamp-capable NIC + mbuf dynfield extraction). The
+   engine continues to use the feed's exchange tag for latency; treat this as
+   the remaining #9 hardware item.
+6. Validate with the DPDK testpmd first, then run `hft_mvp` in `dpdk` mode and
+   watch `ticks pushed/popped` plus `dpdk: port N ready ...`.
 
 ## 11. Current limitations (see README roadmap)
 
