@@ -6,6 +6,9 @@
 #include "hft/order_book.hpp"
 #include "hft/feature_store.hpp"
 #include "hft/algo_executor.hpp"
+#include "hft/sor.hpp"
+#include "hft/account_fanout.hpp"
+#include <deque>
 #include "hft/risk_metrics.hpp"
 #include "hft/position.hpp"
 #include "hft/strategy.hpp"
@@ -438,6 +441,86 @@ int main() {
         kp.on_report(fill);
         CHECK(kp.net_lots() == 1);
         CHECK(std::fabs(kp.unrealized_pnl(108465000) - 0.10) < 1e-9); // +10 pts x $0.01
+    }
+
+    // SOR: best executable price, stale exclusion, 60/40 split.
+    {
+        hft::SorConfig sc;
+        sc.point_px = 1000;
+        sc.latency_penalty_points = 0.0;
+        sc.health_penalty_points = 100.0;
+        sc.split_tolerance_points = 50 * sc.point_px; // 50 points
+        sc.split_enabled = true;
+        SmartOrderRouter r(sc);
+        std::vector<VenueQuote> qs;
+        qs.push_back({2, 108450000, 108452000, 0, true});
+        qs.push_back({3, 108452000, 108454000, 0, true});
+        qs.push_back({4, 108448000, 108449000, 0, false}); // stale: excluded
+        std::map<std::uint32_t, VenueStats> stats;
+        auto buy = r.route(Side::Buy, 10, qs, stats);
+        CHECK(buy.size() == 2);
+        CHECK(buy[0].venue_id == 2 && buy[0].lots == 6);
+        CHECK(buy[1].venue_id == 3 && buy[1].lots == 4);
+        auto sell = r.route(Side::Sell, 10, qs, stats);
+        CHECK(sell.size() == 2);
+        CHECK(sell[0].venue_id == 3 && sell[0].lots == 6);
+        CHECK(sell[1].venue_id == 2 && sell[1].lots == 4);
+        sc.split_enabled = false;
+        SmartOrderRouter r2(sc);
+        auto one = r2.route(Side::Buy, 10, qs, stats);
+        CHECK(one.size() == 1 && one[0].venue_id == 2 && one[0].lots == 10);
+        std::vector<VenueQuote> stale_only;
+        stale_only.push_back({2, 0, 0, 0, false});
+        CHECK(r2.route(Side::Buy, 10, stale_only, stats).empty());
+    }
+
+    // Account fan-out: follower multiplier + ticket translation on close.
+    {
+        struct TVenue : IOrderVenue {
+            std::deque<ExecutionReport> reps;
+            std::vector<OrderRequest> reqs;
+            std::uint64_t next = 1;
+            std::uint64_t send_order(const OrderRequest& r) override {
+                reqs.push_back(r);
+                const auto id = next++;
+                ExecutionReport e{};
+                e.client_order_id = id;
+                std::strcpy(e.status, "FILLED");
+                e.filled_qty = r.qty;
+                e.avg_price = 108450000;
+                e.position_id = 100000 + id;
+                reps.push_back(e);
+                return id;
+            }
+            std::optional<ExecutionReport> poll_report() override {
+                if (reps.empty()) return std::nullopt;
+                auto e = reps.front();
+                reps.pop_front();
+                return e;
+            }
+        };
+        TVenue primary;
+        TVenue follower;
+        AccountFanout fan(&primary, {{&follower, 2.0}});
+        OrderRequest entry{};
+        entry.side = Side::Buy;
+        entry.qty = 1;
+        std::strncpy(entry.symbol, "EURUSD", sizeof(entry.symbol) - 1);
+        const auto pid = fan.send_order(entry);
+        CHECK(pid == 1);
+        CHECK(follower.reqs.size() == 1 && follower.reqs[0].qty == 2);
+        auto rep = fan.poll_report();
+        CHECK(rep.has_value() && rep->position_id == 100001);
+        CHECK(!fan.poll_report().has_value()); // follower report swallowed
+        OrderRequest close{};
+        close.side = Side::Sell;
+        close.qty = 1;
+        close.position_id = 100001;
+        std::strncpy(close.symbol, "EURUSD", sizeof(close.symbol) - 1);
+        fan.send_order(close);
+        CHECK(follower.reqs.size() == 2);
+        CHECK(follower.reqs[1].position_id == 100001); // follower's own ticket
+        CHECK(follower.reqs[1].qty == 2);
     }
 
     if (failures == 0) {

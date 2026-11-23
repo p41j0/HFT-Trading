@@ -151,6 +151,16 @@ AppConfig load_app_config(const std::string& path) {
     cfg.max_drawdown_pct = get_num(s, "max_drawdown_pct", cfg.max_drawdown_pct);
     cfg.max_vol_points   = get_num(s, "max_vol_points", cfg.max_vol_points);
     cfg.max_notional     = get_num(s, "max_notional", cfg.max_notional);
+    cfg.sor_enabled = get_int(s, "sor_enabled", cfg.sor_enabled ? 1 : 0) != 0;
+    cfg.sor_venues = get_str(s, "sor_venues", cfg.sor_venues);
+    cfg.sor_split_tolerance_points = get_num(s, "sor_split_tolerance_points",
+                                             cfg.sor_split_tolerance_points);
+    cfg.sor_latency_penalty_points = get_num(s, "sor_latency_penalty_points",
+                                             cfg.sor_latency_penalty_points);
+    cfg.extra_ea_ports = get_str(s, "extra_ea_ports", cfg.extra_ea_ports);
+    cfg.extra_feed_ports = get_str(s, "extra_feed_ports", cfg.extra_feed_ports);
+    cfg.fanout_ea_ports = get_str(s, "fanout_ea_ports", cfg.fanout_ea_ports);
+    cfg.fanout_multipliers = get_str(s, "fanout_multipliers", cfg.fanout_multipliers);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
     cfg.persist_encrypt = get_int(s, "persist_encrypt",

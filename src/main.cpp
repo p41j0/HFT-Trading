@@ -25,6 +25,8 @@
 #include "hft/metrics.hpp"
 #include "hft/recovery.hpp"
 #include "hft/risk_metrics.hpp"
+#include "hft/sor.hpp"
+#include "hft/account_fanout.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -556,6 +558,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<FixOrderSession> fix_venue;
     std::unique_ptr<EaOrderVenue>    ea_venue;
     std::unique_ptr<EaOrderVenue>    ea_venue_b;
+    std::vector<std::unique_ptr<EaOrderVenue>> extra_eas;
+    std::vector<std::unique_ptr<EaOrderVenue>> fanout_venues;
+    std::unique_ptr<hft::AccountFanout> fanout;
     MultiVenueExecutor               multi;
     IOrderVenue*                     venue = &gateway;
     if (cfg.order_venue == "ctrader") {
@@ -622,6 +627,30 @@ int main(int argc, char** argv) {
                         cfg.legb_venue_id);
         }
     }
+    if (cfg.order_venue == "ea") {
+        // Extra EA venues (#15): ids 4,5,... aligned with extra feeds.
+        const auto ex_ports = split_list(cfg.extra_ea_ports);
+        const auto ex_feeds = split_list(cfg.extra_feed_ports);
+        for (std::size_t i = 0; i < ex_ports.size(); ++i) {
+            const int port = std::atoi(ex_ports[i].c_str());
+            if (port <= 0) continue;
+            const auto vid = static_cast<std::uint32_t>(4 + i);
+            extra_eas.push_back(std::make_unique<EaOrderVenue>(
+                static_cast<std::uint16_t>(port),
+                symbol_names.empty() ? "EURUSD" : symbol_names[0],
+                3000000 + static_cast<std::uint64_t>(i) * 1000000,
+                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
+            multi.set_route(vid, extra_eas.back().get());
+            if (i < ex_feeds.size()) {
+                const int fport = std::atoi(ex_feeds[i].c_str());
+                if (fport > 0)
+                    sources.push_back(std::make_unique<TcpSource>(
+                        static_cast<std::uint16_t>(fport), vid));
+            }
+            std::printf("ea EXT%zu: port %d venue %u\n", i + 1, port, vid);
+        }
+    }
+
     std::printf("order venue: %s\n", cfg.order_venue.c_str());
 
     // Wrap executors: orders dispatch by venue_id (TwoLeg broker A/B), report
@@ -629,7 +658,30 @@ int main(int argc, char** argv) {
     multi.set_fallback(venue);
     multi.add(venue);
     if (ea_venue_b) multi.add(ea_venue_b.get());
+    for (auto& ev : extra_eas) multi.add(ev.get());
     venue = &multi;
+    if (cfg.order_venue == "ea") {
+        const auto fports = split_list(cfg.fanout_ea_ports);
+        const auto fmults = split_list(cfg.fanout_multipliers);
+        std::vector<hft::FanoutFollower> fw;
+        for (std::size_t i = 0; i < fports.size(); ++i) {
+            const int port = std::atoi(fports[i].c_str());
+            if (port <= 0) continue;
+            fanout_venues.push_back(std::make_unique<EaOrderVenue>(
+                static_cast<std::uint16_t>(port),
+                symbol_names.empty() ? "EURUSD" : symbol_names[0],
+                4000000 + static_cast<std::uint64_t>(i) * 1000000,
+                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
+            const double mult = i < fmults.size() ? std::atof(fmults[i].c_str()) : 1.0;
+            fw.push_back({fanout_venues.back().get(), mult > 0 ? mult : 1.0});
+            std::printf("fanout account EXT%zu: port %d x%.2f\n", i + 1, port,
+                        mult > 0 ? mult : 1.0);
+        }
+        if (!fw.empty()) {
+            fanout = std::make_unique<hft::AccountFanout>(venue, std::move(fw));
+            venue = fanout.get();
+        }
+    }
     // P0 crash recovery: journal + order watchdog
     const bool rec_active = (cfg.order_venue == "ea");
     hft::PositionJournal journal(rec_active ? "state/positions.journal" : "");
@@ -654,6 +706,10 @@ int main(int argc, char** argv) {
         if (feeder_b != nullptr && !feeder_b->feeder_connected()) return false;
         if (ea_venue != nullptr && !ea_venue->ea_connected()) return false;
         if (ea_venue_b != nullptr && !ea_venue_b->ea_connected()) return false;
+        for (const auto& ev : extra_eas)
+            if (!ev->ea_connected()) return false;
+        for (const auto& fv : fanout_venues)
+            if (!fv->ea_connected()) return false;
         return true;
     };
 
@@ -704,6 +760,27 @@ int main(int argc, char** argv) {
     hft::DrawdownGuard dd_guard;
     std::unordered_map<std::string, hft::VolatilityFilter> vol_filters;
     std::vector<double> trade_returns;
+    std::unordered_map<std::uint32_t, hft::VenueQuote> venue_quotes;
+    std::map<std::uint32_t, hft::VenueStats> venue_stats;
+    std::unordered_map<std::uint64_t, std::uint32_t> order_venue_of;
+    std::unordered_map<std::uint64_t, std::uint32_t> ticket_venue;
+    std::vector<std::uint32_t> sor_ids;
+    hft::SorConfig sor_cfg;
+    sor_cfg.point_px = point_px;
+    sor_cfg.latency_penalty_points = cfg.sor_latency_penalty_points;
+    sor_cfg.health_penalty_points  = 100.0;
+    sor_cfg.split_tolerance_points = static_cast<Px>(std::llround(cfg.sor_split_tolerance_points)) * point_px;
+    sor_cfg.split_enabled = cfg.sor_split_tolerance_points > 0.0;
+    hft::SmartOrderRouter sor_router(sor_cfg);
+    if (cfg.sor_venues.empty()) {
+        sor_ids.push_back(cfg.slow_venue_id);
+        sor_ids.push_back(cfg.legb_venue_id);
+        for (std::size_t i = 0; i < extra_eas.size(); ++i)
+            sor_ids.push_back(static_cast<std::uint32_t>(4 + i));
+    } else {
+        for (const auto& s : split_list(cfg.sor_venues))
+            sor_ids.push_back(static_cast<std::uint32_t>(std::strtoul(s.c_str(), nullptr, 10)));
+    }
     std::unordered_map<std::uint32_t, Nanos> last_tick_ns;
     const Nanos   stale_limit_ns = static_cast<Nanos>(cfg.stale_limit_sec * 1e9);
     Nanos         lat_sum = 0;
@@ -844,6 +921,8 @@ int main(int argc, char** argv) {
                                  o.venue_id, now_ns());
             resting_orders[id] = (o.type != OrderType::Market);
             order_ref[id] = o.limit_price;
+            order_venue_of[id] = o.venue_id;
+            venue_stats[o.venue_id].orders++;
         }
         return id;
     };
@@ -860,7 +939,8 @@ int main(int argc, char** argv) {
         const Px          px    = eng->last_trade_px;
         for (const auto& [ticket, vol] : eng->open_pos) {
             OrderRequest o{};
-            o.venue_id    = eng->trade_venue;
+            o.venue_id    = ticket_venue.count(ticket) ? ticket_venue[ticket]
+                                                     : eng->trade_venue;
             o.side        = pside == Side::Buy ? Side::Sell : Side::Buy;
             o.qty         = vol;
             o.limit_price = px;
@@ -899,7 +979,8 @@ int main(int argc, char** argv) {
     const auto close_one_ticket = [&](SymbolEngine* eng, std::uint64_t ticket,
                                       Lots vol, const char* reason) -> bool {
         OrderRequest o{};
-        o.venue_id    = eng->trade_venue;
+        o.venue_id    = ticket_venue.count(ticket) ? ticket_venue[ticket]
+                                                     : eng->trade_venue;
         o.side        = eng->keeper.side() == Side::Buy ? Side::Sell : Side::Buy;
         o.qty         = vol;
         o.type        = OrderType::Market;
@@ -1027,6 +1108,28 @@ int main(int argc, char** argv) {
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
+                {
+                    const auto voit = order_venue_of.find(rep->client_order_id);
+                    if (voit != order_venue_of.end()) {
+                        auto& vs = venue_stats[voit->second];
+                        if (std::strcmp(rep->status, "FILLED") == 0) {
+                            ++vs.fills;
+                            if (rep->latency_ns > 0)
+                                vs.rtt_ns = vs.rtt_ns == 0.0
+                                                ? static_cast<double>(rep->latency_ns)
+                                                : vs.rtt_ns * 0.9 + static_cast<double>(rep->latency_ns) * 0.1;
+                            if (rep->position_id != 0)
+                                ticket_venue[rep->position_id] = voit->second;
+                        } else if (std::strcmp(rep->status, "REJECTED") == 0) {
+                            ++vs.rejects;
+                        }
+                        if (vs.orders > 0) {
+                            vs.fill_ratio = static_cast<double>(vs.fills) / static_cast<double>(vs.orders);
+                            vs.reject_ratio = static_cast<double>(vs.rejects) / static_cast<double>(vs.orders);
+                        }
+                        order_venue_of.erase(voit);
+                    }
+                }
                 eng->keeper.on_report(*rep);
                 std::printf("EXEC  %-11s [%s] id=%llu filled=%s @ %s | pos=%s "
                             "realized=$%.2f\n",
@@ -1222,6 +1325,7 @@ int main(int argc, char** argv) {
                     if (cit != cl.end()) {
                         cl.erase(cit);
                         journal.append_close(eng->symbol, rep->position_id, now_ns());
+                        ticket_venue.erase(rep->position_id);
                         if (it != op.end()) op.erase(it);
                     } else if (it != op.end()) {
                         it->second = rep->filled_qty; // partial-fill volume update
@@ -1268,6 +1372,8 @@ int main(int argc, char** argv) {
         ++ticks_popped;
         if (tick_writer) tick_writer->write(tick);
         vol_filters[tick.symbol].on_mid((tick.bid + tick.ask) / 2);
+        venue_quotes[tick.venue_id] = hft::VenueQuote(tick.venue_id, tick.bid,
+                                                       tick.ask, tick.receive_ts_ns, true);
         {
             static Nanos last_risk = 0;
             const Nanos rn = now_ns();
@@ -1592,6 +1698,45 @@ int main(int argc, char** argv) {
                     metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
+                bool sor_routed = false;
+                if (cfg.sor_enabled && eng->stg_type != "twoleg") {
+                    std::vector<hft::VenueQuote> qs;
+                    for (const auto vid : sor_ids) {
+                        const auto qit = venue_quotes.find(vid);
+                        if (qit == venue_quotes.end()) continue;
+                        hft::VenueQuote q = qit->second;
+                        q.fresh = stale_limit_ns <= 0 ||
+                                  now_ns() - q.ts_ns <= stale_limit_ns;
+                        qs.push_back(q);
+                    }
+                    const auto slices = sor_router.route(
+                        sig->side, sig->qty, qs, venue_stats);
+                    if (slices.empty()) {
+                        std::printf("SOR    no fresh quote — skip entry\n");
+                        continue;
+                    }
+                    for (const auto& sl : slices) {
+                        OrderRequest so{};
+                        so.venue_id = sl.venue_id;
+                        so.side = sig->side;
+                        so.qty = sl.lots;
+                        so.limit_price = sig->reference_price;
+                        so.type = OrderType::Market;
+                        so.tif = TimeInForce::FOK;
+                        so.created_ns = now_ns();
+                        std::strncpy(so.symbol, sig->symbol, sizeof(so.symbol) - 1);
+                        const auto sorid = send_tracked(so, eng);
+                        bind_order(sorid, eng);
+                        eng->keeper.register_order(sorid, false, so.side, so.qty, so.limit_price);
+                        std::printf("OPEN  SOR [%s] venue=%u %s %s id=%llu\n",
+                                    eng->name.c_str(), sl.venue_id,
+                                    so.side == Side::Buy ? "BUY" : "SELL",
+                                    lots_to_string(so.qty).c_str(),
+                                    (unsigned long long)sorid);
+                    }
+                    sor_routed = true;
+                }
+                if (sor_routed) continue;
                 OrderRequest o{};
                 o.venue_id    = sig->venue_id;
                 o.side        = sig->side;

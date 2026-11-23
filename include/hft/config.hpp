@@ -136,6 +136,17 @@ struct AppConfig {
     double max_drawdown_pct = 0.0;   // equity drawdown circuit breaker
     double max_vol_points   = 0.0;   // realized-vol filter (window moves, pts)
     double max_notional     = 0.0;   // per-order notional cap (account ccy)
+
+    // Smart order routing / extra venues (#5/#15)
+    bool   sor_enabled = false;
+    std::string sor_venues;                 // CSV venue ids eligible for SOR
+    double sor_split_tolerance_points = 0.0; // 0 = no splitting
+    double sor_latency_penalty_points = 0.0; // points per second of RTT
+    std::string extra_ea_ports;    // CSV EA executor ports (venues 4,5,...)
+    std::string extra_feed_ports;  // CSV feeder ports aligned with extra_ea_ports
+    // Multi-account fan-out (#11): follower EA ports + lot multipliers (CSV)
+    std::string fanout_ea_ports;
+    std::string fanout_multipliers;
 };
 
 AppConfig load_app_config(const std::string& path);

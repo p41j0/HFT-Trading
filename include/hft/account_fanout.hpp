@@ -1,0 +1,163 @@
+#pragma once
+// Multi-account order fan-out (roadmap #11): every entry on the primary
+// account is mirrored to follower accounts with an optional lot multiplier.
+//
+// Ticket mapping: MT5 accounts have independent position tickets, so a close
+// request addresses the PRIMARY ticket; the fan-out looks up each follower's
+// own ticket (learned from its entry report) and closes that. Accounts that
+// never reported their entry are skipped loudly rather than opening an
+// opposite position by accident.
+//
+// Reports from followers never reach the engine (they are internal copies);
+// only the primary account's reports bubble up. Recovery AUDIT applies to the
+// primary account only — follower positions must be flattened from their
+// terminals after a crash (documented limitation).
+#include "execution.hpp"
+
+#include <cstring>
+#include <optional>
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace hft {
+
+struct FanoutFollower {
+    IOrderVenue* venue = nullptr;
+    double       multiplier = 1.0;
+};
+
+class AccountFanout final : public IOrderVenue {
+public:
+    AccountFanout(IOrderVenue* primary, std::vector<FanoutFollower> followers)
+        : primary_(primary), followers_(std::move(followers)) {}
+
+    std::uint64_t send_order(const OrderRequest& req) override;
+    std::optional<ExecutionReport> poll_report() override;
+    bool cancel_order(std::uint64_t id) override;
+    void request_audit(const char* symbol) override;
+    bool take_audit(TerminalSnapshot& out) override;
+
+    std::uint64_t skipped_followers() const noexcept { return skipped_; }
+
+private:
+    void drain_followers();
+    void learn_primary_ticket(std::uint64_t order_id, std::uint64_t ticket);
+
+    struct FollowerOrder {
+        std::size_t   idx = 0;
+        std::uint64_t follower_id = 0;
+        std::uint64_t primary_id = 0;
+        Lots          lots = 0;
+    };
+    struct FollowerPos {
+        std::uint64_t ticket = 0;
+        Lots          lots = 0;
+    };
+
+    IOrderVenue* primary_;
+    std::vector<FanoutFollower> followers_;
+    std::map<std::uint64_t, std::uint64_t> primary_ticket_; // primary order -> ticket
+    std::map<std::uint64_t, FollowerOrder> follower_orders_; // follower order id -> rec
+    // primary position ticket -> (follower index -> follower position)
+    std::map<std::uint64_t, std::map<std::size_t, FollowerPos>> tickets_;
+    std::map<std::uint64_t, std::map<std::size_t, FollowerPos>> pending_pos_;
+    std::uint64_t skipped_ = 0;
+};
+
+inline std::uint64_t AccountFanout::send_order(const OrderRequest& req) {
+    const std::uint64_t pid = primary_->send_order(req);
+    if (pid == 0) return 0;
+    if (req.position_id != 0) {
+        // close: translate the primary ticket to each follower's own ticket
+        const auto it = tickets_.find(req.position_id);
+        for (std::size_t i = 0; i < followers_.size(); ++i) {
+            if (it == tickets_.end() || it->second.count(i) == 0) {
+                ++skipped_;
+                continue; // unknown follower position: never guess
+            }
+            OrderRequest c = req;
+            c.position_id = it->second[i].ticket;
+            c.qty = it->second[i].lots;
+            followers_[i].venue->send_order(c);
+        }
+        return pid;
+    }
+    for (std::size_t i = 0; i < followers_.size(); ++i) {
+        OrderRequest c = req;
+        const double scaled = static_cast<double>(req.qty) * followers_[i].multiplier;
+        Lots lots = static_cast<Lots>(scaled < 1.0 ? 1.0 : scaled + 0.5);
+        if (lots < 1) lots = 1;
+        c.qty = lots;
+        c.position_id = 0;
+        const auto fid = followers_[i].venue->send_order(c);
+        if (fid != 0)
+            follower_orders_[fid] = FollowerOrder{i, fid, pid, lots};
+    }
+    return pid;
+}
+
+inline void AccountFanout::learn_primary_ticket(std::uint64_t order_id,
+                                                std::uint64_t ticket) {
+    primary_ticket_[order_id] = ticket;
+    const auto pending = pending_pos_.find(order_id);
+    if (pending != pending_pos_.end()) {
+        tickets_[ticket] = std::move(pending->second);
+        pending_pos_.erase(pending);
+    }
+}
+
+inline void AccountFanout::drain_followers() {
+    for (std::size_t i = 0; i < followers_.size(); ++i) {
+        while (auto rep = followers_[i].venue->poll_report()) {
+            const auto fit = follower_orders_.find(rep->client_order_id);
+            if (fit == follower_orders_.end()) continue;
+            if (std::strcmp(rep->status, "FILLED") == 0 &&
+                rep->position_id != 0) {
+                const auto pit = primary_ticket_.find(fit->second.primary_id);
+                if (pit != primary_ticket_.end()) {
+                    tickets_[pit->second][i] = {rep->position_id, rep->filled_qty};
+                } else {
+                    pending_pos_[fit->second.primary_id][i] = {rep->position_id,
+                                                               rep->filled_qty};
+                }
+            }
+            if (std::strcmp(rep->status, "REJECTED") == 0 ||
+                std::strcmp(rep->status, "FILLED") == 0)
+                follower_orders_.erase(fit);
+        }
+    }
+}
+
+inline std::optional<ExecutionReport> AccountFanout::poll_report() {
+    auto rep = primary_->poll_report();
+    if (rep && std::strcmp(rep->status, "FILLED") == 0 &&
+        rep->position_id != 0)
+        learn_primary_ticket(rep->client_order_id, rep->position_id);
+    drain_followers();
+    if (rep) return rep;
+    return std::nullopt;
+}
+
+inline bool AccountFanout::cancel_order(std::uint64_t id) {
+    bool any = primary_->cancel_order(id);
+    for (auto& f : followers_) {
+        for (const auto& [fid, rec] : follower_orders_)
+            if (rec.primary_id == id) any = f.venue->cancel_order(fid) || any;
+    }
+    return any;
+}
+
+inline void AccountFanout::request_audit(const char* symbol) {
+    primary_->request_audit(symbol);
+}
+
+inline bool AccountFanout::take_audit(TerminalSnapshot& out) {
+    return primary_->take_audit(out);
+}
+
+} // namespace hft
