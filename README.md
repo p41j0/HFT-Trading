@@ -138,9 +138,9 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
 | 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |
 | 11 | Multi-account scheduler | TODO |
-| 12 | State persistence & supervisor | Partial — position journal; no service wrapper |
-| 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | Partial — FOK/IOC market now |
-| 14 | Full risk suite (VaR/DD/credit/slip/TCA) | Partial — 4 checks + spread/stale |
+| 12 | State persistence & supervisor | DONE — position+order journals, heartbeat file, tools/run_supervisor.ps1 (restart, log rotation, heartbeat staleness) |
+| 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | DONE — limit/stop/post-only wire + EA pending orders & cancel-on-watchdog, entry_order_type config; TWAP/VWAP planner (live slicing wiring pending) |
+| 14 | Full risk suite (VaR/DD/credit/slip/TCA) | DONE — drawdown breaker, vol filter, credit cap, unrealized MTM, slippage/TCA + VaR99 gauges (margin simulation N/A) |
 | 15 | Multi-venue 5+ with scoring | Partial — 2 brokers + cFIX |
 | 16 | MiFID II (best-ex/RTS/audit chain) | TODO |
 | 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |

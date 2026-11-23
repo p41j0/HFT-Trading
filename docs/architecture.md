@@ -163,6 +163,8 @@ One fixed shared-memory allocation, three zones:
 
 ```
 state/positions.journal   append-only open/close ticket journal (P0)
+state/orders.journal      S/R order lifecycle journal (supervisor/forensics)
+state/heartbeat           engine liveness (ts_ns, uptime_ns), 1 s cadence
 ticks/TFW1.tfx            binary tick archive (optional)
 logs/*.log                engine/UI console captures (operator-managed)
 %LOCALAPPDATA%\hft-platform\connections.json   DPAPI connection profiles

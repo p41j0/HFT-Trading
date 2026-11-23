@@ -132,6 +132,20 @@ private:
     std::string path_;
 };
 
+// Order lifecycle journal (S/R pipe records) for crash forensics.
+class OrderJournal {
+public:
+    explicit OrderJournal(std::string path) : path_(std::move(path)) {}
+    bool enabled() const noexcept { return !path_.empty(); }
+    bool append_send(std::uint64_t id, const std::string& symbol, Side side,
+                     Lots lots, Px price, std::uint32_t venue, Nanos ts);
+    bool append_report(std::uint64_t id, const char* status, Lots qty, Px px,
+                       std::uint64_t ticket, Nanos ts);
+    std::size_t lines() const;
+private:
+    std::string path_;
+};
+
 // --- reconciliation ----------------------------------------------------------
 struct TerminalTicket {
     std::uint64_t ticket = 0;

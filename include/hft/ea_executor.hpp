@@ -62,6 +62,7 @@ public:
     // EA attach; poll_report() parses POS/AUDITEND lines into snapshots_.
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
+    bool cancel_order(std::uint64_t id) override;
 
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }

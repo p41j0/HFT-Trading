@@ -5,6 +5,9 @@
 #include "hft/tick_crypto.hpp"
 #include "hft/order_book.hpp"
 #include "hft/feature_store.hpp"
+#include "hft/algo_executor.hpp"
+#include "hft/risk_metrics.hpp"
+#include "hft/position.hpp"
 #include "hft/strategy.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/fix_session.hpp"
@@ -342,6 +345,99 @@ int main() {
         UdpSource mc(20199, 1, "239.255.0.1");
         TickBuffer buf;
         CHECK(mc.poll(buf) == 0);
+    }
+
+    // OrderJournal: S/R lifecycle records are append-only and counted.
+    {
+        const std::string dir = "test_tmp_orders";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        OrderJournal oj(dir + "/orders.journal");
+        CHECK(oj.append_send(1, "EURUSD", Side::Buy, 1, 1084550000, 2, 100));
+        CHECK(oj.append_report(1, "FILLED", 1, 1084560000, 555, 200));
+        CHECK(oj.append_send(2, "EURUSD", Side::Sell, 1, 1084570000, 2, 300));
+        CHECK(oj.lines() == 3);
+        std::filesystem::remove_all(dir);
+    }
+
+    // AlgoExecutor: TWAP/VWAP plans sum exactly to the requested volume.
+    {
+        auto twap = plan_algo(AlgoKind::Twap, 10, 4, 250);
+        CHECK(twap.size() == 4);
+        Lots sum = 0;
+        for (const auto& s : twap) sum += s.lots;
+        CHECK(sum == 10);
+        CHECK(twap[0].delay_ms == 0 && twap[3].delay_ms == 750);
+        auto vwap = plan_algo(AlgoKind::Vwap, 10, 4, 500);
+        Lots vsum = 0;
+        for (const auto& s : vwap) vsum += s.lots;
+        CHECK(vsum == 10);
+        CHECK(vwap[1].lots > vwap[0].lots); // triangular ramp
+        CHECK(vwap[1].lots > vwap[3].lots);
+        CHECK(plan_algo(AlgoKind::Twap, 0, 4, 100).empty());
+    }
+
+    // Order-type wire: LIMIT/STOP append type+price; NEW reports parse.
+    {
+        OrderRequest o{};
+        o.side = Side::Buy;
+        o.qty = 1;
+        o.type = OrderType::Limit;
+        o.limit_price = 108450000;
+        std::strncpy(o.symbol, "EURUSD", sizeof(o.symbol) - 1);
+        const std::string wire = build_ea_command(o, 5);
+        CHECK(wire.find("|LIMIT|1.0845") != std::string::npos);
+        o.type = OrderType::Stop;
+        CHECK(build_ea_command(o, 6).find("|STOP|") != std::string::npos);
+        ExecutionReport rep{};
+        CHECK(parse_ea_report("REPORT|7|NEW|0.01|1.08450|900001", rep));
+        CHECK(std::strcmp(rep.status, "NEW") == 0);
+        CHECK(parse_ea_report("REPORT|8|CANCELLED|0.01|1.08450|900002", rep));
+    }
+
+    // Risk suite modules: drawdown, volatility, credit, slippage, VaR.
+    {
+        DrawdownGuard dd;
+        dd.update(100.0);
+        dd.update(120.0);
+        dd.update(108.0);
+        CHECK(dd.peak() == 120.0);
+        CHECK(std::fabs(dd.drawdown_pct() - 10.0) < 1e-9);
+        CHECK(dd.breached(9.0));
+        CHECK(!dd.breached(11.0));
+
+        VolatilityFilter vf(16);
+        for (int i = 0; i < 20; ++i) vf.on_mid(1084550000);
+        CHECK(vf.vol_points(1000) == 0.0);
+        for (int i = 0; i < 20; ++i)
+            vf.on_mid(1084550000 + (i & 1 ? 2000 : -2000));
+        CHECK(vf.vol_points(1000) > 0.0);
+        CHECK(!vf.ok(1000, 0.5));
+
+        CHECK(CreditLimit::allow(500.0, 1000.0));
+        CHECK(!CreditLimit::allow(1500.0, 1000.0));
+
+        SlippageTracker st;
+        st.on_fill(Side::Buy, 1084550000, 1084560000, 1000);  // +1.0 pt adverse
+        st.on_fill(Side::Sell, 1084550000, 1084545000, 1000); // +0.5 pt adverse
+        CHECK(std::fabs(st.avg_points() - 7.5) < 1e-9);
+
+        std::vector<double> rets;
+        for (int i = 0; i < 100; ++i) rets.push_back(-1.0 + i * 0.02);
+        CHECK(historical_var99(rets) >= 0.9);
+
+        // unrealized MTM on the keeper
+        PositionKeeper kp(100000.0);
+        kp.register_order(1, false, Side::Buy, 1, 108455000);
+        ExecutionReport fill{};
+        fill.client_order_id = 1;
+        std::strcpy(fill.status, "FILLED");
+        fill.filled_qty = 1;
+        fill.avg_price = 108455000;
+        fill.done_ns = 1;
+        kp.on_report(fill);
+        CHECK(kp.net_lots() == 1);
+        CHECK(std::fabs(kp.unrealized_pnl(108465000) - 0.10) < 1e-9); // +10 pts x $0.01
     }
 
     if (failures == 0) {

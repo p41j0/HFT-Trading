@@ -114,6 +114,20 @@ void handle_scrape(int client, const MetricsSnap& snap,
     gauge("hft_unmatched_total", "fills without a registered order",
           static_cast<double>(snap.unmatched.load(std::memory_order_relaxed)));
 
+    // Risk analytics / execution quality (#14)
+    {
+        const std::uint64_t sn = snap.slip_n.load(std::memory_order_relaxed);
+        const std::int64_t  ss = snap.slip_sum_points.load(std::memory_order_relaxed);
+        gauge("hft_slippage_avg_points", "average adverse slippage (points)",
+              sn ? static_cast<double>(ss) / static_cast<double>(sn) : 0.0);
+        gauge("hft_slippage_fills_total", "fills measured for slippage",
+              static_cast<double>(sn));
+        gauge("hft_unrealized_pnl", "mark-to-market unrealized P&L (ccy)",
+              static_cast<double>(snap.unrealized_cents.load(std::memory_order_relaxed)) / 100.0);
+        gauge("hft_var99", "historical VaR 99% of trade returns (ccy)",
+              static_cast<double>(snap.var99_cents.load(std::memory_order_relaxed)) / 100.0);
+    }
+
     // ML Online Learning metrics
     gauge("hft_ml_online_updates_total", "total ML weight updates from PnL feedback",
           static_cast<double>(snap.ml_online_updates_total.load(std::memory_order_relaxed)));

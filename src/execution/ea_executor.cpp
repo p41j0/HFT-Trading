@@ -82,6 +82,15 @@ std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
     cmd += lots_to_string(req.qty);
     cmd += '|';
     cmd += std::to_string(req.position_id);
+    if (req.type != OrderType::Market) {
+        const char* ty = "LIMIT";
+        if (req.type == OrderType::Stop) ty = "STOP";
+        else if (req.type == OrderType::PostOnly) ty = "POSTONLY";
+        cmd += '|';
+        cmd += ty;
+        cmd += '|';
+        cmd += px_to_string(req.limit_price);
+    }
     cmd += '\n';
     return cmd;
 }
@@ -121,6 +130,8 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     if (st_f == "FILLED")            std::strcpy(rep.status, "FILLED");
     else if (st_f == "PARTIAL_FILL") std::strcpy(rep.status, "PARTIAL_FILL");
     else if (st_f == "REJECTED")     std::strcpy(rep.status, "REJECTED");
+    else if (st_f == "NEW")          std::strcpy(rep.status, "NEW");
+    else if (st_f == "CANCELLED")    std::strcpy(rep.status, "REJECTED");
     else return false;
     if (!parse_lots(qty_f, rep.filled_qty)) return false;
     rep.avg_price   = parse_px(px_f);
@@ -272,6 +283,12 @@ bool EaOrderVenue::take_audit(TerminalSnapshot& out) {
     return true;
 }
 
+bool EaOrderVenue::cancel_order(std::uint64_t id) {
+    if (client_fd_ < 0) return false;
+    send_line("CANCEL|" + std::to_string(id) + "\n");
+    return true;
+}
+
 void EaOrderVenue::accept_client() {
     if (listen_fd_ < 0) return;
     if (client_fd_ >= 0) {
@@ -323,6 +340,16 @@ void EaOrderVenue::accept_client() {
 std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
     accept_client(); // pick up a just-attached EA without waiting a poll
     const auto id = next_id_++;
+    if (!venue_native_order_type(req.type)) {
+        ExecutionReport rej{};
+        rej.client_order_id = id;
+        std::strcpy(rej.status, "REJECTED");
+        rej.avg_price = req.limit_price;
+        rej.done_ns   = now_ns();
+        reports_.push_back(std::move(rej));
+        ++dropped_;
+        return id;
+    }
     if (client_fd_ < 0) {
         // No EA attached: reject immediately so the keeper clears pending.
         ExecutionReport rej{};

@@ -99,6 +99,51 @@ std::map<std::uint64_t, JournalRecord> PositionJournal::open_tickets() const {
     return open;
 }
 
+bool OrderJournal::append_send(std::uint64_t id, const std::string& symbol,
+                               Side side, Lots lots, Px price,
+                               std::uint32_t venue, Nanos ts) {
+    std::string line = "S|";
+    line += std::to_string(id);
+    line += '|';
+    line += symbol;
+    line += side == Side::Buy ? "|B|" : "|S|";
+    line += std::to_string(lots);
+    line += '|';
+    line += std::to_string(price);
+    line += '|';
+    line += std::to_string(venue);
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
+bool OrderJournal::append_report(std::uint64_t id, const char* status, Lots qty,
+                                 Px px, std::uint64_t ticket, Nanos ts) {
+    std::string line = "R|";
+    line += std::to_string(id);
+    line += '|';
+    line += status != nullptr ? status : "?";
+    line += '|';
+    line += std::to_string(qty);
+    line += '|';
+    line += std::to_string(px);
+    line += '|';
+    line += std::to_string(ticket);
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
+std::size_t OrderJournal::lines() const {
+    if (path_.empty()) return 0;
+    std::ifstream f(path_);
+    if (!f) return 0;
+    std::size_t n = 0;
+    std::string line;
+    while (std::getline(f, line)) ++n;
+    return n;
+}
+
 RecoveryPlan build_recovery_plan(
     const std::map<std::uint64_t, JournalRecord>& journal_open,
     const TerminalSnapshot& terminal) {

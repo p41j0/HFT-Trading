@@ -40,6 +40,12 @@ struct MetricsSnap {
     std::atomic<std::uint64_t> ml_auto_promotions_total{0};     // total A/B promotions
     std::atomic<std::uint64_t> ml_checkpoint_saves_total{0};    // total model checkpoints
 
+    // Execution quality / risk analytics (roadmap #14)
+    std::atomic<std::int64_t>  slip_sum_points{0};   // adverse slippage sum (points)
+    std::atomic<std::uint64_t> slip_n{0};            // fills measured
+    std::atomic<std::int64_t>  unrealized_cents{0};  // mark-to-market P&L x100
+    std::atomic<std::int64_t>  var99_cents{0};       // historical VaR 99 x100
+
     // per-symbol gauges (slot index = engine index)
     std::atomic<std::uint64_t> sym_orders[kMaxMetricSymbols];
     std::atomic<std::uint64_t> sym_fills[kMaxMetricSymbols];
@@ -63,6 +69,10 @@ struct MetricsSnap {
         ml_online_updates_pending.store(0, std::memory_order_relaxed);
         ml_auto_promotions_total.store(0, std::memory_order_relaxed);
         ml_checkpoint_saves_total.store(0, std::memory_order_relaxed);
+        slip_sum_points.store(0, std::memory_order_relaxed);
+        slip_n.store(0, std::memory_order_relaxed);
+        unrealized_cents.store(0, std::memory_order_relaxed);
+        var99_cents.store(0, std::memory_order_relaxed);
     }
 };
 

@@ -226,6 +226,8 @@ void HandleCommand(string line)
    string parts[];
    int n = StringSplit(line, '|', parts);
    if(n >= 2 && parts[0] == "AUDIT") { SendAudit(parts[1]); return; }
+   if(n >= 2 && parts[0] == "CANCEL")
+     { HandleCancel((ulong)StringToInteger(parts[1])); return; }
    if(n < 6 || parts[0] != "ORDER")
      {
       ulong now = GetTickCount64();
@@ -241,6 +243,13 @@ void HandleCommand(string line)
    string sideS    = parts[2];
    double lots     = StringToDouble(parts[4]);
    ulong posTicket = (ulong)StringToInteger(parts[5]);
+   string typeS = "MARKET";
+   double pendPrice = 0.0;
+   if(n >= 8)
+     {
+      typeS = parts[6];
+      pendPrice = StringToDouble(parts[7]);
+     }
 
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ||
       !MQLInfoInteger(MQL_TRADE_ALLOWED))
@@ -285,6 +294,24 @@ void HandleCommand(string line)
       req.price    = (ptype == POSITION_TYPE_BUY)
                      ? SymbolInfoDouble(g_trade_symbol, SYMBOL_BID)
                      : SymbolInfoDouble(g_trade_symbol, SYMBOL_ASK);
+      sent = OrderSendAsync(req, res);
+     }
+   else if(typeS != "MARKET")
+     {
+      // limit / stop / post-only pending order (engine-side wire fields 7-8)
+      const bool isBuy = (sideS == "BUY");
+      req.action = TRADE_ACTION_PENDING;
+      req.price  = pendPrice;
+      if(typeS == "LIMIT" || typeS == "POSTONLY")
+         req.type = isBuy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+      else if(typeS == "STOP")
+         req.type = isBuy ? ORDER_TYPE_BUY_STOP : ORDER_TYPE_SELL_STOP;
+      else
+        {
+         SendReport(cmdId, "REJECTED", 0.0, pendPrice, 0);
+         return;
+        }
+      req.type_filling = ORDER_FILLING_RETURN;
       sent = OrderSendAsync(req, res);
      }
    else if(sideS == "BUY")
@@ -393,6 +420,36 @@ void SendReport(ulong cmdId, string status, double lots, double price,
 //-------------------------------------------------------------------
 // OnTradeTransaction: async fills → REPORT lines (FH_RegPipe pattern)
 //-------------------------------------------------------------------
+int TrackFindCmd(ulong cmdId)
+  {
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(g_side[i] == 1 && g_cmdId[i] == cmdId) return i;
+   return -1;
+  }
+
+void HandleCancel(ulong cmdId)
+  {
+   int idx = TrackFindCmd(cmdId);
+   if(idx < 0)
+     {
+      PrintFormat("CANCEL %I64u: no ticket bound", cmdId);
+      return;
+     }
+   MqlTradeRequest req = {};
+   MqlTradeResult  res = {};
+   req.action = TRADE_ACTION_REMOVE;
+   req.order  = g_ticket[idx];
+   bool ok = OrderSend(req, res);
+   if(!ok)
+      PrintFormat("CANCEL %I64u (ticket %I64u) failed (err %d)",
+                  cmdId, g_ticket[idx], GetLastError());
+   ulong held = g_ticket[idx];
+   TrackFree(idx);
+   // release the engine gate now (CANCELLED maps to REJECTED engine-side)
+   SendReport(cmdId, "CANCELLED", 0.0,
+              SymbolInfoDouble(g_trade_symbol, SYMBOL_BID), held);
+  }
+
 void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,
                         const MqlTradeResult &result)
@@ -406,6 +463,17 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
         {
          TrackBind(cmdId, trans.order, tSent);
          PrintFormat("⚡ ORDER %I64u accepted as order %I64u", cmdId, trans.order);
+         if(OrderSelect(trans.order))
+           {
+            long ot = OrderGetInteger(ORDER_TYPE);
+            if(ot == ORDER_TYPE_BUY_LIMIT || ot == ORDER_TYPE_SELL_LIMIT ||
+               ot == ORDER_TYPE_BUY_STOP  || ot == ORDER_TYPE_SELL_STOP)
+              {
+               // resting order acknowledged: engine keeps its watchdog armed
+               SendReport(cmdId, "NEW", OrderGetDouble(ORDER_VOLUME_CURRENT),
+                          OrderGetDouble(ORDER_PRICE_OPEN), trans.order);
+              }
+           }
         }
       return;
      }

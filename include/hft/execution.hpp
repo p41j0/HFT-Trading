@@ -12,8 +12,17 @@
 
 namespace hft {
 
-enum class OrderType : std::uint8_t { Market, Limit };
-enum class TimeInForce : std::uint8_t { IOC, FOK, Day };
+enum class OrderType : std::uint8_t {
+    Market = 0, Limit, Stop, PostOnly, Iceberg, Twap, Vwap
+};
+
+// True when the venue can place it directly (Iceberg/Twap/Vwap are engine
+// execution algos, not venue order types).
+inline bool venue_native_order_type(OrderType t) noexcept {
+    return t == OrderType::Market || t == OrderType::Limit ||
+           t == OrderType::Stop || t == OrderType::PostOnly;
+}
+enum class TimeInForce : std::uint8_t { IOC, FOK, Day, GTC };
 
 struct OrderRequest {
     std::uint64_t client_order_id = 0;
@@ -54,6 +63,8 @@ public:
     // position-ticket snapshot, then take it once every line arrived.
     virtual void request_audit(const char* symbol) { (void)symbol; }
     virtual bool take_audit(TerminalSnapshot& out) { (void)out; return false; }
+    // Cancel a still-working order id (limit/stop); false when unsupported.
+    virtual bool cancel_order(std::uint64_t /*id*/) { return false; }
 };
 
 // MVP stub: records orders and synthesises immediate fills so the whole

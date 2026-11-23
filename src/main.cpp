@@ -24,6 +24,7 @@
 #include "hft/market_data.hpp"
 #include "hft/metrics.hpp"
 #include "hft/recovery.hpp"
+#include "hft/risk_metrics.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -129,6 +130,12 @@ class MultiVenueExecutor final : public IOrderVenue {public:
             if (auto r = m->poll_report()) return r;
         }
         return std::nullopt;
+    }
+
+    bool cancel_order(std::uint64_t id) override {
+        bool any = false;
+        for (IOrderVenue* m : members_) any = m->cancel_order(id) || any;
+        return any;
     }
 
     void set_route(std::uint32_t venue_id, IOrderVenue* v) {
@@ -626,6 +633,7 @@ int main(int argc, char** argv) {
     // P0 crash recovery: journal + order watchdog
     const bool rec_active = (cfg.order_venue == "ea");
     hft::PositionJournal journal(rec_active ? "state/positions.journal" : "");
+    hft::OrderJournal ojournal(rec_active ? cfg.journal_orders_path : "");
     hft::OrderReaper reaper;
     reaper.order_timeout_ns = 5000000000LL;
     reaper.probe_grace_ns   = 3000000000LL;
@@ -691,6 +699,11 @@ int main(int argc, char** argv) {
     bool   entries_paused   = false; // UI control (pause/resume)
     std::uint64_t orders_sent_local = 0;
     std::unordered_map<std::uint64_t, SymbolEngine*> order_owner_;
+    std::unordered_map<std::uint64_t, bool> resting_orders; // limit/stop live
+    std::unordered_map<std::uint64_t, Px>   order_ref;      // signal ref px per id
+    hft::DrawdownGuard dd_guard;
+    std::unordered_map<std::string, hft::VolatilityFilter> vol_filters;
+    std::vector<double> trade_returns;
     std::unordered_map<std::uint32_t, Nanos> last_tick_ns;
     const Nanos   stale_limit_ns = static_cast<Nanos>(cfg.stale_limit_sec * 1e9);
     Nanos         lat_sum = 0;
@@ -825,7 +838,13 @@ int main(int argc, char** argv) {
     // P0 watchdog arm on every send
     const auto send_tracked = [&](const OrderRequest& o, SymbolEngine* e) {
         const auto id = venue->send_order(o);
-        if (id != 0 && e != nullptr) reaper.arm(id, now_ns(), e->symbol.c_str());
+        if (id != 0 && e != nullptr) {
+            reaper.arm(id, now_ns(), e->symbol.c_str());
+            ojournal.append_send(id, o.symbol, o.side, o.qty, o.limit_price,
+                                 o.venue_id, now_ns());
+            resting_orders[id] = (o.type != OrderType::Market);
+            order_ref[id] = o.limit_price;
+        }
         return id;
     };
 
@@ -907,6 +926,22 @@ int main(int argc, char** argv) {
     while (true) {
         ui_publish();
 
+        // supervisor heartbeat (1 s cadence, atomic-ish rewrite)
+        if (!cfg.heartbeat_path.empty()) {
+            static Nanos last_hb = 0;
+            const Nanos hb_now = now_ns();
+            if (hb_now - last_hb >= 1000000000LL) {
+                last_hb = hb_now;
+                std::FILE* hb = std::fopen(cfg.heartbeat_path.c_str(), "wb");
+                if (hb != nullptr) {
+                    std::fprintf(hb, "%lld %lld\n",
+                                 static_cast<long long>(hb_now),
+                                 static_cast<long long>(hb_now - t_start_ns));
+                    std::fclose(hb);
+                }
+            }
+        }
+
         // UI->engine command drain (one command per loop pass; never blocks)
         ui_publisher.drain_commands([&](const hft::UiCommand& c) {
             const auto find_engine = [&](const char* nm) -> SymbolEngine* {
@@ -969,6 +1004,29 @@ int main(int argc, char** argv) {
                 const bool was_open = eng->keeper.open();
 
                 reaper.disarm(rep->client_order_id);
+                resting_orders.erase(rep->client_order_id);
+                if (std::strcmp(rep->status, "NEW") == 0) {
+                    // resting limit/stop acknowledged: keep the watchdog
+                    // armed so an unfilled order is probed/cancelled
+                    reaper.arm(rep->client_order_id, now_ns(),
+                               eng->symbol.c_str());
+                    resting_orders[rep->client_order_id] = true;
+                }
+                const auto oref = order_ref.find(rep->client_order_id);
+                if (oref != order_ref.end() && rep->position_id != 0 &&
+                    std::strcmp(rep->status, "FILLED") == 0 && eng->keeper.open()) {
+                    const Px rf = oref->second;
+                    const double pts = eng->keeper.side() == Side::Buy
+                        ? static_cast<double>(rep->avg_price - rf) / static_cast<double>(point_px)
+                        : static_cast<double>(rf - rep->avg_price) / static_cast<double>(point_px);
+                    metrics_snap.slip_sum_points.fetch_add(
+                        static_cast<std::int64_t>(std::llround(pts)), std::memory_order_relaxed);
+                    metrics_snap.slip_n.fetch_add(1, std::memory_order_relaxed);
+                }
+                order_ref.erase(rep->client_order_id);
+                ojournal.append_report(rep->client_order_id, rep->status,
+                                       rep->filled_qty, rep->avg_price,
+                                       rep->position_id, now_ns());
                 eng->keeper.on_report(*rep);
                 std::printf("EXEC  %-11s [%s] id=%llu filled=%s @ %s | pos=%s "
                             "realized=$%.2f\n",
@@ -1009,6 +1067,11 @@ int main(int argc, char** argv) {
                     const double pnl_delta = close_pnl - entry_pnl;
 
                     std::printf("ML    position closed: pnl_delta=$%.2f\n", pnl_delta);
+                    trade_returns.push_back(pnl_delta);
+                    if (trade_returns.size() > 512) trade_returns.erase(trade_returns.begin());
+                    metrics_snap.var99_cents.store(
+                        static_cast<std::int64_t>(std::llround(hft::historical_var99(trade_returns) * 100.0)),
+                        std::memory_order_relaxed);
 
                     // Update engine PnL history for auto-promoter
                     engine_pnl_history[eng->name] = close_pnl;
@@ -1204,6 +1267,23 @@ int main(int argc, char** argv) {
         }
         ++ticks_popped;
         if (tick_writer) tick_writer->write(tick);
+        vol_filters[tick.symbol].on_mid((tick.bid + tick.ask) / 2);
+        {
+            static Nanos last_risk = 0;
+            const Nanos rn = now_ns();
+            if (rn - last_risk >= 500000000LL) {
+                last_risk = rn;
+                double eq = 0.0, unrealized = 0.0;
+                for (const auto& e : engines) {
+                    eq += e->keeper.realized_pnl();
+                    unrealized += e->keeper.unrealized_pnl(e->last_trade_px);
+                }
+                dd_guard.update(eq + unrealized);
+                metrics_snap.unrealized_cents.store(
+                    static_cast<std::int64_t>(std::llround(unrealized * 100.0)),
+                    std::memory_order_relaxed);
+            }
+        }
         metrics_snap.ticks_popped.store(ticks_popped, std::memory_order_relaxed);
         metrics_snap.ticks_pushed.store(buffer.pushed(), std::memory_order_relaxed);
 
@@ -1245,6 +1325,9 @@ int main(int argc, char** argv) {
                     std::printf("WATCHDOG probe order=%llu %s\n",
                                 (unsigned long long)ev.order_id, ev.symbol);
                     venue->request_audit(ev.symbol);
+                    const auto rit = resting_orders.find(ev.order_id);
+                    if (rit != resting_orders.end() && rit->second)
+                        venue->cancel_order(ev.order_id);
                     continue;
                 }
                 auto oit = order_owner_.find(ev.order_id);
@@ -1385,6 +1468,30 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                if (dd_guard.breached(cfg.max_drawdown_pct)) {
+                    metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (cfg.max_vol_points > 0) {
+                    const auto vf = vol_filters.find(eng->symbol);
+                    if (vf != vol_filters.end() &&
+                        !vf->second.ok(point_px, cfg.max_vol_points)) {
+                        metrics_snap.risk_rejected.fetch_add(1,
+                            std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                if (cfg.max_notional > 0) {
+                    const double contract = lookup_num(cfg.raw,
+                        eng->symbol + ".contract_size", 100000.0);
+                    const double notional = hft::CreditLimit::notional(
+                        sig->qty, contract, sig->reference_price);
+                    if (!hft::CreditLimit::allow(notional, cfg.max_notional)) {
+                        metrics_snap.risk_rejected.fetch_add(1,
+                            std::memory_order_relaxed);
+                        continue;
+                    }
+                }
                 // TwoLeg: both engines share the same spread strategy; each
                 // executes only the side for its own venue (legacy strategies
                 // always signal their own venue, so this is a no-op for them).
@@ -1492,6 +1599,24 @@ int main(int argc, char** argv) {
                 o.limit_price = sig->reference_price;
                 o.type        = OrderType::Market;
                 o.tif         = TimeInForce::FOK;
+                if (cfg.entry_order_type != "market") {
+                    const Px off = static_cast<Px>(std::llround(
+                        cfg.entry_limit_offset_points)) * point_px;
+                    if (cfg.entry_order_type == "stop") {
+                        o.type = OrderType::Stop;
+                        o.limit_price = sig->side == Side::Buy
+                                            ? sig->reference_price + off
+                                            : sig->reference_price - off;
+                    } else {
+                        o.type = cfg.entry_order_type == "postonly"
+                                     ? OrderType::PostOnly
+                                     : OrderType::Limit;
+                        o.limit_price = sig->side == Side::Buy
+                                            ? sig->reference_price - off
+                                            : sig->reference_price + off;
+                    }
+                    o.tif = TimeInForce::GTC;
+                }
                 o.created_ns  = now_ns();
                 std::strncpy(o.symbol, sig->symbol, sizeof(o.symbol) - 1);
                 const auto id = send_tracked(o, eng);

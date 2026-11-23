@@ -93,6 +93,8 @@ struct AppConfig {
     bool          persist_ticks       = false;
     bool          persist_encrypt     = false; // TFWE (AES-CTR+HMAC) tick log
     std::string   ticks_key_path      = "state/ticks.key"; // DPAPI-wrapped key
+    std::string   journal_orders_path = "state/orders.journal"; // order lifecycle
+    std::string   heartbeat_path;      // e.g. "state/heartbeat" (empty = off)
     std::string   ticks_dir           = "ticks";
 
     // Strategy engine: global type ("momentum" | "meanrev"); per-symbol
@@ -124,6 +126,16 @@ struct AppConfig {
     // within this window (seconds; 0 = disabled). Prevents trading on stale
     // feeds (plan Risk 2: market data gaps).
     double stale_limit_sec = 5.0;
+    // Entry order type: market (default) | limit | stop | postonly.
+    // Non-market entries use signal reference +/- entry_limit_offset_points
+    // (limit: better price; stop: breakout price). Watchdog cancels resting
+    // orders that do not report in time.
+    std::string entry_order_type = "market";
+    double      entry_limit_offset_points = 0.0;
+    // Risk suite (#14): 0 = disabled.
+    double max_drawdown_pct = 0.0;   // equity drawdown circuit breaker
+    double max_vol_points   = 0.0;   // realized-vol filter (window moves, pts)
+    double max_notional     = 0.0;   // per-order notional cap (account ccy)
 };
 
 AppConfig load_app_config(const std::string& path);

@@ -46,6 +46,14 @@ public:
 
     Lots          net_lots()     const noexcept { return net_lots_; }
     double        realized_pnl() const noexcept { return realized_pnl_; }
+
+    // Mark-to-market unrealized P&L at `mark` (dollars, signed).
+    double unrealized_pnl(Px mark) const noexcept {
+        if (net_lots_ == 0 || mark <= 0 || avg_entry_ <= 0) return 0.0;
+        const Lots abs_lots = net_lots_ > 0 ? net_lots_ : -net_lots_;
+        const Px diff = net_lots_ > 0 ? (mark - avg_entry_) : (avg_entry_ - mark);
+        return static_cast<double>(diff * abs_lots) * (contract_ * 1e-10);
+    }
     bool          open()         const noexcept { return net_lots_ != 0; }
     Side          side()         const noexcept { return side_; }
     Px            avg_entry()    const noexcept { return avg_entry_; }

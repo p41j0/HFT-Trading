@@ -74,6 +74,29 @@ hft_ui.exe
 Example configs: `config/oneleg_xauusd.json` (cFIX fast + TradeQuo MT5 slow),
 `config/twoleg_live.json` (two MT5 brokers, hedge pairs).
 
+## 3b. Supervisor & persistence
+
+- `tools/run_supervisor.ps1` starts the engine (and optionally the UI),
+  restarts it after a crash/exit (5 s backoff, max restarts), rotates
+  `logs/engine.log` by size and restarts when the heartbeat file is stale:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File toolsun_supervisor.ps1 ^
+  -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe ^
+  -Ui build_release\Release\hft_ui.exe
+```
+
+- Config for supervision: `"heartbeat_path": "state/heartbeat"` (engine writes
+  `<ts_ns> <uptime_ns>` every second), `"journal_orders_path":
+  "state/orders.journal"` (S/R order-lifecycle records). Both under `state/`
+  (gitignored — never commit state files).
+- Entry order types: `"entry_order_type": "market|limit|stop|postonly"` and
+  `"entry_limit_offset_points"` (limit uses a better price, stop a worse one).
+  The watchdog cancels resting limit/stop orders that do not report in time.
+- Risk suite env/config: `"max_drawdown_pct"`, `"max_vol_points"`,
+  `"max_notional"` (0 = off). Metrics `/metrics` adds `hft_slippage_avg_points`,
+  `hft_slippage_fills_total`, `hft_unrealized_pnl`, `hft_var99`.
+
 ## 4. EA ports & symbols
 
 | Terminal | EA | Port | Config key |

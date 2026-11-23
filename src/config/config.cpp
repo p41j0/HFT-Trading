@@ -145,11 +145,20 @@ AppConfig load_app_config(const std::string& path) {
     cfg.truefx_user        = get_str(s, "truefx_user", cfg.truefx_user);
     cfg.truefx_poll_ms     = get_int(s, "truefx_poll_ms", cfg.truefx_poll_ms);
     cfg.truefx_quality     = get_str(s, "truefx_quality", cfg.truefx_quality);
+    cfg.entry_order_type   = get_str(s, "entry_order_type", cfg.entry_order_type);
+    cfg.entry_limit_offset_points = get_num(s, "entry_limit_offset_points",
+                                            cfg.entry_limit_offset_points);
+    cfg.max_drawdown_pct = get_num(s, "max_drawdown_pct", cfg.max_drawdown_pct);
+    cfg.max_vol_points   = get_num(s, "max_vol_points", cfg.max_vol_points);
+    cfg.max_notional     = get_num(s, "max_notional", cfg.max_notional);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
     cfg.persist_encrypt = get_int(s, "persist_encrypt",
                                   cfg.persist_encrypt ? 1 : 0) != 0;
     cfg.ticks_key_path  = get_str(s, "ticks_key_path", cfg.ticks_key_path);
+    cfg.journal_orders_path = get_str(s, "journal_orders_path",
+                                     cfg.journal_orders_path);
+    cfg.heartbeat_path  = get_str(s, "heartbeat_path", cfg.heartbeat_path);
     cfg.metrics_port       = static_cast<std::uint16_t>(get_int(
         s, "metrics_port", static_cast<int>(cfg.metrics_port)));
     cfg.persist_ticks      = get_str(s, "persist_ticks", "false") == "true";
