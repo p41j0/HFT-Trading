@@ -28,6 +28,7 @@
 #include "hft/sor.hpp"
 #include "hft/account_fanout.hpp"
 #include "hft/compliance.hpp"
+#include "hft/algo_executor.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -347,6 +348,16 @@ int main(int argc, char** argv) {
                             static_cast<long long>(win_i),
                             lots_to_string(lot_i).c_str(),
                             static_cast<long long>(e->exit_dev));
+            } else if (stype == "imbalance") {
+                e->strat = std::make_unique<ImbalanceScalperStrategy>(
+                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    lookup_num(cfg.raw, pf + "imbalance_threshold", 0.6),
+                    spread_i, lot_i);
+                std::printf("strategy [%s] imbalance thr=%.2f spread=%lld lot=%s\n",
+                            e->name.c_str(),
+                            lookup_num(cfg.raw, pf + "imbalance_threshold", 0.6),
+                            static_cast<long long>(spread_i),
+                            lots_to_string(lot_i).c_str());
             } else {
                 e->strat = std::make_unique<MomentumArbitrageStrategy>(
                     cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
@@ -774,6 +785,23 @@ int main(int argc, char** argv) {
     hft::DrawdownGuard dd_guard;
     std::unordered_map<std::string, hft::VolatilityFilter> vol_filters;
     std::vector<double> trade_returns;
+    // #13 algo slicing state (TWAP/VWAP child orders)
+    struct AlgoPending {
+        std::vector<hft::AlgoSlice> slices;
+        std::size_t next = 0;
+        Nanos start_ns = 0;
+        Nanos interval_ns = 0;
+        Side side = Side::Buy;
+        char symbol[12] = {};
+        std::string engine;
+        std::uint32_t venue = 0;
+        Px ref = 0;
+    };
+    std::vector<AlgoPending> algo_queue;
+    const hft::AlgoKind algo_kind = cfg.algo_execution == "vwap"
+        ? hft::AlgoKind::Vwap : hft::AlgoKind::Twap;
+    const bool algo_enabled = cfg.algo_execution == "twap" ||
+                              cfg.algo_execution == "vwap";
     std::unordered_map<std::uint32_t, hft::VenueQuote> venue_quotes;
     std::map<std::uint32_t, hft::VenueStats> venue_stats;
     std::unordered_map<std::uint64_t, std::uint32_t> order_venue_of;
@@ -1477,6 +1505,53 @@ int main(int argc, char** argv) {
 
         // startup readiness (per tick): both feeders + executors connected,
         // then a short cooldown before the first entry
+        // #13 algo slicing: emit due child orders (one per pass)
+        if (algo_enabled && !algo_queue.empty()) {
+            const Nanos anow = now_ns();
+            for (auto qit = algo_queue.begin(); qit != algo_queue.end();) {
+                if (qit->next >= qit->slices.size()) {
+                    qit = algo_queue.erase(qit);
+                    continue;
+                }
+                const auto& sl = qit->slices[qit->next];
+                if (anow - qit->start_ns <
+                        static_cast<Nanos>(sl.delay_ms) * 1000000LL) {
+                    ++qit;
+                    continue;
+                }
+                SymbolEngine* aeng = nullptr;
+                for (const auto& e2 : engines)
+                    if (e2->name == qit->engine) aeng = e2.get();
+                if (aeng == nullptr) {
+                    qit = algo_queue.erase(qit);
+                    continue;
+                }
+                OrderRequest co{};
+                co.venue_id = qit->venue;
+                co.side = qit->side;
+                co.qty = sl.lots;
+                co.limit_price = qit->ref;
+                co.type = OrderType::Market;
+                co.tif = TimeInForce::IOC;
+                co.created_ns = anow;
+                std::strncpy(co.symbol, qit->symbol, sizeof(co.symbol) - 1);
+                const auto cid = send_tracked(co, aeng);
+                if (cid != 0) {
+                    bind_order(cid, aeng);
+                    aeng->keeper.register_order(cid, false, co.side, co.qty,
+                                                co.limit_price);
+                    std::printf("ALGO  child %zu/%zu [%s] %s id=%llu\n",
+                                qit->next + 1, qit->slices.size(),
+                                qit->engine.c_str(),
+                                lots_to_string(sl.lots).c_str(),
+                                (unsigned long long)cid);
+                }
+                ++qit->next;
+                ++qit;
+                break; // one child per loop pass
+            }
+        }
+
         const bool sys_conn = system_ready();
         if (sys_conn && ready_since == 0) {
             ready_since = now_ns();
@@ -1855,6 +1930,28 @@ int main(int argc, char** argv) {
                 }
                 o.created_ns  = now_ns();
                 std::strncpy(o.symbol, sig->symbol, sizeof(o.symbol) - 1);
+                if (algo_enabled && sig->qty >= cfg.algo_min_qty_micro) {
+                    AlgoPending ap{};
+                    ap.slices = hft::plan_algo(algo_kind, sig->qty,
+                                               cfg.algo_slices,
+                                               cfg.algo_interval_ms);
+                    ap.start_ns = now_ns();
+                    ap.interval_ns = static_cast<Nanos>(cfg.algo_interval_ms) * 1000000LL;
+                    ap.side = sig->side;
+                    ap.venue = o.venue_id;
+                    ap.ref = o.limit_price;
+                    ap.engine = eng->name;
+                    std::strncpy(ap.symbol, o.symbol, sizeof(ap.symbol) - 1);
+                    if (!ap.slices.empty()) {
+                        std::printf("ALGO  %s [%s] qty=%s slices=%zu\n",
+                                    hft::algo_kind_name(algo_kind),
+                                    eng->name.c_str(),
+                                    lots_to_string(sig->qty).c_str(),
+                                    ap.slices.size());
+                        algo_queue.push_back(std::move(ap));
+                        continue;
+                    }
+                }
                 const auto id = send_tracked(o, eng);
                 if (id == 0) {
                     std::printf("OPEN rejected by venue (not connected?)\n");

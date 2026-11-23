@@ -248,4 +248,27 @@ private:
     Signal        pending_sig_{};
 };
 
+// Imbalance scalper: fires when the depth imbalance is extreme and the
+// spread is tight; direction follows the heavy side (bid-heavy -> BUY).
+class ImbalanceScalperStrategy final : public IStrategy {
+public:
+    ImbalanceScalperStrategy(std::uint32_t venue, const char* symbol,
+                             std::int64_t point_px, double threshold,
+                             std::int64_t max_spread_points, Lots lot_micro);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    double dev_metric() const override { return last_imb_ * 100.0; }
+    const char* symbol_name() const override { return symbol_; }
+
+private:
+    std::uint32_t venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    double        threshold_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    double        last_imb_ = 0.0;
+    std::optional<Signal> pending_;
+};
+
 } // namespace hft

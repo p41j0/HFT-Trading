@@ -169,6 +169,11 @@ AppConfig load_app_config(const std::string& path) {
     cfg.max_margin = get_num(s, "max_margin", cfg.max_margin);
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
+    cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);
+    cfg.algo_slices = get_int(s, "algo_slices", cfg.algo_slices);
+    cfg.algo_interval_ms = get_int(s, "algo_interval_ms", cfg.algo_interval_ms);
+    cfg.algo_min_qty_micro = get_int(s, "algo_min_qty_micro",
+                                     cfg.algo_min_qty_micro);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
     cfg.persist_encrypt = get_int(s, "persist_encrypt",

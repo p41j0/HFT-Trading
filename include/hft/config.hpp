@@ -155,6 +155,11 @@ struct AppConfig {
     double      max_margin = 0.0;              // account-ccy margin cap (0 = off)
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
+    // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)
+    std::string algo_execution;
+    int         algo_slices = 4;
+    int         algo_interval_ms = 2000;
+    int         algo_min_qty_micro = 2; // only slice when qty >= this
 };
 
 AppConfig load_app_config(const std::string& path);

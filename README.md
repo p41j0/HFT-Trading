@@ -132,14 +132,14 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 3 | AUDIT ticket list | DONE — POS/AUDITEND ticket lines (EA + parser) |
 | 4 | ONNX + feature store + benchmark | Partial — FeatureStore O(1) + <2us budget test; ONNX runtime adapter pending (HFT_ENABLE_ONNX) |
 | 5 | Smart order router | DONE — SmartOrderRouter (price+RTT+reject score, 60/40 split), entry routing + ticket→venue close mapping |
-| 6 | 10+ simultaneous strategies | Partial — 5 families (+breakout), 12-engine scheduler stress test; distinct alpha families still <10 |
+| 6 | 10+ simultaneous strategies | Partial — 6 families (momentum/meanrev/ml_alpha/twoleg/breakout/imbalance), 12-engine scheduler stress; <10 distinct alphas |
 | 7 | L2/L3 book, microprice, delta encoding | DONE — FIX 35=W depth groups (269/270/271/279) parsed into per-key OrderBook, top-of-book replaced by book, microprice+imbalance on TickData, `use_microprice` switches momentum/twoleg scoring |
 | 8 | Co-location/VPS | Operational (docs/colocation.md) |
 | 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
 | 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |
 | 11 | Multi-account scheduler | DONE — AccountFanout follower EA ports × multipliers with per-account ticket translation (recovery=primary only) |
 | 12 | State persistence & supervisor | DONE — position+order journals, heartbeat file, tools/run_supervisor.ps1 (restart, log rotation, heartbeat staleness) |
-| 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | DONE — limit/stop/post-only wire + EA pending orders & cancel-on-watchdog, entry_order_type config; TWAP/VWAP planner (live slicing wiring pending) |
+| 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | DONE — limit/stop/post-only wire + EA pending orders & cancel-on-watchdog; TWAP/VWAP planner + live child-order slicing (algo_execution/algo_slices/algo_interval_ms/algo_min_qty_micro) |
 | 14 | Full risk suite (VaR/DD/credit/slip/TCA) | DONE — drawdown breaker, vol filter, credit cap, leverage margin cap, unrealized MTM, slippage/TCA + VaR99 gauges |
 | 15 | Multi-venue 5+ with scoring | DONE — extra_ea_ports/extra_feed_ports (venues 4,5,...) + SOR venue scoring |
 | 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain, hft_compliance exporter (RTS-style CSV + best-ex), surveillance (self-cross/reject spike/OTR), clock guard, retention; XML ARM submission + LEI registry still external |

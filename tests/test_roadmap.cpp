@@ -642,6 +642,34 @@ int main() {
         CHECK(r2.ok && r2.depth_count == 2);
     }
 
+    // #6: imbalance scalper takes the heavy side, respects spread cap.
+    {
+        ImbalanceScalperStrategy sc(2, "EURUSD", 1000, 0.5, 5, 1);
+        TickData t{};
+        t.venue_id = 2;
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        t.bid = 108450000; t.ask = 108451000;
+        t.bid_size = 9.0; t.ask_size = 1.0;   // bid-heavy -> BUY
+        sc.on_tick(t);
+        auto s = sc.poll_signal();
+        CHECK(s.has_value() && s->side == Side::Buy);
+        CHECK(!sc.poll_signal().has_value());
+
+        t.bid_size = 1.0; t.ask_size = 9.0;   // ask-heavy -> SELL
+        sc.on_tick(t);
+        auto s2 = sc.poll_signal();
+        CHECK(s2.has_value() && s2->side == Side::Sell);
+
+        t.bid = 108450000; t.ask = 108470000; // spread 20 pts > cap 5
+        sc.on_tick(t);
+        CHECK(!sc.poll_signal().has_value());
+
+        t.bid = 108450000; t.ask = 108451000;
+        t.bid_size = 1.0; t.ask_size = 1.0;   // balanced: no signal
+        sc.on_tick(t);
+        CHECK(!sc.poll_signal().has_value());
+    }
+
     if (failures == 0) {
         std::printf("ALL ROADMAP TESTS PASSED\n");
         return 0;
