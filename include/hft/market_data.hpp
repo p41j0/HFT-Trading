@@ -111,17 +111,21 @@ private:
 // (Linux, Phase 2) replaces the kernel network stack.
 class UdpSource final : public IMarketDataSource {
 public:
-    UdpSource(std::uint16_t port, std::uint32_t venue_id);
+    // group: optional multicast group (e.g. "239.1.1.1"); empty = unicast.
+    UdpSource(std::uint16_t port, std::uint32_t venue_id,
+              std::string group = "");
     ~UdpSource() override;
     UdpSource(const UdpSource&)            = delete;
     UdpSource& operator=(const UdpSource&) = delete;
 
     std::size_t poll(TickBuffer& sink) override;
+    bool joined() const noexcept { return joined_; }
 
 private:
     std::uint16_t       port_;
     std::uint32_t       venue_id_;
     std::intptr_t       fd_ = -1;
+    bool                joined_ = false;
     FixMarketDataParser parser_;
 };
 

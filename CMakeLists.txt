@@ -59,6 +59,7 @@ add_library(hft_core
     src/market_data/truefx_source.cpp
     src/strategy/momentum_arbitrage.cpp
     src/strategy/two_leg_spread.cpp
+    src/strategy/breakout.cpp
     src/strategy/ml_strategy.cpp
     src/risk/risk_manager.cpp
     src/risk/position.cpp

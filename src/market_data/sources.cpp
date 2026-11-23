@@ -102,7 +102,8 @@ std::size_t SymbolRemapSource::poll(TickBuffer& sink) {
 
 // --- UdpSource --------------------------------------------------------------
 
-UdpSource::UdpSource(std::uint16_t port, std::uint32_t venue_id)
+UdpSource::UdpSource(std::uint16_t port, std::uint32_t venue_id,
+                     std::string group)
     : port_(port), venue_id_(venue_id) {
 #ifdef _WIN32
     wsa();
@@ -134,6 +135,20 @@ UdpSource::UdpSource(std::uint16_t port, std::uint32_t venue_id)
         fd_ = -1;
     }
 #endif
+    if (fd_ >= 0 && !group.empty()) {
+        ip_mreq mreq{};
+        mreq.imr_multiaddr.s_addr = inet_addr(group.c_str());
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+#ifdef _WIN32
+        joined_ = setsockopt(static_cast<SOCKET>(fd_), IPPROTO_IP,
+                             IP_ADD_MEMBERSHIP,
+                             reinterpret_cast<const char*>(&mreq),
+                             sizeof(mreq)) == 0;
+#else
+        joined_ = setsockopt(static_cast<int>(fd_), IPPROTO_IP,
+                             IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) == 0;
+#endif
+    }
 }
 
 UdpSource::~UdpSource() {

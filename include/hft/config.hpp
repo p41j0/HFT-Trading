@@ -18,12 +18,14 @@ struct AppConfig {
     std::string   fast_venue_name  = "FastFeed";
     std::string   fast_replay_path;        // replay mode
     std::uint16_t fast_udp_port    = 20001; // udp mode
+    std::string   fast_udp_group;           // optional multicast group
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
 
     std::uint32_t slow_venue_id    = 2;
     std::string   slow_venue_name  = "SlowBroker";
     std::string   slow_replay_path;
     std::uint16_t slow_udp_port    = 20002;
+    std::string   slow_udp_group;           // optional multicast group
     std::uint16_t slow_tcp_port    = 20003; // TcpSource for the MT5 EA feeder
     std::uint16_t ea_port          = 21003; // EaOrderVenue for the MT5 EA executor (order_venue "ea")
 

@@ -507,8 +507,10 @@ int main(int argc, char** argv) {
                         symbol_names.size());
         }
     } else if (cfg.mode == "udp") {
-        sources.push_back(std::make_unique<UdpSource>(cfg.fast_udp_port, cfg.fast_venue_id));
-        sources.push_back(std::make_unique<UdpSource>(cfg.slow_udp_port, cfg.slow_venue_id));
+        sources.push_back(std::make_unique<UdpSource>(cfg.fast_udp_port, cfg.fast_venue_id,
+                                                 cfg.fast_udp_group));
+        sources.push_back(std::make_unique<UdpSource>(cfg.slow_udp_port, cfg.slow_venue_id,
+                                                 cfg.slow_udp_group));
         std::printf("listening: udp :%u (fast) :%u (slow)\n",
                     static_cast<unsigned>(cfg.fast_udp_port),
                     static_cast<unsigned>(cfg.slow_udp_port));

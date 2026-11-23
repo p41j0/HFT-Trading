@@ -204,4 +204,36 @@ private:
     std::optional<Signal> pending_;
 };
 
+// Breakout on a single venue stream: once a rolling window of mids is
+// established, a move of >= breakout_points beyond the window high/low emits
+// a momentum signal in that direction; the window resets so one range yields
+// one entry. Spread above max_spread_points blocks the signal.
+class BreakoutStrategy final : public IStrategy {
+public:
+    BreakoutStrategy(std::uint32_t venue, const char* symbol,
+                     std::int64_t point_px, std::int64_t breakout_points,
+                     std::int64_t max_spread_points, Lots lot_micro,
+                     std::size_t window = 32);
+
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+
+    double dev_metric() const override { return last_break_points_; }
+    const char* symbol_name() const override { return symbol_; }
+
+private:
+    std::uint32_t venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  breakout_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    std::size_t   window_;
+    std::vector<Px> ring_;
+    std::size_t   filled_ = 0;
+    double        last_break_points_ = 0.0;
+    bool          pending_ = false;
+    Signal        pending_sig_{};
+};
+
 } // namespace hft

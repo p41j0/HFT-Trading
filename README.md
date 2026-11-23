@@ -130,13 +130,13 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 1 | EA order timeout/reaper | DONE — OrderReaper wired (Probe->AssumeNoFill) |
 | 2 | Startup journal + reconcile | DONE — journal + AUDIT adopt/close/drop gate |
 | 3 | AUDIT ticket list | DONE — POS/AUDITEND ticket lines (EA + parser) |
-| 4 | ONNX + feature store + benchmark | TODO |
+| 4 | ONNX + feature store + benchmark | Partial — FeatureStore O(1) + <2us budget test; ONNX runtime adapter pending (HFT_ENABLE_ONNX) |
 | 5 | Smart order router | TODO |
-| 6 | 10+ simultaneous strategies | Partial — scheduler readiness, 4 families |
-| 7 | L2/L3 book, microprice, delta encoding | TODO |
+| 6 | 10+ simultaneous strategies | Partial — 5 families (+breakout), 12-engine scheduler stress test; distinct alpha families still <10 |
+| 7 | L2/L3 book, microprice, delta encoding | Partial — OrderBook (10 levels, delta updates, microprice/imbalance/tests); FIX depth feed not wired |
 | 8 | Co-location/VPS | Operational (docs/colocation.md) |
 | 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
-| 10 | UDP multicast | TODO |
+| 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |
 | 11 | Multi-account scheduler | TODO |
 | 12 | State persistence & supervisor | Partial — position journal; no service wrapper |
 | 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | Partial — FOK/IOC market now |

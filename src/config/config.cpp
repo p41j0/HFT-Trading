@@ -108,11 +108,13 @@ AppConfig load_app_config(const std::string& path) {
     cfg.fast_venue_name   = get_str(s, "fast_venue_name", cfg.fast_venue_name);
     cfg.fast_replay_path  = get_str(s, "fast_replay_path", cfg.fast_replay_path);
     cfg.fast_udp_port     = get_u16(s, "fast_udp_port", cfg.fast_udp_port);
+    cfg.fast_udp_group    = get_str(s, "fast_udp_group", cfg.fast_udp_group);
     cfg.dpdk_port         = get_int(s, "dpdk_port", cfg.dpdk_port);
     cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);
     cfg.slow_venue_name   = get_str(s, "slow_venue_name", cfg.slow_venue_name);
     cfg.slow_replay_path  = get_str(s, "slow_replay_path", cfg.slow_replay_path);
     cfg.slow_udp_port     = get_u16(s, "slow_udp_port", cfg.slow_udp_port);
+    cfg.slow_udp_group    = get_str(s, "slow_udp_group", cfg.slow_udp_group);
     cfg.slow_tcp_port     = get_u16(s, "slow_tcp_port", cfg.slow_tcp_port);
     cfg.ea_port           = get_u16(s, "ea_port", cfg.ea_port);
     cfg.legb_venue_id     = get_u32(s, "legb_venue_id", cfg.legb_venue_id);
