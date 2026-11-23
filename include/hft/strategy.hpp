@@ -65,6 +65,9 @@ public:
         return static_cast<double>(min_gap_points_);
     }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // Use venue depth microprice instead of the simple mid when available.
+    void set_microprice(bool v) noexcept { use_microprice_ = v; }
+    bool uses_microprice() const noexcept { return use_microprice_; }
     Px   last_fast_bid() const noexcept { return have_fast_ ? fast_.bid : 0; }
     Px   last_fast_ask() const noexcept { return have_fast_ ? fast_.ask : 0; }
     Px   last_slow_bid() const noexcept { return have_slow_ ? slow_.bid : 0; }
@@ -82,6 +85,7 @@ private:
     std::int64_t  min_gap_points_;
     std::int64_t  max_spread_points_;
     Lots          lot_micro_;
+    bool          use_microprice_ = false;
 
     bool     have_fast_ = false;
     bool     have_slow_ = false;
@@ -120,6 +124,9 @@ public:
 
     double        last_gap_points() const noexcept { return last_gap_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // Use venue depth microprice instead of the simple mid when available.
+    void set_microprice(bool v) noexcept { use_microprice_ = v; }
+    bool uses_microprice() const noexcept { return use_microprice_; }
     // leg quote accessors (UI processor cards)
     Px   last_a_bid() const noexcept { return have_a_ ? a_.bid : 0; }
     Px   last_a_ask() const noexcept { return have_a_ ? a_.ask : 0; }
@@ -162,6 +169,7 @@ private:
     bool        pair_open_       = false;
     int         pair_kind_       = 0; // 0 = A cheap (buy A/sell B), 1 = B cheap
     Px          pair_entry_gap_  = 0; // locked entry gap in Px
+    bool        use_microprice_ = false;
 };
 
 // Mean reversion on a single venue stream: rolling window of mid prices;
@@ -181,6 +189,9 @@ public:
 
     double        last_dev_points() const noexcept { return last_dev_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // Use venue depth microprice instead of the simple mid when available.
+    void set_microprice(bool v) noexcept { use_microprice_ = v; }
+    bool uses_microprice() const noexcept { return use_microprice_; }
     double dev_metric() const override { return last_dev_points_; }
     const char* symbol_name() const override { return symbol_; }
 
@@ -202,6 +213,7 @@ private:
     double        last_dev_points_ = 0.0;
     std::uint64_t ticks_seen_      = 0;
     std::optional<Signal> pending_;
+    bool          use_microprice_ = false;
 };
 
 // Breakout on a single venue stream: once a rolling window of mids is

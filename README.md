@@ -133,7 +133,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 4 | ONNX + feature store + benchmark | Partial — FeatureStore O(1) + <2us budget test; ONNX runtime adapter pending (HFT_ENABLE_ONNX) |
 | 5 | Smart order router | DONE — SmartOrderRouter (price+RTT+reject score, 60/40 split), entry routing + ticket→venue close mapping |
 | 6 | 10+ simultaneous strategies | Partial — 5 families (+breakout), 12-engine scheduler stress test; distinct alpha families still <10 |
-| 7 | L2/L3 book, microprice, delta encoding | Partial — OrderBook (10 levels, delta updates, microprice/imbalance/tests); FIX depth feed not wired |
+| 7 | L2/L3 book, microprice, delta encoding | DONE — FIX 35=W depth groups (269/270/271/279) parsed into per-key OrderBook, top-of-book replaced by book, microprice+imbalance on TickData, `use_microprice` switches momentum/twoleg scoring |
 | 8 | Co-location/VPS | Operational (docs/colocation.md) |
 | 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
 | 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |

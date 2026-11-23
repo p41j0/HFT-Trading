@@ -14,6 +14,7 @@
 //     TestRequest 35=1; server closes after 2 intervals of silence
 //   - limits: 1 session/account, 64 subscriptions, 50 msgs/sec, 4096-byte max
 #include "market_data.hpp"
+#include "order_book.hpp"
 
 #include <cstdint>
 #include <string>
@@ -135,6 +136,7 @@ private:
     std::string         symbol_key_;             // legacy single symbol
     std::string         symbol_name_;
     std::unordered_map<std::string, std::string> name_by_key_; // multi-symbol
+    std::unordered_map<std::string, OrderBook>  books_;        // wire key -> L2
     std::int64_t        out_seq_ = 1;   // 34= (141=Y resets both sides at logon)
     int                 md_req_seq_ = 0;
     std::uint64_t       frames_rx_ = 0;

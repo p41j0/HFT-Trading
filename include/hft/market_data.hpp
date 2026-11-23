@@ -1,6 +1,7 @@
 #pragma once
 // Market data pipeline: lock-free tick transport + minimal FIX 4.4 market-data
 // parsing + pluggable transport sources (replay / UDP now, DPDK in Phase 2).
+#include "order_book.hpp"
 #include "types.hpp"
 
 #include <atomic>
@@ -53,6 +54,10 @@ public:
     struct Result {
         TickData tick{};
         bool     ok = false;
+        // Depth deltas extracted from the message (repeating 269 groups /
+        // 279 actions, plus legacy 132/133 best quotes). Apply in order.
+        DepthUpdate depth[24];
+        std::size_t depth_count = 0;
     };
 
     Result parse(const char* data, std::size_t len, std::uint32_t venue_id) noexcept;

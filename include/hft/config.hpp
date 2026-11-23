@@ -153,6 +153,8 @@ struct AppConfig {
     double      max_clock_offset_ms = 0.0;     // 0 = clock guard off
     double      account_leverage = 0.0;        // 0 = margin check off
     double      max_margin = 0.0;              // account-ccy margin cap (0 = off)
+    // #7: use depth microprice (FIX L2) instead of plain mid in strategies
+    bool        use_microprice = false;
 };
 
 AppConfig load_app_config(const std::string& path);

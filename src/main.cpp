@@ -356,6 +356,15 @@ int main(int argc, char** argv) {
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str());
             }
+            // #7: optionally score gaps on the depth microprice
+            if (cfg.use_microprice) {
+                if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                        e->strat.get()))
+                    mo->set_microprice(true);
+                else if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                             e->strat.get()))
+                    tl->set_microprice(true);
+            }
             e->hedge_mirror =
                 lookup_num(cfg.raw, pf + "hedge_mirror", 0.0) != 0.0;
 

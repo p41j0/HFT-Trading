@@ -592,6 +592,56 @@ int main() {
         CHECK(!cg.breached(6.0));
     }
 
+    // #7: FIX depth groups feed the OrderBook; microprice used by momentum.
+    {
+        FixMarketDataParser p;
+        const char SOH = 1;
+        std::string m = "35=W";
+        m += SOH; m += "55=1";
+        m += SOH; m += "268=2";
+        m += SOH; m += "269=0"; m += SOH; m += "270=1.08500"; m += SOH; m += "271=5";
+        m += SOH; m += "269=1"; m += SOH; m += "270=1.08502"; m += SOH; m += "271=15";
+        const auto r = p.parse(m.data(), m.size(), 1);
+        CHECK(r.ok);
+        CHECK(r.depth_count == 2);
+        CHECK(r.depth[0].side == Side::Buy && r.depth[0].price == 108500000);
+        CHECK(r.depth[1].side == Side::Sell && r.depth[1].size == 15.0);
+
+        OrderBook book;
+        for (std::size_t i = 0; i < r.depth_count; ++i) book.apply(r.depth[i]);
+        Px bp = 0, ap = 0;
+        double bs = 0, as = 0;
+        CHECK(book.best_bid(bp, bs) && book.best_ask(ap, as));
+        // heavier ask size pulls the microprice toward the bid (down)
+        CHECK(book.microprice() < (bp + ap) / 2);
+        CHECK(book.imbalance() < 0.0);
+
+        // momentum with microprice enabled prefers the microprice mid
+        MomentumArbitrageStrategy mo(2, 3, "EURUSD", 1000, 10, 50, 1);
+        mo.set_microprice(true);
+        CHECK(mo.uses_microprice());
+        TickData tf{};
+        tf.venue_id = 2;
+        std::strncpy(tf.symbol, "EURUSD", sizeof(tf.symbol) - 1);
+        tf.bid = 108450000; tf.ask = 108460000;
+        tf.micro_price = 108470000; // skewed high by depth
+        mo.on_tick(tf);
+        TickData ts = tf;
+        ts.venue_id = 3;
+        ts.bid = 108450000; ts.ask = 108460000;
+        ts.micro_price = 0; // fall back to mid
+        mo.on_tick(ts);
+        CHECK(mo.last_gap_points() > 5.0); // gap reflects microprice 108470 vs 108455
+
+        // legacy flat message still yields an L1 book
+        FixMarketDataParser p2;
+        std::string f = "35=W";
+        f += SOH; f += "55=EURUSD";
+        f += SOH; f += "132=1.08450"; f += SOH; f += "133=1.08452";
+        const auto r2 = p2.parse(f.data(), f.size(), 1);
+        CHECK(r2.ok && r2.depth_count == 2);
+    }
+
     if (failures == 0) {
         std::printf("ALL ROADMAP TESTS PASSED\n");
         return 0;

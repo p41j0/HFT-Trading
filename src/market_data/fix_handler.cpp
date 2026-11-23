@@ -71,7 +71,26 @@ FixMarketDataParser::Result FixMarketDataParser::parse(const char* data, std::si
     bool has_bid    = false;
     bool has_ask    = false;
     int  md_type    = -1;      // current 269= MDEntryType (0=bid, 1=offer)
+    int  md_action  = 0;       // 279= MDUpdateAction (0 new,1 change,2 delete)
+    Px   cur_px     = 0;
+    double cur_size = 0.0;
+    bool cur_open   = false;
     char md_date[10] = {};     // current 272= MDEntryDate
+
+    const auto flush_entry = [&]() {
+        if (!cur_open) return;
+        if (r.depth_count < sizeof(r.depth) / sizeof(r.depth[0])) {
+            DepthUpdate u{};
+            u.side = (md_type == 0) ? Side::Buy : Side::Sell;
+            u.action = md_action == 1 ? MdUpdateAction::Change
+                     : (md_action == 2 ? MdUpdateAction::Delete
+                                       : MdUpdateAction::New);
+            u.price = cur_px;
+            u.size  = cur_size;
+            r.depth[r.depth_count++] = u;
+        }
+        cur_open = false;
+    };
 
     const char* p   = data;
     const char* end = data + len;
@@ -114,8 +133,19 @@ FixMarketDataParser::Result FixMarketDataParser::parse(const char* data, std::si
                 case 60: t.exchange_ts_ns = parse_fix_timestamp(val, vlen); break;
                 // --- hftfeed Top-of-Book repeating group (35=W, 268 entries) ---
                 case 268: break; // NoMDEntries — group count, entries follow
-                case 269: md_type = static_cast<int>(parse_double(val, vlen)); break;
+                case 279: // MDUpdateAction for the next entries
+                    flush_entry();
+                    md_action = static_cast<int>(parse_double(val, vlen));
+                    break;
+                case 269: // new entry boundary
+                    flush_entry();
+                    md_type   = static_cast<int>(parse_double(val, vlen));
+                    cur_px    = 0;
+                    cur_size  = 0.0;
+                    cur_open  = true;
+                    break;
                 case 270: // MDEntryPx — EXACT decimal -> Px, no strtod
+                    cur_px = parse_px(val, vlen);
                     if (md_type == 0) {
                         t.bid = parse_px(val, vlen);
                         has_bid = true;
@@ -125,8 +155,9 @@ FixMarketDataParser::Result FixMarketDataParser::parse(const char* data, std::si
                     }
                     break;
                 case 271: // MDEntrySize
-                    if (md_type == 0) t.bid_size = parse_double(val, vlen);
-                    else if (md_type == 1) t.ask_size = parse_double(val, vlen);
+                    cur_size = parse_double(val, vlen);
+                    if (md_type == 0) t.bid_size = cur_size;
+                    else if (md_type == 1) t.ask_size = cur_size;
                     break;
                 case 272: { // MDEntryDate
                     const std::size_t n =
@@ -144,6 +175,25 @@ FixMarketDataParser::Result FixMarketDataParser::parse(const char* data, std::si
         p = soh + 1;
     }
 
+    flush_entry();
+    if (r.depth_count == 0) { // legacy flat quotes: synthesize L1 book deltas
+        if (has_bid) {
+            DepthUpdate u{};
+            u.side = Side::Buy;
+            u.action = MdUpdateAction::New;
+            u.price = t.bid;
+            u.size  = t.bid_size > 0.0 ? t.bid_size : 1.0;
+            r.depth[r.depth_count++] = u;
+        }
+        if (has_ask) {
+            DepthUpdate u{};
+            u.side = Side::Sell;
+            u.action = MdUpdateAction::New;
+            u.price = t.ask;
+            u.size  = t.ask_size > 0.0 ? t.ask_size : 1.0;
+            r.depth[r.depth_count++] = u;
+        }
+    }
     r.ok = has_symbol && (has_bid || has_ask);
     return r;
 }

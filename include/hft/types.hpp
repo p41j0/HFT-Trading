@@ -152,6 +152,9 @@ struct TickData {
     Px            ask            = 0;
     double        bid_size       = 0.0;
     double        ask_size       = 0.0;
+    // L2-derived top-of-book metrics (0 = feed supplied no depth/sizes)
+    Px            micro_price    = 0;
+    float         imbalance      = 0.0f;
 };
 static_assert(sizeof(TickData) <= 128, "keep ticks cache-friendly");
 

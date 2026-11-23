@@ -371,6 +371,19 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
                 const auto it = name_by_key_.find(r.tick.symbol);
                 if (it == name_by_key_.end()) break; // symbol we did not subscribe
                 TickData t = r.tick;
+                auto& book = books_[r.tick.symbol];
+                for (std::size_t di = 0; di < r.depth_count; ++di)
+                    book.apply(r.depth[di]);
+                Px bp = 0, ap = 0;
+                double bs = 0.0, as = 0.0;
+                if (book.best_bid(bp, bs) && book.best_ask(ap, as)) {
+                    t.bid        = bp;
+                    t.ask        = ap;
+                    t.bid_size   = bs;
+                    t.ask_size   = as;
+                    t.micro_price = book.microprice();
+                    t.imbalance   = static_cast<float>(book.imbalance());
+                }
                 std::strncpy(t.symbol, it->second.c_str(), sizeof(t.symbol) - 1);
                 t.symbol[sizeof(t.symbol) - 1] = '\0';
                 sink.push(t);

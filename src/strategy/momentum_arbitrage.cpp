@@ -43,8 +43,12 @@ void MomentumArbitrageStrategy::evaluate() {
 
     // EXACT integer mid-points: (bid + ask) / 2 in Px units — halved via one
     // bit shift; 1e-8 scale keeps the LSB for odd sums.
-    const Px fast_mid = (fast_.bid + fast_.ask) / 2;
-    const Px slow_mid = (slow_.bid + slow_.ask) / 2;
+    const Px fast_mid = use_microprice_ && fast_.micro_price > 0
+                            ? fast_.micro_price
+                            : (fast_.bid + fast_.ask) / 2;
+    const Px slow_mid = use_microprice_ && slow_.micro_price > 0
+                            ? slow_.micro_price
+                            : (slow_.bid + slow_.ask) / 2;
     const Px gap_px   = fast_mid - slow_mid;
     last_gap_points_  = static_cast<double>(gap_px) / static_cast<double>(point_px_);
 
