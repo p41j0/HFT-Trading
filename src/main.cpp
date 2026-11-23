@@ -23,6 +23,7 @@
 #include "hft/fix_session.hpp"
 #include "hft/market_data.hpp"
 #include "hft/metrics.hpp"
+#include "hft/recovery.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -617,6 +618,21 @@ int main(int argc, char** argv) {
     multi.add(venue);
     if (ea_venue_b) multi.add(ea_venue_b.get());
     venue = &multi;
+    // P0 crash recovery: journal + order watchdog
+    const bool rec_active = (cfg.order_venue == "ea");
+    hft::PositionJournal journal(rec_active ? "state/positions.journal" : "");
+    hft::OrderReaper reaper;
+    reaper.order_timeout_ns = 5000000000LL;
+    reaper.probe_grace_ns   = 3000000000LL;
+    const auto jstart = journal.open_tickets();
+    bool rec_done = jstart.empty();
+    bool rec_asked = false;
+    std::vector<std::string> rec_syms;
+    for (const auto& e : engines) {
+        bool have = false;
+        for (const auto& q : rec_syms) have = have || q == e->symbol;
+        if (!have) rec_syms.push_back(e->symbol);
+    }
 
     // Startup readiness probe: twoleg needs BOTH feeder terminals attached
     // AND both EA executors connected before any entry may fire.
@@ -801,6 +817,13 @@ int main(int argc, char** argv) {
         metrics_snap.sym_orders[eng->slot].fetch_add(1, std::memory_order_relaxed);
     };
 
+    // P0 watchdog arm on every send
+    const auto send_tracked = [&](const OrderRequest& o, SymbolEngine* e) {
+        const auto id = venue->send_order(o);
+        if (id != 0 && e != nullptr) reaper.arm(id, now_ns(), e->symbol.c_str());
+        return id;
+    };
+
     // Close EVERY open ticket of an engine (close-by-position — the only
     // reliable close on hedging accounts). Returns false if any close was
     // rejected (those tickets stay in open_pos for a retry).
@@ -822,7 +845,7 @@ int main(int argc, char** argv) {
             o.created_ns  = now_ns();
             o.position_id = ticket;
             std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
-            const auto id = venue->send_order(o);
+            const auto id = send_tracked(o, eng);
             if (id != 0) {
                 bind_order(id, eng);
                 eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
@@ -860,7 +883,7 @@ int main(int argc, char** argv) {
         o.created_ns  = now_ns();
         o.position_id = ticket;
         std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
-        const auto id = venue->send_order(o);
+        const auto id = send_tracked(o, eng);
         if (id == 0) return false;
         bind_order(id, eng);
         eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
@@ -940,6 +963,7 @@ int main(int argc, char** argv) {
                 const double pre_realized = eng->keeper.realized_pnl();
                 const bool was_open = eng->keeper.open();
 
+                reaper.disarm(rep->client_order_id);
                 eng->keeper.on_report(*rep);
                 std::printf("EXEC  %-11s [%s] id=%llu filled=%s @ %s | pos=%s "
                             "realized=$%.2f\n",
@@ -1129,11 +1153,15 @@ int main(int argc, char** argv) {
                         [&](const auto& p) { return p.first == rep->position_id; });
                     if (cit != cl.end()) {
                         cl.erase(cit);
+                        journal.append_close(eng->symbol, rep->position_id, now_ns());
                         if (it != op.end()) op.erase(it);
                     } else if (it != op.end()) {
                         it->second = rep->filled_qty; // partial-fill volume update
                     } else {
                         op.emplace_back(rep->position_id, rep->filled_qty);
+                        journal.append_open(eng->symbol, rep->position_id,
+                                            eng->keeper.side(), rep->filled_qty,
+                                            rep->avg_price, now_ns());
                         eng->entry_filled_ns = now_ns();
                     }
                 }
@@ -1197,7 +1225,7 @@ int main(int argc, char** argv) {
         }
         if (!sys_conn) ready_since = 0;
         const bool entries_enabled =
-            sys_conn && ready_since != 0 &&
+            sys_conn && rec_done && ready_since != 0 &&
             now_ns() - ready_since >=
                 static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
         if (sys_conn && !ready_announced && entries_enabled) {
@@ -1205,6 +1233,82 @@ int main(int argc, char** argv) {
             std::printf("SYSTEM  entries ENABLED\n");
         }
 
+        // P0 order watchdog: REPORT deadline -> AUDIT probe
+        if (rec_active) {
+            for (const auto& ev : reaper.tick(now_ns())) {
+                if (ev.action == hft::ReapAction::Probe) {
+                    std::printf("WATCHDOG probe order=%llu %s\n",
+                                (unsigned long long)ev.order_id, ev.symbol);
+                    venue->request_audit(ev.symbol);
+                    continue;
+                }
+                auto oit = order_owner_.find(ev.order_id);
+                if (oit != order_owner_.end()) {
+                    std::printf("WATCHDOG no-fill order=%llu [%s]\n",
+                                (unsigned long long)ev.order_id,
+                                oit->second->name.c_str());
+                    hft::ExecutionReport hyp{};
+                    hyp.client_order_id = ev.order_id;
+                    std::strcpy(hyp.status, "REJECTED");
+                    hyp.done_ns = now_ns();
+                    oit->second->keeper.on_report(hyp);
+                    order_owner_.erase(oit);
+                }
+                hedge_pairs.erase(
+                    std::remove_if(hedge_pairs.begin(), hedge_pairs.end(),
+                                   [](const HedgePair& h) {
+                                       return h.prim_done && h.mir_done &&
+                                              !h.prim_filled && !h.mir_filled;
+                                   }),
+                    hedge_pairs.end());
+            }
+        }
+            if (!rec_done && !rec_asked && system_ready()) {
+                for (const auto& sym : rec_syms) venue->request_audit(sym.c_str());
+                rec_asked = true;
+                std::printf("RECOVERY audit requested (%zu)\n", rec_syms.size());
+            }
+            hft::TerminalSnapshot snap{};
+            if (!rec_done && venue->take_audit(snap)) {
+                const auto plan = hft::build_recovery_plan(jstart, snap);
+                SymbolEngine* rx = nullptr;
+                for (const auto& e : engines)
+                    if (e->symbol == snap.symbol && e->trade_venue == snap.venue_id) rx = e.get();
+                if (rx != nullptr) {
+                    for (const auto& tt : plan.adopt) {
+                        const Side sd = tt.type == 0 ? Side::Buy : Side::Sell;
+                        rx->keeper.register_order(tt.ticket, false, sd, tt.lots, tt.price);
+                        hft::ExecutionReport fl{};
+                        fl.client_order_id = tt.ticket;
+                        std::strcpy(fl.status, "FILLED");
+                        fl.filled_qty = tt.lots;
+                        fl.avg_price  = tt.price;
+                        fl.done_ns    = now_ns();
+                        fl.position_id = tt.ticket;
+                        rx->keeper.on_report(fl);
+                        rx->open_pos.emplace_back(tt.ticket, tt.lots);
+                        std::printf("RECOVERY adopt %s t=%llu\n", rx->name.c_str(), (unsigned long long)tt.ticket);
+                    }
+                    for (const auto& tt : plan.close_unknown) {
+                        OrderRequest co{};
+                        co.venue_id = snap.venue_id;
+                        co.side = tt.type == 0 ? Side::Sell : Side::Buy;
+                        co.qty = tt.lots;
+                        co.limit_price = tt.price;
+                        co.type = OrderType::Market;
+                        co.tif = TimeInForce::IOC;
+                        co.created_ns = now_ns();
+                        co.position_id = tt.ticket;
+                        std::strncpy(co.symbol, snap.symbol.c_str(), sizeof(co.symbol) - 1);
+                        const auto cid = send_tracked(co, rx);
+                        std::printf("RECOVERY close-unknown t=%llu id=%llu\n", (unsigned long long)tt.ticket, (unsigned long long)cid);
+                    }
+                }
+                for (const auto& r : plan.drop_stale)
+                    journal.append_close(r.symbol, r.ticket, now_ns());
+                rec_done = true;
+                std::printf("RECOVERY done %s adopt=%zu unknown=%zu stale=%zu\n", snap.symbol.c_str(), plan.adopt.size(), plan.close_unknown.size(), plan.drop_stale.size());
+            }
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
             std::printf("route MISS symbol=%s engines=%zu\n",
@@ -1385,7 +1489,7 @@ int main(int argc, char** argv) {
                 o.tif         = TimeInForce::FOK;
                 o.created_ns  = now_ns();
                 std::strncpy(o.symbol, sig->symbol, sizeof(o.symbol) - 1);
-                const auto id = venue->send_order(o);
+                const auto id = send_tracked(o, eng);
                 if (id == 0) {
                     std::printf("OPEN rejected by venue (not connected?)\n");
                     continue;
@@ -1414,7 +1518,7 @@ int main(int argc, char** argv) {
                     m.tif        = TimeInForce::FOK;
                     m.created_ns = now_ns();
                     std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
-                    const auto mid = venue->send_order(m);
+                    const auto mid = send_tracked(m, twin);
                     hedge_pairs.push_back({id, mid, eng, twin, false, false,
                                            false, false});
                     if (mid != 0) {
