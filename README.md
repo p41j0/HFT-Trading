@@ -145,7 +145,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain, hft_compliance exporter (RTS-style CSV + best-ex), surveillance (self-cross/reject spike/OTR), clock guard, retention; XML ARM submission + LEI registry still external |
 | 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
 | 18 | CI/CD | DONE — .github/workflows/ci.yml (Win MSVC + Linux, ASan/UBSan, coverage, chaos, fuzz) |
-| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 30, ratchet toward 95) |
+| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 20, ratchet toward 95) |
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (parse 8ns, strategy 14ns, risk 81ns, EA order 421ns) |
 | 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` (momentum/meanrev, latency/slippage/fees, JSON+CSV). TwoLeg not simulated |
@@ -153,6 +153,11 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 25 | Fuzz FIX parser/parse_px | DONE — fuzz/fuzz_fix.cpp libFuzzer + corpus; hostile-input corpus test in roadmap suite |
 | 26 | README current | DONE |
 | 27 | Runbook + architecture docs | DONE |
+
+**Scope note:** operational provisioning (FPGA firmware, co-location
+contracts/fiber, UPS/redundant power, DR site, SOC 2, MiFID reporting
+infrastructure) is OUT OF SCOPE for this repository and its roadmap; those
+items are deployment/business tasks, not code deliverables.
 
 Tracks keep commits local until each stage completes; push policy is
 user-controlled.

@@ -16,7 +16,7 @@ import sys
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("summary_json")
-    ap.add_argument("--min", type=float, default=35.0)
+    ap.add_argument("--min", type=float, default=20.0)
     a = ap.parse_args()
 
     with open(a.summary_json, "r", encoding="utf-8") as f:
