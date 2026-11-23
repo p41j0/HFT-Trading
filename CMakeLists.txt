@@ -57,6 +57,7 @@ add_library(hft_core
     src/persistence/tick_writer.cpp
     src/config/config.cpp
     src/ui/ui_bridge.cpp
+    src/execution/recovery.cpp
     src/ui/connections.cpp
 )
 target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -110,3 +111,7 @@ target_link_libraries(hft_tests PRIVATE hft_core)
 
 enable_testing()
 add_test(NAME core COMMAND hft_tests)
+
+add_executable(hft_tests_roadmap tests/test_roadmap.cpp)
+target_link_libraries(hft_tests_roadmap PRIVATE hft_core)
+add_test(NAME roadmap COMMAND hft_tests_roadmap)

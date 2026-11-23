@@ -2,6 +2,7 @@
 // Execution layer: order model + MVP gateway stub.
 // Phase-1 target: real FIX 4.4 NewOrderSingle over an accelerated TCP session
 // (< 5 us round trip per the plan SLA).
+#include "recovery.hpp"
 #include "types.hpp"
 
 #include <cstdint>
@@ -48,6 +49,11 @@ public:
     virtual ~IOrderVenue() = default;
     virtual std::uint64_t send_order(const OrderRequest& req) = 0;
     virtual std::optional<ExecutionReport> poll_report() = 0;
+
+    // Optional exchange-side ground truth (EA venues): request a full
+    // position-ticket snapshot, then take it once every line arrived.
+    virtual void request_audit(const char* symbol) { (void)symbol; }
+    virtual bool take_audit(TerminalSnapshot& out) { (void)out; return false; }
 };
 
 // MVP stub: records orders and synthesises immediate fills so the whole

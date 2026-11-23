@@ -131,6 +131,60 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     return true;
 }
 
+namespace {
+
+std::vector<std::string> split_bar(const std::string& line) {
+    std::vector<std::string> f;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t bar = line.find('|', start);
+        if (bar == std::string::npos) {
+            f.push_back(line.substr(start));
+            break;
+        }
+        f.push_back(line.substr(start, bar - start));
+        start = bar + 1;
+    }
+    return f;
+}
+
+bool all_digits(const std::string& s) {
+    return !s.empty() &&
+           std::all_of(s.begin(), s.end(),
+                       [](unsigned char c) { return c >= '0' && c <= '9'; });
+}
+
+} // namespace
+
+// POS|<ticket>|<0=buy|1=sell>|<lots>|<price>|<symbol>
+bool parse_ea_position(const std::string& line, TerminalTicket& out,
+                       std::string& symbol) {
+    if (line.rfind("POS|", 0) != 0) return false;
+    const auto f = split_bar(line);
+    if (f.size() < 6) return false;
+    if (!all_digits(f[1]) || !all_digits(f[2])) return false;
+    TerminalTicket t{};
+    t.ticket = std::strtoull(f[1].c_str(), nullptr, 10);
+    t.type   = std::atoi(f[2].c_str());
+    if (t.ticket == 0 || (t.type != 0 && t.type != 1)) return false;
+    if (!parse_lots(f[3], t.lots)) return false;
+    t.price = parse_px(f[4]);
+    symbol  = f[5];
+    out     = t;
+    return true;
+}
+
+// AUDITEND|<symbol>|<count>|<net>
+bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out) {
+    if (line.rfind("AUDITEND|", 0) != 0) return false;
+    const auto f = split_bar(line);
+    if (f.size() < 4 || f[1].empty() || !all_digits(f[2])) return false;
+    out.symbol   = f[1];
+    out.complete = true;
+    out.ts_ns    = now_ns();
+    return true;
+}
+
 // --- venue ------------------------------------------------------------------
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
@@ -184,6 +238,33 @@ EaOrderVenue::~EaOrderVenue() {
     close_socket(listen_fd_);
 }
 
+void EaOrderVenue::send_line(const std::string& line) {
+    if (client_fd_ < 0) return;
+    if (!send_all(client_fd_, line)) {
+        close_socket(client_fd_);
+        client_fd_ = -1;
+        acc_.clear();
+    }
+}
+
+// Crash recovery: ask the EA for a full position-ticket snapshot. A request
+// arriving while the EA is detached is remembered and flushed on attach.
+void EaOrderVenue::request_audit(const char* symbol) {
+    if (symbol == nullptr || symbol[0] == '\0') return;
+    const std::string sym(symbol);
+    want_[sym] = true;
+    snapshots_.erase(sym); // a stale snapshot must not satisfy a fresh probe
+    if (client_fd_ >= 0) send_line("AUDIT|" + sym + "\n");
+}
+
+bool EaOrderVenue::take_audit(TerminalSnapshot& out) {
+    if (snapshots_.empty()) return false;
+    auto it = snapshots_.begin();
+    out = std::move(it->second);
+    snapshots_.erase(it);
+    return true;
+}
+
 void EaOrderVenue::accept_client() {
     if (listen_fd_ < 0) return;
     if (client_fd_ >= 0) {
@@ -213,6 +294,7 @@ void EaOrderVenue::accept_client() {
         u_long nb = 1;
         ioctlsocket(c, FIONBIO, &nb);
         client_fd_ = static_cast<std::intptr_t>(c);
+        need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -222,6 +304,7 @@ void EaOrderVenue::accept_client() {
     if (c >= 0) {
         fcntl(c, F_SETFL, fcntl(c, F_GETFL, 0) | O_NONBLOCK);
         client_fd_ = static_cast<std::intptr_t>(c);
+        need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -261,6 +344,11 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
 
 std::optional<ExecutionReport> EaOrderVenue::poll_report() {
     accept_client();
+    if (need_flush_ && client_fd_ >= 0) {
+        for (const auto& kv : want_)
+            if (kv.second) send_line("AUDIT|" + kv.first + "\n");
+        need_flush_ = false;
+    }
 
     // Drain socket -> lines -> parsed reports.
     char buf[2048];
@@ -319,6 +407,22 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 // settles any engine-books vs MT5 discrepancy immediately
                 std::printf("ea audit :%u %s\n",
                             static_cast<unsigned>(port_), line.c_str() + 6);
+                continue;
+            }
+            if (line.rfind("AUDITEND|", 0) == 0) {
+                TerminalSnapshot snap{};
+                if (parse_ea_audit_end(line, snap)) {
+                    const auto pit = partial_.find(snap.symbol);
+                    if (pit != partial_.end()) snap.tickets = pit->second.tickets;
+                    partial_.erase(snap.symbol);
+                    snapshots_[snap.symbol] = std::move(snap);
+                }
+                continue;
+            }
+            if (line.rfind("POS|", 0) == 0) {
+                TerminalTicket t{};
+                std::string sym;
+                if (parse_ea_position(line, t, sym)) partial_[sym].tickets.push_back(t);
                 continue;
             }
             ExecutionReport rep;

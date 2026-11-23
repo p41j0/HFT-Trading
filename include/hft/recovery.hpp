@@ -1,0 +1,164 @@
+#pragma once
+// Crash-recovery primitives shared by the live engine and the unit tests.
+//
+// OrderReaper - deadline state machine for EA orders. The EA reports each
+// command exactly once, but a REPORT can be lost (socket reset right after
+// OrderSendAsync, terminal restart, ...). Every sent order is armed here:
+//     sent --(order_timeout)--> Probe --(probe_grace)--> AssumeNoFill
+// Probe asks the EA for a full position-ticket snapshot ("AUDIT|<sym>" wire
+// command); AssumeNoFill clears the local in-flight gate so the engine can
+// never wedge forever. The snapshot drives reconciliation (below).
+//
+// PositionJournal - append-only flat text, pipe-delimited records:
+//     O|SYM|ticket|B|S|lots|price|ts_ns     (entry fill)
+//     C|SYM|ticket|ts_ns                   (confirmed close fill)
+// load() is crash-tolerant (a torn trailing line is ignored). open_tickets()
+// yields the engine's own book as last persisted.
+//
+// Reconciler - compares journal open tickets with the terminal snapshot and
+// yields the safe plan in RecoveryPlan:
+//   adopt         - journal AND terminal (restore engine bookkeeping)
+//   close_unknown - terminal only (REPORT lost: close from the engine side)
+//   drop_stale    - journal only (closed externally: forget it)
+// The engine refuses new entries until the plan has been applied.
+#include "types.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace hft {
+
+// --- order reaper -----------------------------------------------------------
+enum class ReapAction : std::uint8_t { None = 0, Probe, AssumeNoFill };
+
+struct ReapEvent {
+    std::uint64_t order_id = 0;
+    ReapAction    action   = ReapAction::None;
+    char          symbol[12] = {};
+};
+
+class OrderReaper {
+public:
+    Nanos order_timeout_ns = 5000000000LL; // 5 s: REPORT deadline
+    Nanos probe_grace_ns   = 3000000000LL; // 3 s: AUDIT answer window
+
+    void arm(std::uint64_t id, Nanos now, const char* symbol) {
+        Pending p{};
+        p.armed_ns = now;
+        p.stage    = 0;
+        std::snprintf(p.symbol, sizeof(p.symbol), "%s",
+                      symbol != nullptr ? symbol : "");
+        pending_[id] = p;
+    }
+    void disarm(std::uint64_t id) { pending_.erase(id); }
+    bool armed(std::uint64_t id) const { return pending_.count(id) != 0; }
+    std::size_t size() const noexcept { return pending_.size(); }
+
+    // Returns the actions this order crossed since the previous call.
+    std::vector<ReapEvent> tick(Nanos now) {
+        std::vector<ReapEvent> out;
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            Pending& p = it->second;
+            ReapEvent ev{};
+            ev.order_id = it->first;
+            std::snprintf(ev.symbol, sizeof(ev.symbol), "%s", p.symbol);
+            if (p.stage == 0 && now - p.armed_ns >= order_timeout_ns) {
+                p.stage    = 1;
+                p.stage_ns = now;
+                ev.action  = ReapAction::Probe;
+                out.push_back(ev);
+                ++it;
+            } else if (p.stage == 1 && now - p.stage_ns >= probe_grace_ns) {
+                ev.action = ReapAction::AssumeNoFill;
+                out.push_back(ev);
+                it = pending_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return out;
+    }
+
+private:
+    struct Pending {
+        Nanos armed_ns = 0;
+        Nanos stage_ns = 0;
+        int   stage    = 0;
+        char  symbol[12] = {};
+    };
+    std::unordered_map<std::uint64_t, Pending> pending_;
+};
+
+// --- position journal --------------------------------------------------------
+enum class JournalKind : char { Open = 'O', Close = 'C' };
+
+struct JournalRecord {
+    JournalKind   kind   = JournalKind::Open;
+    std::string   symbol;
+    std::uint64_t ticket = 0;
+    Side          side   = Side::Buy;
+    Lots          lots   = 0;
+    Px            price  = 0;
+    Nanos         ts_ns  = 0;
+};
+
+class PositionJournal {
+public:
+    explicit PositionJournal(std::string path) : path_(std::move(path)) {}
+    bool enabled() const noexcept { return !path_.empty(); }
+    const std::string& path() const noexcept { return path_; }
+
+    bool append_open(const std::string& symbol, std::uint64_t ticket, Side side,
+                     Lots lots, Px price, Nanos ts);
+    bool append_close(const std::string& symbol, std::uint64_t ticket, Nanos ts);
+
+    // Parses every complete record; a torn trailing line is ignored.
+    std::vector<JournalRecord> load() const;
+
+    // Open tickets implied by the journal (O without later C), last wins.
+    std::map<std::uint64_t, JournalRecord> open_tickets() const;
+
+private:
+    std::string path_;
+};
+
+// --- reconciliation ----------------------------------------------------------
+struct TerminalTicket {
+    std::uint64_t ticket = 0;
+    int           type   = 0; // MT5 POSITION_TYPE: 0=buy, 1=sell
+    Lots          lots   = 0;
+    Px            price  = 0;
+};
+
+struct TerminalSnapshot {
+    std::uint32_t                venue_id = 0;
+    std::string                  symbol;
+    std::vector<TerminalTicket> tickets;
+    bool                        complete = false;
+    Nanos                       ts_ns    = 0;
+};
+
+struct RecoveryPlan {
+    std::vector<TerminalTicket> adopt;
+    std::vector<TerminalTicket> close_unknown;
+    std::vector<JournalRecord>  drop_stale;
+    bool flat() const noexcept {
+        return adopt.empty() && close_unknown.empty();
+    }
+};
+
+RecoveryPlan build_recovery_plan(
+    const std::map<std::uint64_t, JournalRecord>& journal_open,
+    const TerminalSnapshot& terminal);
+
+} // namespace hft

@@ -25,6 +25,7 @@
 #include "execution.hpp"
 
 #include <deque>
+#include <map>
 #include <string>
 
 namespace hft {
@@ -32,6 +33,13 @@ namespace hft {
 // Wire helpers (public for unit tests).
 std::string build_ea_command(const OrderRequest& req, std::uint64_t id);
 bool parse_ea_report(const std::string& line, ExecutionReport& out);
+
+// AUDIT snapshot lines (crash-recovery ticket list):
+//   POS|<ticket>|<0=buy|1=sell>|<lots>|<price>|<symbol>
+//   AUDITEND|<symbol>|<count>|<net>
+bool parse_ea_position(const std::string& line, TerminalTicket& out,
+                        std::string& symbol);
+bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out);
 
 // IOrderVenue over a listener that accepts one MQL5 EA client.
 class EaOrderVenue final : public IOrderVenue {
@@ -48,11 +56,18 @@ public:
     std::uint64_t send_order(const OrderRequest& req) override;
     std::optional<ExecutionReport> poll_report() override;
 
+    // Crash recovery: ask the EA for a full position-ticket snapshot. The
+    // request is remembered while disconnected and re-sent after the next
+    // EA attach; poll_report() parses POS/AUDITEND lines into snapshots_.
+    void request_audit(const char* symbol) override;
+    bool take_audit(TerminalSnapshot& out) override;
+
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }
 
 private:
     void accept_client();
+    void send_line(const std::string& line);
 
     std::uint16_t port_;
     std::string   symbol_note_;
@@ -60,6 +75,10 @@ private:
     std::intptr_t client_fd_ = -1;
     std::string   acc_;
     std::deque<ExecutionReport> reports_;
+    std::map<std::string, TerminalSnapshot> snapshots_; // symbol -> snapshot
+    std::map<std::string, TerminalSnapshot> partial_;   // building snapshots
+    std::map<std::string, bool>             want_;       // pending AUDIT requests
+    bool            need_flush_ = false;                 // flush on EA attach
     std::uint64_t next_id_  = 1;   // starts at id_base
     std::uint64_t dropped_  = 0;
 };
