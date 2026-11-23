@@ -2,6 +2,8 @@
 // and EA AUDIT ticket-snapshot wire parsing.
 #include "hft/ea_executor.hpp"
 #include "hft/recovery.hpp"
+#include "hft/tick_crypto.hpp"
+#include "hft/tick_writer.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -110,6 +112,85 @@ int main() {
         CHECK(snap.symbol == "XAUUSDs");
         CHECK(!parse_ea_audit_end("AUDITEND|XAUUSDs|x|0", snap));
         CHECK(!parse_ea_audit_end("AUDIT|XAUUSDs|2|-0.02", snap));
+    }
+
+    // ea_auth_matches: token enforcement semantics.
+    {
+        CHECK(ea_auth_matches("", "AUTH|anything")); // auth disabled
+        CHECK(ea_auth_matches("", "REPORT|x"));
+        CHECK(ea_auth_matches("abc", "AUTH|abc"));
+        CHECK(!ea_auth_matches("abc", "AUTH|abd"));
+        CHECK(!ea_auth_matches("abc", "REPORT|1|FILLED|0.01|1|2"));
+        CHECK(!ea_auth_matches("abc", "AUTH|"));
+    }
+
+    // Tick crypto: seal/open round trip, tamper detection, key wrap.
+    {
+        TickKey k{};
+        for (int i = 0; i < 32; ++i) {
+            k.aes[i] = static_cast<std::uint8_t>(i * 3 + 1);
+            k.mac[i] = static_cast<std::uint8_t>(i * 7 + 2);
+        }
+        k.valid = true;
+        std::uint8_t iv[16] = {};
+        for (int i = 0; i < 16; ++i) iv[i] = static_cast<std::uint8_t>(0xA0 + i);
+        std::uint8_t plain[64] = {}, sealed[96] = {}, opened[64] = {};
+        for (int i = 0; i < 64; ++i) plain[i] = static_cast<std::uint8_t>(i * 5 + 11);
+        CHECK(seal_tick_record(k, iv, 7, plain, sealed));
+        CHECK(open_tick_record(k, iv, 7, sealed, opened));
+        CHECK(std::memcmp(plain, opened, 64) == 0);
+        sealed[5] ^= 0x40;
+        CHECK(!open_tick_record(k, iv, 7, sealed, opened));
+
+        const std::string wrapped = wrap_tick_key(k);
+        TickKey k2{};
+        CHECK(unwrap_tick_key(wrapped, k2));
+        CHECK(std::memcmp(k.aes, k2.aes, 32) == 0);
+        CHECK(std::memcmp(k.mac, k2.mac, 32) == 0);
+    }
+
+    // TickWriter encrypted archive: TFWE header + sealed record round trip.
+    {
+        const std::string dir = "test_tmp_crypto";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string keyp = dir + "/ticks.key";
+        {
+            TickWriter w(dir, "enc", true, keyp);
+            CHECK(w.ok());
+            TickData t{};
+            t.receive_ts_ns = 1000;
+            t.exchange_ts_ns = 900;
+            t.venue_id = 2;
+            std::strncpy(t.symbol, "XAUUSDs", sizeof(t.symbol) - 1);
+            t.bid = 358615000000LL;
+            t.ask = 358615000000LL + 1000000;
+            w.write(t);
+        }
+        std::FILE* f = std::fopen((dir + "/enc.tfx").c_str(), "rb");
+        CHECK(f != nullptr);
+        if (f) {
+            char magic[4] = {};
+            std::uint32_t ver = 0;
+            std::uint64_t start = 0;
+            std::uint8_t iv[16] = {};
+            CHECK(std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "TFWE", 4) == 0);
+            CHECK(std::fread(&ver, sizeof(ver), 1, f) == 1 && ver == 2);
+            CHECK(std::fread(&start, sizeof(start), 1, f) == 1);
+            CHECK(std::fread(iv, 1, sizeof(iv), f) == sizeof(iv));
+            std::uint8_t sealed[96] = {}, plain[64] = {};
+            CHECK(std::fread(sealed, 1, sizeof(sealed), f) == sizeof(sealed));
+            TickKey key{};
+            CHECK(load_or_create_tick_key(keyp, key));
+            CHECK(open_tick_record(key, iv, 0, sealed, plain));
+            TickRecord rec{};
+            std::memcpy(&rec, plain, sizeof(rec));
+            CHECK(rec.bid == 358615000000LL);
+            CHECK(rec.venue_id == 2);
+            CHECK(std::strcmp(rec.symbol, "XAUUSDs") == 0);
+            std::fclose(f);
+        }
+        std::filesystem::remove_all(dir);
     }
 
     if (failures == 0) {

@@ -40,6 +40,7 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out);
 bool parse_ea_position(const std::string& line, TerminalTicket& out,
                         std::string& symbol);
 bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out);
+bool ea_auth_matches(const std::string& expected, const std::string& line);
 
 // IOrderVenue over a listener that accepts one MQL5 EA client.
 class EaOrderVenue final : public IOrderVenue {

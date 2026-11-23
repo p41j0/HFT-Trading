@@ -55,6 +55,7 @@ add_library(hft_core
     src/execution/ea_executor.cpp
     src/metrics/metrics.cpp
     src/persistence/tick_writer.cpp
+    src/persistence/tick_crypto.cpp
     src/config/config.cpp
     src/ui/ui_bridge.cpp
     src/execution/recovery.cpp
@@ -115,3 +116,9 @@ add_test(NAME core COMMAND hft_tests)
 add_executable(hft_tests_roadmap tests/test_roadmap.cpp)
 target_link_libraries(hft_tests_roadmap PRIVATE hft_core)
 add_test(NAME roadmap COMMAND hft_tests_roadmap)
+
+add_executable(hft_backtest apps/backtest/main.cpp)
+target_link_libraries(hft_backtest PRIVATE hft_core)
+
+add_executable(hft_bench bench/hft_bench.cpp)
+target_link_libraries(hft_bench PRIVATE hft_core)

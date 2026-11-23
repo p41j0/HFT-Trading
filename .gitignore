@@ -35,3 +35,6 @@ live_ab_run*.log
 build_linux/
 *.bak
 ui_smoke*.png
+
+# Runtime state (journal, tick-log key, reports)
+state/

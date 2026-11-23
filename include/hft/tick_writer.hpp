@@ -10,6 +10,7 @@
 // stdio buffering (1 MiB) keeps writes off the hot path; flush every 1000
 // records and at close. Enable via config "persist_ticks": true (default
 // off), file under "ticks/" unless "ticks_dir" overrides.
+#include "tick_crypto.hpp"
 #include "types.hpp"
 
 #include <cstdio>
@@ -34,7 +35,9 @@ class TickWriter {
 public:
     // opens <dir>/<name>.tfx (auto-named per session when empty)
     explicit TickWriter(const std::string& dir = "ticks",
-                        const std::string& name = "");
+                        const std::string& name = "",
+                        bool encrypt = false,
+                        const std::string& key_path = "state/ticks.key");
     ~TickWriter();
 
     bool ok() const noexcept { return file_ != nullptr; }
@@ -47,6 +50,10 @@ public:
 private:
     std::FILE*    file_    = nullptr;
     std::string   path_;
+    bool          encrypt_ = false;
+    TickKey       key_{};
+    std::uint8_t  iv_[16] = {};
+    std::uint64_t seq_    = 0;
     std::uint64_t written_     = 0;
     std::uint64_t since_flush_ = 0;
 };

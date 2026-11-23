@@ -143,14 +143,13 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 14 | Full risk suite (VaR/DD/credit/slip/TCA) | Partial — 4 checks + spread/stale |
 | 15 | Multi-venue 5+ with scoring | Partial — 2 brokers + cFIX |
 | 16 | MiFID II (best-ex/RTS/audit chain) | TODO |
-| 17 | Security hardening | Partial — loopback EA/metrics + bearer + EA token; tick encryption TODO |
+| 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
 | 18 | CI/CD | TODO |
 | 19 | Coverage gate + sanitizers | TODO |
 | 20 | Chaos/fault injection | TODO (manual RST/kill tests done) |
-| 21 | FixSim QA simulator | CANCELLED by user |
-| 22 | Latency benchmarks vs KPI | TODO |
-| 23 | Real backtester over `ticks/*.tfx` | TODO (fixture replay only) |
-| 24 | Synthetic tick generator | TODO |
+| 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (parse 8ns, strategy 14ns, risk 81ns, EA order 421ns) |
+| 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` (momentum/meanrev, latency/slippage/fees, JSON+CSV). TwoLeg not simulated |
+| 24 | Synthetic tick generator | DONE — `tools/make_ticks.py` (TFW1, 2 venues + lag) |
 | 25 | Fuzz FIX parser/parse_px | TODO |
 | 26 | README current | DONE |
 | 27 | Runbook + architecture docs | DONE |

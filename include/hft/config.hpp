@@ -89,6 +89,8 @@ struct AppConfig {
     // (0 = disabled). Persist: binary tick log under ticks_dir.
     std::uint16_t metrics_port        = 0;
     bool          persist_ticks       = false;
+    bool          persist_encrypt     = false; // TFWE (AES-CTR+HMAC) tick log
+    std::string   ticks_key_path      = "state/ticks.key"; // DPAPI-wrapped key
     std::string   ticks_dir           = "ticks";
 
     // Strategy engine: global type ("momentum" | "meanrev"); per-symbol

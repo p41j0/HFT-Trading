@@ -145,6 +145,9 @@ AppConfig load_app_config(const std::string& path) {
     cfg.truefx_quality     = get_str(s, "truefx_quality", cfg.truefx_quality);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
+    cfg.persist_encrypt = get_int(s, "persist_encrypt",
+                                  cfg.persist_encrypt ? 1 : 0) != 0;
+    cfg.ticks_key_path  = get_str(s, "ticks_key_path", cfg.ticks_key_path);
     cfg.metrics_port       = static_cast<std::uint16_t>(get_int(
         s, "metrics_port", static_cast<int>(cfg.metrics_port)));
     cfg.persist_ticks      = get_str(s, "persist_ticks", "false") == "true";

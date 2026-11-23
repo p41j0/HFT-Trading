@@ -154,7 +154,10 @@ One fixed shared-memory allocation, three zones:
 - Metrics binds `127.0.0.1`; optional `Authorization: Bearer` token.
 - TLS (vendored mbedTLS) for cTrader OpenAPI and TrueFX HTTPS; cFIX quote
   proven on plain 5201 (SSL 5211 supported by config); hftfeed plain TCP
-  per provider. EA bridge is plaintext but loopback-only.
+  per provider. EA bridge is plaintext but loopback-only + AUTH token; MQL5
+  sockets expose no TLS API, so TLS there requires an external terminator.
+- Tick archive at rest: optional TFWE v2 (AES-256-CTR + HMAC-SHA256), key
+  wrapped with DPAPI (`state/ticks.key`), tamper-evident per record.
 
 ## 10. State files
 

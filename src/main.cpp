@@ -230,7 +230,8 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<TickWriter> tick_writer;
     if (cfg.persist_ticks) {
-        tick_writer = std::make_unique<TickWriter>(cfg.ticks_dir);
+        tick_writer = std::make_unique<TickWriter>(cfg.ticks_dir, "", cfg.persist_encrypt,
+                                                    cfg.ticks_key_path);
         if (tick_writer->ok())
             std::printf("tick log: %s\n", tick_writer->path().c_str());
         else

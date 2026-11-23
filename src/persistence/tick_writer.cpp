@@ -41,18 +41,35 @@ std::string session_file_name(const std::string& dir, const std::string& name) {
 }
 } // namespace
 
-TickWriter::TickWriter(const std::string& dir, const std::string& name) {
+TickWriter::TickWriter(const std::string& dir, const std::string& name,
+                       bool encrypt, const std::string& key_path) {
     ensure_dir(dir);
     path_ = session_file_name(dir, name);
     file_ = std::fopen(path_.c_str(), "wb");
     if (!file_) return;
     std::setvbuf(file_, nullptr, _IOFBF, 1024 * 1024); // 1 MiB stdio buffer
 
-    const std::uint32_t version = 1;
+    const std::uint32_t version = encrypt ? 2 : 1;
     const Nanos start = now_ns();
-    std::fwrite("TFW1", 1, 4, file_);
-    std::fwrite(&version, sizeof(version), 1, file_);
-    std::fwrite(&start, sizeof(start), 1, file_);
+    if (encrypt) {
+        if (!load_or_create_tick_key(key_path, key_)) {
+            std::printf("tick log: encryption key unavailable (%s)\n",
+                        key_path.c_str());
+            std::fclose(file_);
+            file_ = nullptr;
+            return;
+        }
+        encrypt_ = true;
+        random_bytes(iv_, sizeof(iv_));
+        std::fwrite("TFWE", 1, 4, file_);
+        std::fwrite(&version, sizeof(version), 1, file_);
+        std::fwrite(&start, sizeof(start), 1, file_);
+        std::fwrite(iv_, 1, sizeof(iv_), file_);
+    } else {
+        std::fwrite("TFW1", 1, 4, file_);
+        std::fwrite(&version, sizeof(version), 1, file_);
+        std::fwrite(&start, sizeof(start), 1, file_);
+    }
 }
 
 TickWriter::~TickWriter() {
@@ -73,7 +90,14 @@ void TickWriter::write(const TickData& t) {
     r.ask      = t.ask;
     r.bid_size = t.bid_size;
     r.ask_size = t.ask_size;
-    std::fwrite(&r, sizeof(r), 1, file_);
+    if (encrypt_) {
+        std::uint8_t sealed[kTickSealedSize] = {};
+        if (!seal_tick_record(key_, iv_, seq_, &r, sealed)) return;
+        std::fwrite(sealed, 1, sizeof(sealed), file_);
+        ++seq_;
+    } else {
+        std::fwrite(&r, sizeof(r), 1, file_);
+    }
     ++written_;
     if (++since_flush_ >= 1000) { // crash-safety flush cadence
         std::fflush(file_);

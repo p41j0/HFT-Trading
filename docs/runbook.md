@@ -178,7 +178,12 @@ tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
 ## 11. Current limitations (see README roadmap)
 
 - No CI yet; build/test manual (commands above).
-- No tick-log encryption at rest; EA bridge is plaintext loopback.
-- Backtester supports fixture replay only; no `.tfx` research backtester yet.
+- Tick archive can be encrypted (`"persist_encrypt": true`, key at
+  `state/ticks.key` DPAPI-wrapped, format TFWE v2 AES-256-CTR+HMAC).
+- EA bridge TLS is NOT possible with MQL5 sockets (client-only plaintext
+  API). Compensating controls: 127.0.0.1 bind + EA_AUTH_TOKEN; for stronger
+  isolation use OS-level IPsec/firewall or a TLS-capable bridge.
+- Backtester: `hft_backtest <config> <ticks/*.tfx>` supports momentum/meanrev;
+  TwoLeg hedge pairs still require a live/demo run.
 - Multi-venue execution limited to configured EA venues (2 in twoleg +
   cFIX/cTrader paths); SOR/VaR/MiFID tooling are roadmap items.
