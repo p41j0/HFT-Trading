@@ -36,6 +36,7 @@ input int    InpPort           = 21003;       // EaOrderVenue port (ea_port)
 input int    InpReconnectSec   = 5;           // Reconnect delay, seconds
 input ulong  InpMaxSlippage    = 10;          // Deviation, points
 input string InpSymbolOverride = "";          // Trade this instead of chart symbol ("" = chart)
+input string InpAuthToken      = "";          // Shared token sent as AUTH|token ("" = off)
 
 int      g_socket       = INVALID_HANDLE;
 datetime g_last_attempt = 0;
@@ -104,27 +105,34 @@ void PushAudit()
    if(g_socket == INVALID_HANDLE) return;
    if(++g_auditTick < 400) return;    // 5 ms timer -> ~every 2 s
    g_auditTick = 0;
+   SendAudit(g_trade_symbol);
+  }
 
+// AUDIT|<symbol> request -> POS lines + AUDITEND (ticket ground truth)
+void SendAudit(string sym)
+  {
+   if(g_socket == INVALID_HANDLE) return;
    int    count = 0;
    double net   = 0.0;
+   string frame = "";
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
-      if(PositionGetTicket(i) == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != g_trade_symbol) continue;
-      count++;
+      ulong ticket = (ulong)PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != sym) continue;
       long   type = PositionGetInteger(POSITION_TYPE);
       double vol  = PositionGetDouble(POSITION_VOLUME);
+      double px   = PositionGetDouble(POSITION_PRICE_OPEN);
+      count++;
       net += (type == POSITION_TYPE_BUY) ? vol : -vol;
+      frame += StringFormat("POS|%I64u|%d|%.2f|%.5f|%s", ticket, (int)type, vol, px, sym) + CharToString(10);
      }
-   if(count != g_auditLastCount)
-      PrintFormat("📊 positions %s: %d open (net %.2f)", g_trade_symbol, count, net);
-   g_auditLastCount = count;
-   string frame = StringFormat("AUDIT|%s|%d|%.2f\n",
-                               g_trade_symbol, count, net);
+   frame += StringFormat("AUDITEND|%s|%d|%.2f", sym, count, net) + CharToString(10);
    uchar bytes[];
    int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(len > 0 && bytes[len - 1] == 0) len--;
    SocketSend(g_socket, bytes, len);
+   g_auditLastCount = count;
   }
 
 void ProcessSocket()
@@ -154,6 +162,14 @@ void ProcessSocket()
          return;
         }
       PrintFormat("EA executor: CONNECTED to %s:%d", InpHost, InpPort);
+      if(InpAuthToken != "")
+        {
+         string hello = "AUTH|" + InpAuthToken + CharToString(10);
+         uchar hb[];
+         int hlen = StringToCharArray(hello, hb, 0, WHOLE_ARRAY, CP_UTF8);
+         if(hlen > 0 && hb[hlen - 1] == 0) hlen--;
+         SocketSend(g_socket, hb, hlen);
+        }
       return;
      }
 
@@ -209,6 +225,7 @@ void HandleCommand(string line)
   {
    string parts[];
    int n = StringSplit(line, '|', parts);
+   if(n >= 2 && parts[0] == "AUDIT") { SendAudit(parts[1]); return; }
    if(n < 6 || parts[0] != "ORDER")
      {
       ulong now = GetTickCount64();
