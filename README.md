@@ -130,7 +130,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 1 | EA order timeout/reaper | DONE — OrderReaper wired (Probe->AssumeNoFill) |
 | 2 | Startup journal + reconcile | DONE — journal + AUDIT adopt/close/drop gate |
 | 3 | AUDIT ticket list | DONE — POS/AUDITEND ticket lines (EA + parser) |
-| 4 | ONNX + feature store + benchmark | Partial — FeatureStore O(1) + <2us budget test; ONNX runtime adapter pending (HFT_ENABLE_ONNX) |
+| 4 | ONNX + feature store + benchmark | DONE — FeatureStore O(1) + <2us budget test; load_model() runs `.onnx` through ONNX Runtime when built `-DHFT_ENABLE_ONNX=ON` (linear weights extracted from the graph), otherwise falls back to sibling `.json` |
 | 5 | Smart order router | DONE — SmartOrderRouter (price+RTT+reject score, 60/40 split), entry routing + ticket→venue close mapping |
 | 6 | 10+ simultaneous strategies | Partial — 6 families (momentum/meanrev/ml_alpha/twoleg/breakout/imbalance), 12-engine scheduler stress; <10 distinct alphas |
 | 7 | L2/L3 book, microprice, delta encoding | DONE — FIX 35=W depth groups (269/270/271/279) parsed into per-key OrderBook, top-of-book replaced by book, microprice+imbalance on TickData, `use_microprice` switches momentum/twoleg scoring |

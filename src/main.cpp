@@ -29,6 +29,7 @@
 #include "hft/account_fanout.hpp"
 #include "hft/compliance.hpp"
 #include "hft/algo_executor.hpp"
+#include "hft/ml_backend.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -298,7 +299,11 @@ int main(int argc, char** argv) {
             if (stype == "ml_alpha") {
                 const std::string model_path = lookup_str(
                     cfg.raw, pf + "ml_model", "models/eurusd_linear.json");
-                const MlModel model = MlModel::load_file(model_path);
+                OnnxStatus onnx{};
+                const MlModel model = load_model(model_path, &onnx);
+                if (onnx.fell_back)
+                    std::printf("ml: %s (%s)\n", model_path.c_str(),
+                                onnx.detail.c_str());
                 const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
                 e->strat = std::make_unique<MlAlphaStrategy>(

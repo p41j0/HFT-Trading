@@ -9,6 +9,7 @@
 #include "hft/sor.hpp"
 #include "hft/account_fanout.hpp"
 #include "hft/compliance.hpp"
+#include "hft/ml_backend.hpp"
 #include <fstream>
 #include <deque>
 #include "hft/risk_metrics.hpp"
@@ -668,6 +669,33 @@ int main() {
         t.bid_size = 1.0; t.ask_size = 1.0;   // balanced: no signal
         sc.on_tick(t);
         CHECK(!sc.poll_signal().has_value());
+    }
+
+    // #4 ONNX adapter: JSON passthrough + graceful ONNX fallback.
+    {
+        const std::string dir = "test_tmp_onnx";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string json = dir + "/m.json";
+        {
+            std::ofstream f(json);
+            f << R"({"w0":-1.0,"w1":0.5,"w2":0.25,"w3":-0.5,"b":0.1,"threshold":2.0})";
+        }
+        OnnxStatus st{};
+        const MlModel m = load_model(json, &st);
+        CHECK(m.valid());
+        CHECK(m.w.size() == 4);
+        CHECK(!st.backend_onnx);
+
+        // A missing .onnx must fall back to its sibling .json only when
+        // present; with no sibling it stays invalid and reports the detail.
+        OnnxStatus st2{};
+        const MlModel m2 = load_model(dir + "/missing.onnx", &st2);
+        CHECK(!m2.valid());
+        CHECK(st2.fell_back);
+        CHECK(!st2.detail.empty());
+        CHECK(!onnx_backend_available() || st2.fell_back);
+        std::filesystem::remove_all(dir);
     }
 
     if (failures == 0) {

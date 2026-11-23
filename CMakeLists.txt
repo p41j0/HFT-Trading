@@ -24,6 +24,7 @@ option(HFT_ENABLE_DPDK "Enable DPDK transport backend (Linux only)" OFF)
 option(HFT_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang)" OFF)
 option(HFT_COVERAGE "Build with gcov coverage instrumentation (GCC/Clang)" OFF)
 option(HFT_ENABLE_FUZZ "Build libFuzzer targets (Clang)" OFF)
+option(HFT_ENABLE_ONNX "Link ONNX Runtime when found (ML backend)" OFF)
 if(HFT_SANITIZE AND NOT MSVC)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=address,undefined)
@@ -31,6 +32,19 @@ endif()
 if(HFT_COVERAGE AND NOT MSVC)
     add_compile_options(--coverage -O0 -g)
     add_link_options(--coverage)
+endif()
+
+if(HFT_ENABLE_ONNX)
+    find_path(ONNX_INCLUDE_DIR onnxruntime_cxx_api.h)
+    find_library(ONNX_LIBRARY NAMES onnxruntime)
+    if(ONNX_INCLUDE_DIR AND ONNX_LIBRARY)
+        target_compile_definitions(hft_core PUBLIC HFT_HAS_ONNX)
+        target_include_directories(hft_core PUBLIC ${ONNX_INCLUDE_DIR})
+        target_link_libraries(hft_core PUBLIC ${ONNX_LIBRARY})
+        message(STATUS "ONNX Runtime: ${ONNX_LIBRARY}")
+    else()
+        message(WARNING "HFT_ENABLE_ONNX set but onnxruntime not found - JSON only")
+    endif()
 endif()
 
 if(HFT_ENABLE_DPDK)
@@ -62,6 +76,7 @@ add_library(hft_core
     src/strategy/breakout.cpp
     src/strategy/imbalance.cpp
     src/strategy/ml_strategy.cpp
+    src/strategy/ml_backend.cpp
     src/risk/risk_manager.cpp
     src/risk/position.cpp
     src/execution/fix_gateway.cpp
