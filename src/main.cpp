@@ -375,8 +375,9 @@ int main(int argc, char** argv) {
         std::vector<std::string> mnames;
         for (const auto& e : engines) mnames.push_back(e->name);
         metrics_server = std::make_unique<MetricsServer>(
-            metrics_snap, "0.0.0.0", cfg.metrics_port, mnames.data(),
-            mnames.size());
+            metrics_snap, "127.0.0.1", cfg.metrics_port, mnames.data(),
+            mnames.size(),
+            std::getenv("METRICS_TOKEN") ? std::getenv("METRICS_TOKEN") : "");
         std::printf("metrics : http://localhost:%u/metrics\n",
                     static_cast<unsigned>(cfg.metrics_port));
     }
@@ -593,7 +594,7 @@ int main(int argc, char** argv) {
                                                   symbol_names.empty()
                                                       ? "EURUSD"
                                                       : symbol_names[0],
-                                                  1000000);
+                                                  1000000, std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
         venue    = ea_venue.get();
         multi.set_route(cfg.slow_venue_id, venue);
         std::printf("ea executor A: listening :%u (venue %u)\n",
@@ -603,7 +604,7 @@ int main(int argc, char** argv) {
                                                         symbol_names.empty()
                                                             ? "EURUSD"
                                                             : symbol_names[0],
-                                                        2000000);
+                                                        2000000, std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
             multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
             std::printf("ea executor B: listening :%u (venue %u)\n",
                         static_cast<unsigned>(cfg.ea_port_b),

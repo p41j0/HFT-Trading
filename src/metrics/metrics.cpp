@@ -36,7 +36,8 @@ constexpr int kScrapeTimeoutSec = 2;
 // Handles one scrape: read the request line, answer /metrics (Prometheus)
 // or "/" (human-readable HTML dashboard, auto-refresh 2s).
 void handle_scrape(int client, const MetricsSnap& snap,
-                   const std::string* names, std::size_t count) {
+                   const std::string* names, std::size_t count,
+                   const std::string& token) {
     char req[2048] = {};
     std::string path = "/metrics";
     {
@@ -57,12 +58,21 @@ void handle_scrape(int client, const MetricsSnap& snap,
             got += static_cast<std::size_t>(n);
             req[got] = '\0';
             if (std::memchr(req, '\n', got)) {
-                // "GET <path> HTTP/1.x"
+                // request line + headers seen
                 char method[8] = {}, target[256] = "/";
                 if (std::sscanf(req, "%7s %255s", method, target) == 2)
                     path = target;
                 break; // request line seen
             }
+        }
+    }
+
+    if (!token.empty()) {
+        const std::string need = "Authorization: Bearer " + token;
+        if (std::strstr(req, need.c_str()) == nullptr) {
+            const std::string deny = "HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            ::send(client, deny.data(), static_cast<int>(deny.size()), 0);
+            return;
         }
     }
 
@@ -175,8 +185,9 @@ void handle_scrape(int client, const MetricsSnap& snap,
 
 MetricsServer::MetricsServer(MetricsSnap& snap, const std::string& host,
                              std::uint16_t port, const std::string* names,
-                             std::size_t symbol_count)
-    : snap_(snap), host_(host), port_(port) {
+                             std::size_t symbol_count,
+                             const std::string& bearer_token)
+    : snap_(snap), host_(host), port_(port), token_(bearer_token) {
 #ifdef _WIN32
     wsa();
 #endif
@@ -234,7 +245,8 @@ void MetricsServer::serve_loop() {
 #endif
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr =
+        (host_ == "127.0.0.1") ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
     addr.sin_port        = htons(port_);
     int reuse = 1;
 #ifdef _WIN32
@@ -270,7 +282,7 @@ void MetricsServer::serve_loop() {
         int client = static_cast<int>(accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len));
         if (client < 0) continue;
 #endif
-        handle_scrape(static_cast<int>(client), snap_, symbols_, symbol_count_);
+        handle_scrape(static_cast<int>(client), snap_, symbols_, symbol_count_, token_);
 #ifdef _WIN32
         closesocket(client);
 #else

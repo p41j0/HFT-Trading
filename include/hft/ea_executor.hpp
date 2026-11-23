@@ -47,7 +47,7 @@ public:
     // id_base separates per-venue id spaces when several executors run in
     // one process (TwoLeg): venue A base 1'000'000, venue B 2'000'000, ...
     EaOrderVenue(std::uint16_t port, std::string symbol_note = "",
-                 std::uint64_t id_base = 1);
+                 std::uint64_t id_base = 1, std::string auth_token = "");
     ~EaOrderVenue() override;
 
     EaOrderVenue(const EaOrderVenue&)            = delete;
@@ -74,6 +74,8 @@ private:
     std::intptr_t listen_fd_ = -1;
     std::intptr_t client_fd_ = -1;
     std::string   acc_;
+    std::string   auth_token_;
+    bool          authed_ = false;
     std::deque<ExecutionReport> reports_;
     std::map<std::string, TerminalSnapshot> snapshots_; // symbol -> snapshot
     std::map<std::string, TerminalSnapshot> partial_;   // building snapshots

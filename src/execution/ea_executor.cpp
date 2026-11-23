@@ -185,11 +185,18 @@ bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out) {
     return true;
 }
 
+bool ea_auth_matches(const std::string& expected, const std::string& line) {
+    if (expected.empty()) return true;
+    const std::string pre = "AUTH|";
+    if (line.rfind(pre,0) != 0) return false;
+    return line.compare(pre.size(), std::string::npos, expected) == 0;
+}
+
 // --- venue ------------------------------------------------------------------
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
-                           std::uint64_t id_base)
-    : port_(port), symbol_note_(std::move(symbol_note)), next_id_(id_base) {
+                           std::uint64_t id_base, std::string auth_token)
+    : port_(port), symbol_note_(std::move(symbol_note)), next_id_(id_base), auth_token_(std::move(auth_token)) {
 #ifdef _WIN32
     wsa();
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -294,6 +301,7 @@ void EaOrderVenue::accept_client() {
         u_long nb = 1;
         ioctlsocket(c, FIONBIO, &nb);
         client_fd_ = static_cast<std::intptr_t>(c);
+        authed_ = auth_token_.empty();
         need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
@@ -304,6 +312,7 @@ void EaOrderVenue::accept_client() {
     if (c >= 0) {
         fcntl(c, F_SETFL, fcntl(c, F_GETFL, 0) | O_NONBLOCK);
         client_fd_ = static_cast<std::intptr_t>(c);
+        authed_ = auth_token_.empty();
         need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
@@ -402,6 +411,12 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
             start = nl + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
+            if (line.rfind("AUTH|", 0) == 0) {
+                if (ea_auth_matches(auth_token_, line)) { authed_ = true; }
+                else { close_socket(client_fd_); client_fd_ = -1; acc_.clear(); }
+                continue;
+            }
+            if (!authed_) continue;
             if (line.rfind("AUDIT|", 0) == 0) {
                 // ground truth from the terminal: its real open positions —
                 // settles any engine-books vs MT5 discrepancy immediately

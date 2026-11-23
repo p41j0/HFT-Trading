@@ -72,7 +72,8 @@ public:
     // symbol-name list must outlive the server.
     MetricsServer(MetricsSnap& snap, const std::string& host,
                   std::uint16_t port, const std::string* symbol_names,
-                  std::size_t symbol_count);
+                  std::size_t symbol_count,
+                  const std::string& bearer_token = "");
     ~MetricsServer();
 
     // Prometheus text exposition body (public for unit tests).
@@ -83,6 +84,7 @@ private:
     MetricsSnap& snap_;
     std::string  host_;
     std::uint16_t port_;
+    std::string  token_;
     std::string  symbols_[kMaxMetricSymbols];
     std::size_t  symbol_count_ = 0;
     std::thread  thread_;
