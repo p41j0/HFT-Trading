@@ -271,4 +271,108 @@ private:
     std::optional<Signal> pending_;
 };
 
+// Lead-lag: trade the slow venue only when the fast venue's lead over it has
+// PERSISTED for N consecutive slow prints (filters one-tick noise of momentum).
+class LeadLagStrategy final : public IStrategy {
+public:
+    LeadLagStrategy(std::uint32_t fast_venue, std::uint32_t slow_venue,
+                    const char* symbol, std::int64_t point_px,
+                    std::int64_t min_gap_points, std::int64_t max_spread_points,
+                    Lots lot_micro, int confirm_ticks = 3);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    double dev_metric() const override { return last_gap_points_; }
+    const char* symbol_name() const override { return symbol_; }
+private:
+    void evaluate();
+    std::uint32_t fast_venue_, slow_venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_, min_gap_points_, max_spread_points_;
+    Lots          lot_micro_;
+    int           confirm_;
+    int           run_ = 0;
+    int           run_dir_ = 0;
+    bool          have_fast_ = false, have_slow_ = false;
+    TickData      fast_{}, slow_{};
+    double        last_gap_points_ = 0.0;
+    std::optional<Signal> pending_;
+};
+
+// Range fade: fade a move beyond the rolling high/low band (counter-trend)
+// instead of chasing the breakout; one entry per range reset.
+class RangeFadeStrategy final : public IStrategy {
+public:
+    RangeFadeStrategy(std::uint32_t venue, const char* symbol,
+                      std::int64_t point_px, std::int64_t band_points,
+                      std::int64_t max_spread_points, Lots lot_micro,
+                      std::size_t window = 24);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    double dev_metric() const override { return last_fade_points_; }
+    const char* symbol_name() const override { return symbol_; }
+
+private:
+    std::uint32_t venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  band_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    std::size_t   window_;
+    std::vector<Px> ring_;
+    double        last_fade_points_ = 0.0;
+    std::optional<Signal> pending_;
+};
+
+// Microprice reversion: when the depth microprice deviates from the plain mid
+// (imbalance stretched), trade back toward the mid. Uses the L2 fields
+// produced by the FIX depth path (#7); silent when depth is absent.
+class MicropriceReversionStrategy final : public IStrategy {
+public:
+    MicropriceReversionStrategy(std::uint32_t venue, const char* symbol,
+                                std::int64_t point_px,
+                                std::int64_t min_div_points,
+                                std::int64_t max_spread_points,
+                                Lots lot_micro);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    double dev_metric() const override { return last_div_points_; }
+    const char* symbol_name() const override { return symbol_; }
+
+private:
+    std::uint32_t venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  min_div_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    double        last_div_points_ = 0.0;
+    std::optional<Signal> pending_;
+};
+
+// VWAP reversion: trades back to the size-weighted session running VWAP when
+// the price stretches `band_points` away from it.
+class VwapReversionStrategy final : public IStrategy {
+public:
+    VwapReversionStrategy(std::uint32_t venue, const char* symbol,
+                          std::int64_t point_px, std::int64_t band_points,
+                          std::int64_t max_spread_points, Lots lot_micro);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    double dev_metric() const override { return last_band_points_; }
+    const char* symbol_name() const override { return symbol_; }
+
+private:
+    std::uint32_t venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  band_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    double        pv_ = 0.0;
+    double        vol_ = 0.0;
+    double        last_band_points_ = 0.0;
+    std::optional<Signal> pending_;
+};
+
 } // namespace hft

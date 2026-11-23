@@ -353,6 +353,45 @@ int main(int argc, char** argv) {
                             static_cast<long long>(win_i),
                             lots_to_string(lot_i).c_str(),
                             static_cast<long long>(e->exit_dev));
+            } else if (stype == "leadlag") {
+                e->strat = std::make_unique<LeadLagStrategy>(
+                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
+                    gap_i, spread_i, lot_i,
+                    static_cast<int>(lookup_num(cfg.raw, pf + "confirm_ticks", 3)));
+                std::printf("strategy [%s] leadlag fast=v%u slow=v%u gap=%lld confirm=%.0f\n",
+                            e->name.c_str(), cfg.fast_venue_id, cfg.slow_venue_id,
+                            static_cast<long long>(gap_i),
+                            lookup_num(cfg.raw, pf + "confirm_ticks", 3));
+            } else if (stype == "rangefade") {
+                e->strat = std::make_unique<RangeFadeStrategy>(
+                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    static_cast<std::int64_t>(std::llround(
+                        lookup_num(cfg.raw, pf + "band_points", gap_i * 2))),
+                    spread_i, lot_i,
+                    static_cast<std::size_t>(std::llround(
+                        lookup_num(cfg.raw, pf + "window", 24))));
+                std::printf("strategy [%s] rangefade band=%.1f win=%.0f\n",
+                            e->name.c_str(),
+                            lookup_num(cfg.raw, pf + "band_points", gap_i * 2),
+                            lookup_num(cfg.raw, pf + "window", 24));
+            } else if (stype == "microrev") {
+                e->strat = std::make_unique<MicropriceReversionStrategy>(
+                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    static_cast<std::int64_t>(std::llround(
+                        lookup_num(cfg.raw, pf + "min_div_points", gap_i))),
+                    spread_i, lot_i);
+                std::printf("strategy [%s] microrev min_div=%.1f\n",
+                            e->name.c_str(),
+                            lookup_num(cfg.raw, pf + "min_div_points", gap_i));
+            } else if (stype == "vwaprev") {
+                e->strat = std::make_unique<VwapReversionStrategy>(
+                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    static_cast<std::int64_t>(std::llround(
+                        lookup_num(cfg.raw, pf + "band_points", gap_i * 2))),
+                    spread_i, lot_i);
+                std::printf("strategy [%s] vwaprev band=%.1f\n",
+                            e->name.c_str(),
+                            lookup_num(cfg.raw, pf + "band_points", gap_i * 2));
             } else if (stype == "imbalance") {
                 e->strat = std::make_unique<ImbalanceScalperStrategy>(
                     cfg.slow_venue_id, nm.c_str(), point_px,

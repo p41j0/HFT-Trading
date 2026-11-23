@@ -58,9 +58,19 @@ uses priority tiers with round-robin fairness.
     new gap event stacks another hedge pair up to `max_open_positions`.
   - Exit: `combined_gap` — both legs closed when the gap narrows to
     `combined_target_points`; no loss-side pair stop (hedge is held).
-- **MLAlpha**: linear scorer (weights hot-loaded JSON) over real-time
+- **MLAlpha**: linear scorer (weights hot-loaded JSON or ONNX) over real-time
   features; online learner consumes PnL feedback; A/B auto-promotion;
   periodic model checkpoints.
+- **Breakout / Imbalance / Lead-lag / Range-fade / Microprice-reversion /
+  VWAP-reversion**: single-venue alpha families. Breakout trades range
+  expansion; imbalance takes the heavy side of the depth; lead-lag requires
+  the fast venue's lead to persist N slow prints; range-fade and the
+  microprice/VWAP reversion families trade stretched price back to the
+  reference. All share the spread cap and the exact Px/Lots core.
+
+**Execution algos**: `algo_execution: twap|vwap` splits an entry above
+`algo_min_qty_micro` into child market orders (`algo_slices`,
+`algo_interval_ms`); each child is watchdog-armed and keeper-registered.
 
 ## 4. Execution venues
 

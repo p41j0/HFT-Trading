@@ -714,6 +714,87 @@ int main() {
         CHECK(stub.poll(tb) == 0);
     }
 
+    // #6: lead-lag requires a confirmed run on the slow venue.
+    {
+        LeadLagStrategy ll(1, 2, "EURUSD", 1000, 3, 20, 1, 3);
+        TickData f{};
+        f.venue_id = 1; f.bid = 108455000; f.ask = 108455500;
+        TickData s = f; s.venue_id = 2;
+        s.bid -= 10000; // slow venue lags 10 points behind
+        s.ask -= 10000;
+        for (int i = 0; i < 2; ++i) { ll.on_tick(f); ll.on_tick(s); }
+        CHECK(!ll.poll_signal().has_value()); // only 1 slow print
+        for (int i = 0; i < 4; ++i) { ll.on_tick(f); ll.on_tick(s); }
+        auto sig = ll.poll_signal();
+        CHECK(sig.has_value() && sig->side == Side::Buy && sig->venue_id == 2);
+    }
+
+    // #6: range fade sells a stretch above the band, buys below it.
+    {
+        RangeFadeStrategy rf(2, "EURUSD", 1000, 10, 50, 1, 16);
+        TickData t{};
+        t.venue_id = 2;
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        for (int i = 0; i < 10; ++i) {
+            t.bid = 108455000 + (i % 2) * 1000;
+            t.ask = t.bid + 2000;
+            rf.on_tick(t);
+        }
+        CHECK(!rf.poll_signal().has_value());
+        t.bid = 108455000 + 30000; // +30 pts above the range high
+        t.ask = t.bid + 2000;
+        rf.on_tick(t);
+        auto s = rf.poll_signal();
+        CHECK(s.has_value() && s->side == Side::Sell);
+        CHECK(rf.dev_metric() > 5.0);
+    }
+
+    // #6: microprice reversion needs depth (silent without it) and fades
+    // a stretched microprice.
+    {
+        MicropriceReversionStrategy mr(2, "EURUSD", 1000, 3, 50, 1);
+        TickData t{};
+        t.venue_id = 2;
+        t.bid = 108455000; t.ask = 108456000;
+        mr.on_tick(t); // micro_price == 0 -> silent
+        CHECK(!mr.poll_signal().has_value());
+        t.micro_price = 108455000 + 10000; // +10 pts vs mid
+        mr.on_tick(t);
+        auto s = mr.poll_signal();
+        CHECK(s.has_value() && s->side == Side::Sell);
+        CHECK(mr.dev_metric() > 9.0);
+        t.micro_price = 108455000 - 10000;
+        mr.on_tick(t);
+        auto s2 = mr.poll_signal();
+        CHECK(s2.has_value() && s2->side == Side::Buy);
+    }
+
+    // #6: ten strategy families scheduled concurrently on one symbol.
+    {
+        StrategyScheduler sch;
+        MomentumArbitrageStrategy fam0(1, 2, "EURUSD", 1000, 20, 50, 1);
+        MeanReversionStrategy    fam1(2, "EURUSD", 1000, 20, 1, 16);
+        TwoLegSpreadStrategy     fam2(2, 3, "EURUSD", 1000, 20, 50, 1);
+        BreakoutStrategy         fam3(2, "EURUSD", 1000, 20, 50, 1, 16);
+        ImbalanceScalperStrategy fam4(2, "EURUSD", 1000, 0.6, 50, 1);
+        LeadLagStrategy          fam5(1, 2, "EURUSD", 1000, 20, 50, 1, 3);
+        RangeFadeStrategy        fam6(2, "EURUSD", 1000, 20, 50, 1, 16);
+        MicropriceReversionStrategy fam7(2, "EURUSD", 1000, 20, 50, 1);
+        VwapReversionStrategy    fam8(2, "EURUSD", 1000, 20, 50, 1);
+        MlAlphaStrategy          fam9(2, "EURUSD", 1000, MlModel{}, 1, 16);
+        IStrategy* all[] = {&fam0, &fam1, &fam2, &fam3, &fam4,
+                            &fam5, &fam6, &fam7, &fam8, &fam9};
+        for (int i = 0; i < 10; ++i) sch.add("EURUSD", all[i], i % 3);
+        TickData t{};
+        t.venue_id = 2;
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        t.bid = 108455000; t.ask = 108455500;
+        CHECK(sch.route_all(t).size() == 10);
+        int visited = 0;
+        sch.for_each_engine([&](IStrategy& st) { (void)st; ++visited; });
+        CHECK(visited == 10);
+    }
+
     if (failures == 0) {
         std::printf("ALL ROADMAP TESTS PASSED\n");
         return 0;
