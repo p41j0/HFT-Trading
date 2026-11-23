@@ -27,6 +27,7 @@
 #include "hft/risk_metrics.hpp"
 #include "hft/sor.hpp"
 #include "hft/account_fanout.hpp"
+#include "hft/compliance.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -686,6 +687,10 @@ int main(int argc, char** argv) {
     const bool rec_active = (cfg.order_venue == "ea");
     hft::PositionJournal journal(rec_active ? "state/positions.journal" : "");
     hft::OrderJournal ojournal(rec_active ? cfg.journal_orders_path : "");
+    hft::ComplianceLog clog(rec_active ? cfg.compliance_path : "");
+    clog.prune_older_than(cfg.compliance_retention_days);
+    hft::Surveillance surv(hft::Surveillance::Config{});
+    hft::ClockGuard clock_guard;
     hft::OrderReaper reaper;
     reaper.order_timeout_ns = 5000000000LL;
     reaper.probe_grace_ns   = 3000000000LL;
@@ -923,6 +928,28 @@ int main(int argc, char** argv) {
             order_ref[id] = o.limit_price;
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
+            {
+                hft::ComplianceEvent ce{};
+                ce.ts_ns = now_ns();
+                ce.kind = 1;
+                ce.order_id = id;
+                ce.engine = e->name;
+                ce.symbol = o.symbol;
+                ce.side = o.side;
+                ce.qty = o.qty;
+                ce.price = o.limit_price;
+                ce.venue = o.venue_id;
+                ce.status = o.position_id != 0 ? "SENT_CLOSE" : "SENT_ENTRY";
+                clog.append(ce);
+                const std::string alert = surv.on_order(ce.ts_ns, ce.symbol,
+                                                        ce.side, ce.venue);
+                if (!alert.empty()) {
+                    std::printf("ALERT  %s\n", alert.c_str());
+                    ce.kind = 4;
+                    ce.status = alert;
+                    clog.append(ce);
+                }
+            }
         }
         return id;
     };
@@ -1108,6 +1135,30 @@ int main(int argc, char** argv) {
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
+                {
+                    hft::ComplianceEvent ce{};
+                    ce.ts_ns = now_ns();
+                    ce.kind = 2;
+                    ce.order_id = rep->client_order_id;
+                    ce.engine = eng->name;
+                    ce.symbol = eng->symbol;
+                    ce.side = rep->avg_price > 0 ? eng->keeper.side() : Side::Buy;
+                    ce.qty = rep->filled_qty;
+                    ce.price = rep->avg_price;
+                    const auto cv = order_venue_of.find(rep->client_order_id);
+                    ce.venue = cv != order_venue_of.end() ? cv->second : eng->trade_venue;
+                    ce.status = rep->status;
+                    ce.ticket = rep->position_id;
+                    ce.latency_ns = rep->latency_ns;
+                    clog.append(ce);
+                    const std::string alert2 = surv.on_report(ce.ts_ns, ce.status);
+                    if (!alert2.empty()) {
+                        std::printf("ALERT  %s\n", alert2.c_str());
+                        ce.kind = 4;
+                        ce.status = alert2;
+                        clog.append(ce);
+                    }
+                }
                 {
                     const auto voit = order_venue_of.find(rep->client_order_id);
                     if (voit != order_venue_of.end()) {
@@ -1385,6 +1436,14 @@ int main(int argc, char** argv) {
                     unrealized += e->keeper.unrealized_pnl(e->last_trade_px);
                 }
                 dd_guard.update(eq + unrealized);
+                if (cfg.max_clock_offset_ms > 0.0 &&
+                    clock_guard.breached(cfg.max_clock_offset_ms)) {
+                    static Nanos last_clock_warn = 0;
+                    if (rn - last_clock_warn > 60000000000LL) {
+                        last_clock_warn = rn;
+                        std::printf("CLOCK  offset-ms=%.1f limit=%.1f | ", clock_guard.median_offset_ms(), cfg.max_clock_offset_ms);
+                    }
+                }
                 metrics_snap.unrealized_cents.store(
                     static_cast<std::int64_t>(std::llround(unrealized * 100.0)),
                     std::memory_order_relaxed);
@@ -1395,6 +1454,7 @@ int main(int argc, char** argv) {
 
         last_tick_ns[tick.venue_id] = now_ns();
         if (tick.exchange_ts_ns != 0) {
+            clock_guard.sample(tick.exchange_ts_ns, tick.receive_ts_ns);
             const Nanos age = tick.receive_ts_ns - tick.exchange_ts_ns;
             if (age > 0) {
                 lat_sum += age;

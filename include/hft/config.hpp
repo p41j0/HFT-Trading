@@ -147,6 +147,10 @@ struct AppConfig {
     // Multi-account fan-out (#11): follower EA ports + lot multipliers (CSV)
     std::string fanout_ea_ports;
     std::string fanout_multipliers;
+    // Compliance (#16): hash-chained audit CSV + retention + clock guard
+    std::string compliance_path = "state/compliance/orders.csv";
+    int         compliance_retention_days = 0; // 0 = keep forever
+    double      max_clock_offset_ms = 0.0;     // 0 = clock guard off
 };
 
 AppConfig load_app_config(const std::string& path);

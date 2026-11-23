@@ -8,6 +8,8 @@
 #include "hft/algo_executor.hpp"
 #include "hft/sor.hpp"
 #include "hft/account_fanout.hpp"
+#include "hft/compliance.hpp"
+#include <fstream>
 #include <deque>
 #include "hft/risk_metrics.hpp"
 #include "hft/position.hpp"
@@ -521,6 +523,70 @@ int main() {
         CHECK(follower.reqs.size() == 2);
         CHECK(follower.reqs[1].position_id == 100001); // follower's own ticket
         CHECK(follower.reqs[1].qty == 2);
+    }
+
+    // Compliance hash chain: append, verify, tamper detection.
+    {
+        const std::string dir = "test_tmp_comp";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string path = dir + "/orders.csv";
+        ComplianceLog log(path);
+        ComplianceEvent e{};
+        e.ts_ns = 1000;
+        e.kind = 1;
+        e.order_id = 7;
+        e.engine = "EURUSD/A";
+        e.symbol = "EURUSD";
+        e.side = Side::Buy;
+        e.qty = 1;
+        e.price = 108450000;
+        e.venue = 2;
+        e.status = "SENT_ENTRY";
+        CHECK(log.append(e));
+        e.kind = 2;
+        e.status = "FILLED";
+        e.ticket = 555;
+        e.latency_ns = 1000000;
+        CHECK(log.append(e));
+        CHECK(log.lines() == 2);
+        CHECK(log.verify());
+
+        // tamper one character in the first data row
+        {
+            std::ifstream in(path);
+            std::string text((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+            const std::size_t p = text.find("EURUSD");
+            if (p != std::string::npos) text[p + 5] = 'X';
+            std::ofstream out(path, std::ios::trunc);
+            out << text;
+        }
+        CHECK(!log.verify());
+        std::filesystem::remove_all(dir);
+    }
+
+    // Compliance surveillance: self-cross, reject spike, OTR, clock guard.
+    {
+        Surveillance s(Surveillance::Config{});
+        CHECK(s.on_order(1000000000LL, "EURUSD", Side::Buy, 2).empty());
+        CHECK(!s.on_order(1100000000LL, "EURUSD", Side::Sell, 2).empty());
+
+        Surveillance s2(Surveillance::Config{});
+        std::string last;
+        for (int i = 0; i < 10; ++i) last = s2.on_report(1, "REJECTED");
+        CHECK(!last.empty());
+
+        Surveillance s3(Surveillance::Config{});
+        for (int i = 0; i < 10; ++i) s3.on_order(1, "EURUSD", Side::Buy, 2);
+        s3.on_report(2, "FILLED");
+        CHECK(!s3.on_order(3, "EURUSD", Side::Buy, 2).empty());
+
+        ClockGuard cg;
+        for (int i = 0; i < 20; ++i) cg.sample(1000000000LL, 1005000000LL);
+        CHECK(std::fabs(cg.median_offset_ms() - 5.0) < 1e-9);
+        CHECK(cg.breached(4.0));
+        CHECK(!cg.breached(6.0));
     }
 
     if (failures == 0) {

@@ -161,6 +161,10 @@ AppConfig load_app_config(const std::string& path) {
     cfg.extra_feed_ports = get_str(s, "extra_feed_ports", cfg.extra_feed_ports);
     cfg.fanout_ea_ports = get_str(s, "fanout_ea_ports", cfg.fanout_ea_ports);
     cfg.fanout_multipliers = get_str(s, "fanout_multipliers", cfg.fanout_multipliers);
+    cfg.compliance_path = get_str(s, "compliance_path", cfg.compliance_path);
+    cfg.compliance_retention_days = get_int(s, "compliance_retention_days",
+                                           cfg.compliance_retention_days);
+    cfg.max_clock_offset_ms = get_num(s, "max_clock_offset_ms", cfg.max_clock_offset_ms);
     cfg.strategy           = get_str(s, "strategy", cfg.strategy);
     cfg.symbols            = get_str(s, "symbols", cfg.symbols);
     cfg.persist_encrypt = get_int(s, "persist_encrypt",
