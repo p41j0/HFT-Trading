@@ -162,6 +162,17 @@ std::string dpapi_unprotect(const std::string& stored) {
 #endif
 }
 
+bool connections_store_exists() {
+#ifdef _WIN32
+    const std::string path = local_appdata_path();
+    if (path.empty()) return false;
+    std::ifstream f(path);
+    return static_cast<bool>(f);
+#else
+    return false;
+#endif
+}
+
 Connections load_connections() {
     Connections c;
 #ifdef _WIN32

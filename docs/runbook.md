@@ -177,7 +177,8 @@ tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
 
 ## 11. Current limitations (see README roadmap)
 
-- No CI yet; build/test manual (commands above).
+- CI runs on GitHub Actions (.github/workflows/ci.yml): Windows MSVC + Linux,
+  ASan/UBSan, coverage gate, lost-REPORT chaos scenario, FIX fuzz smoke.
 - Tick archive can be encrypted (`"persist_encrypt": true`, key at
   `state/ticks.key` DPAPI-wrapped, format TFWE v2 AES-256-CTR+HMAC).
 - EA bridge TLS is NOT possible with MQL5 sockets (client-only plaintext

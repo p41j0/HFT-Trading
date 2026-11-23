@@ -56,6 +56,11 @@ struct Connections {
 // Load/save %LOCALAPPDATA%\hft-platform\connections.json (flat JSON, passwords
 // DPAPI-wrapped). load() decrypts in place; missing file returns defaults.
 Connections load_connections();
+
+// True when the Connections-window store actually exists. The engine must
+// only let the store override repo config when it was really saved (its
+// built-in defaults must not silently replace config values).
+bool connections_store_exists();
 bool save_connections(const Connections& c);
 
 // DPAPI helpers (exposed for tests)

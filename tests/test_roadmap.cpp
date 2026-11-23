@@ -3,6 +3,8 @@
 #include "hft/ea_executor.hpp"
 #include "hft/recovery.hpp"
 #include "hft/tick_crypto.hpp"
+#include "hft/fix_session.hpp"
+#include "hft/market_data.hpp"
 #include "hft/tick_writer.hpp"
 
 #include <cstdio>
@@ -191,6 +193,33 @@ int main() {
             std::fclose(f);
         }
         std::filesystem::remove_all(dir);
+    }
+
+    // Deterministic hostile-input corpus: parsers must never crash.
+    {
+        FixCodec codec;
+        FixMarketDataParser parser;
+        std::uint32_t lcg = 0x12345678u;
+        std::vector<std::string> frames;
+        for (int i = 0; i < 300; ++i) {
+            lcg = lcg * 1664525u + 1013904223u;
+            const std::size_t len = lcg % 257;
+            std::string s(len, 0);
+            for (std::size_t k = 0; k < len; ++k) {
+                lcg = lcg * 1664525u + 1013904223u;
+                s[k] = static_cast<char>(lcg >> 24);
+            }
+            frames.clear();
+            codec.extract_frames(s.data(), s.size(), frames);
+            for (const auto& f : frames) parser.parse(f.data(), f.size(), 1);
+            ExecutionReport rep{};
+            (void)parse_ea_report(s, rep);
+            TerminalTicket tk{};
+            std::string sym;
+            (void)parse_ea_position(s, tk, sym);
+            if (!s.empty()) (void)parse_px(s.data(), s.size());
+        }
+        CHECK(true);
     }
 
     if (failures == 0) {

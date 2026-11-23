@@ -21,6 +21,18 @@ endif()
 
 # DPDK transport backend is Linux-only and off by default (Phase-2 work).
 option(HFT_ENABLE_DPDK "Enable DPDK transport backend (Linux only)" OFF)
+option(HFT_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang)" OFF)
+option(HFT_COVERAGE "Build with gcov coverage instrumentation (GCC/Clang)" OFF)
+option(HFT_ENABLE_FUZZ "Build libFuzzer targets (Clang)" OFF)
+if(HFT_SANITIZE AND NOT MSVC)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(HFT_COVERAGE AND NOT MSVC)
+    add_compile_options(--coverage -O0 -g)
+    add_link_options(--coverage)
+endif()
+
 if(HFT_ENABLE_DPDK)
     if(NOT UNIX)
         message(FATAL_ERROR "HFT_ENABLE_DPDK requires Linux")
@@ -111,14 +123,21 @@ add_executable(hft_tests tests/test_core.cpp)
 target_link_libraries(hft_tests PRIVATE hft_core)
 
 enable_testing()
-add_test(NAME core COMMAND hft_tests)
+add_test(NAME core COMMAND hft_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(hft_tests_roadmap tests/test_roadmap.cpp)
 target_link_libraries(hft_tests_roadmap PRIVATE hft_core)
-add_test(NAME roadmap COMMAND hft_tests_roadmap)
+add_test(NAME roadmap COMMAND hft_tests_roadmap WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(hft_backtest apps/backtest/main.cpp)
 target_link_libraries(hft_backtest PRIVATE hft_core)
 
 add_executable(hft_bench bench/hft_bench.cpp)
 target_link_libraries(hft_bench PRIVATE hft_core)
+
+if(HFT_ENABLE_FUZZ AND NOT MSVC)
+    add_executable(hft_fuzz_fix fuzz/fuzz_fix.cpp)
+    target_link_libraries(hft_fuzz_fix PRIVATE hft_core)
+    target_compile_options(hft_fuzz_fix PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(hft_fuzz_fix PRIVATE -fsanitize=fuzzer,address,undefined)
+endif()

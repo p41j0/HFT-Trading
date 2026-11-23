@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Tests (core + recovery)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j
+      - name: Tests (core + recovery)
+        run: ctest --test-dir build --output-on-failure
+      - name: Microbenchmarks
+        run: ./build/hft_bench 100000 | tee bench.txt
+
+  sanitize-asan-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build_san -DCMAKE_BUILD_TYPE=Debug -DHFT_SANITIZE=ON
+      - name: Build
+        run: cmake --build build_san -j
+      - name: Tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build_san --output-on-failure
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gcovr
+        run: sudo apt-get update && sudo apt-get install -y gcovr
+      - name: Configure with coverage
+        run: cmake -S . -B build_cov -DCMAKE_BUILD_TYPE=Debug -DHFT_COVERAGE=ON
+      - name: Build
+        run: cmake --build build_cov -j
+      - name: Tests
+        run: ctest --test-dir build_cov --output-on-failure
+      - name: Coverage gate (baseline floor, raise toward 95%)
+        run: |
+          gcovr --json-summary build_cov/coverage.json -r . \
+            --exclude 'third_party/' --exclude 'tests/' --exclude 'build_cov/'
+          python3 tools/coverage_gate.py build_cov/coverage.json --min 30
+
+  chaos-ea:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j
+      - name: Lost-REPORT chaos scenario (watchdog probe + no-fill)
+        run: python3 tools/chaos_test.py --engine build/hft_mvp --config config/chaos_replay.json
+
+  fuzz-fix-parser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Configure fuzz build
+        env:
+          CXX: clang++
+        run: cmake -S . -B build_fuzz -DCMAKE_CXX_COMPILER=clang++ -DHFT_ENABLE_FUZZ=ON
+      - name: Build fuzz target
+        run: cmake --build build_fuzz --target hft_fuzz_fix -j
+      - name: Fuzz (30 s smoke)
+        run: ./build_fuzz/hft_fuzz_fix -max_total_time=30 -rss_limit_mb=2048 fuzz/corpus

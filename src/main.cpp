@@ -188,7 +188,8 @@ int main(int argc, char** argv) {
     // never from the repo config directory.
     {
         const Connections conns = load_connections();
-        if (conns.cfix.host.empty() == false) {
+        const bool store = connections_store_exists();
+        if (store && conns.cfix.host.empty() == false) {
             cfg.cfix_host           = conns.cfix.host;
             cfg.cfix_quote_port     = static_cast<std::uint16_t>(
                 conns.cfix.use_ssl ? conns.cfix.port_ssl : conns.cfix.port_plain);
@@ -197,9 +198,9 @@ int main(int argc, char** argv) {
             cfg.cfix_target_comp_id = conns.cfix.target_comp_id;
         }
         cfg.cfix_password = conns.cfix.password; // may be empty
-        if (conns.mt5.feeder_port != 0) cfg.slow_tcp_port = conns.mt5.feeder_port;
-        if (conns.mt5.executor_port != 0) cfg.ea_port = conns.mt5.executor_port;
-        if (conns.hftfeed.host.empty() == false) {
+        if (store && conns.mt5.feeder_port != 0) cfg.slow_tcp_port = conns.mt5.feeder_port;
+        if (store && conns.mt5.executor_port != 0) cfg.ea_port = conns.mt5.executor_port;
+        if (store && conns.hftfeed.host.empty() == false) {
             cfg.hftfeed_host = conns.hftfeed.host;
             cfg.hftfeed_port = static_cast<std::uint16_t>(conns.hftfeed.port);
             if (conns.hftfeed.sender_comp_id.empty() == false)
