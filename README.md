@@ -1,167 +1,159 @@
-# HFT Platform — Phase 1 (MVP)
+# HFT Platform — latency-arbitrage engine + desktop UI
 
-C++20 implementation of **Phase 1 (MVP)** from the strategic plan
-(`/workspace/prompts/westernpips-hft-strategic-plan.md`): the full trading
-loop — *market data -> strategy -> risk -> execution* — wired end-to-end.
+C++20 low-latency trading platform modelled on the Westernpips Private 7
+workflow: **fast FIX feed / broker quotes -> strategy -> risk -> execution**
+across MT5 (EA bridge), cTrader FIX/OpenAPI and a FIX 4.4 fast leg. Includes a
+Dear ImGui desktop observer/control surface (`hft_ui`), crash-recovery
+(OrderReaper + position journal + startup reconciliation), Prometheus metrics
+and a binary tick archive.
 
-**2-leg architecture (live):**
+Live-verified on demo accounts (2026-11-21..23):
 
-- **Fast leg**: hftfeed.com FIX 4.4 Top-of-Book (Level 1) over plain TCP
-  (`FixMarketDataSession`: Logon 35=A with 141=Y reset, subscribe 35=V with
-  264=1 top of book, 35=W snapshots, heartbeats + TestRequest echo).
-- **Slow leg**: MT5 broker quotes fed by the MQL5 EA connector
-  (`connectors/mt5/MqlPriceFeeder.mq5` -> platform `TcpSource`).
-  cTrader Open API is specced in `connectors/ctrader/README.md`.
-- **Offline**: deterministic replay (`data/*.fix`) and UDP modes for CI.
+- **TwoLeg hedge** 2-broker: parallel ORDER_INTENT (both legs fire at once),
+  orphan revert (unhedged leg closed immediately), combined-gap exit,
+  per-leg MaxTP/SL arming, stacking up to `max_open_positions`, AUDIT ground
+  truth (EA reports real position tickets).
+- **OneLeg** momentum via **cFIX (IC Markets FIX API)**: XAUUSD id `41` ->
+  execution on TradeQuo MT5 EA. Full cycles logged:
+  OPEN SELL -> FILLED -> CLOSE (tpsl) -> FILLED -> **realized +$1.67** exact
+  (fixed-point P&L), second cycle +$1.83.
+- **hft_ui**: 5 tabs (Dashboard / Processors / Connections / Orders-Audit /
+  Backtester), live processor cards, engine audit trail, UI->engine command
+  ring (START/STOP, Pause/Resume entries, double-confirm FLATTEN ALL),
+  DPAPI-encrypted connection profiles stored OUTSIDE the repo.
+- **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
+  assume-no-fill), position journal, startup reconciliation gate (adopt /
+  close-unknown / drop-stale). See `docs/runbook.md`.
 
-Strategy defaults mirror the Westernpips Private 7 `main.xml` sample:
-EURUSD, 1LEG momentum arbitrage, MinimumLevel 25 pts, MaxSpread 20 pts,
-Market FOK, lot 0.01, MinOrderTimeSec 120, FixTP 1 / FixSL 7.
+Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
+
+## Architecture & docs
+
+- `docs/architecture.md` — process model, data flow, bridge protocol,
+  execution venues, recovery design, security posture.
+- `docs/runbook.md` — build, startup order, EA attach, tokens, incident
+  playbooks, recovery procedures.
+- `docs/ui.md` — desktop UI layout, tokens, bridge v2, screens.
+- `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 
 ## Layout
 
-    CMakeLists.txt                  build targets: hft_core, hft_mvp, hft_tests
+    CMakeLists.txt                 targets: hft_core, hft_mvp, hft_ui,
+                                   hft_tests, hft_tests_roadmap
     include/hft/
-      types.hpp                     TickData, Side, Nanos (POD hot-path types)
-      market_data.hpp               TickBuffer (SPSC), FixMarketDataParser (flat +
-                                    hftfeed 35=W group), Replay/UDP/TCP sources
-      fix_session.hpp               FixCodec (frame/checksum), FixSessionConfig,
-                                    FixMarketDataSession (hftfeed L1 session)
-      tls_socket.hpp                TlsSocket (pimpl; mbedTLS backend)
-      ctrader_session.hpp           ProtoCodec, framing, CTraderSpotSession
-                                    (spots + market orders, IOrderVenue)
-      fix_order_session.hpp         FixOrderSession: Logon 35=A, NewOrderSingle
-                                    35=D (FOK), ExecutionReport 35=8 (IOrderVenue)
-      strategy.hpp                  Signal, IStrategy, MomentumArbitrageStrategy
-      risk.hpp                      RiskLimits, RiskManager
-      position.hpp                  PositionKeeper: report-driven position truth,
-                                    cumulative (FIX) vs incremental (cTrader)
-      execution.hpp                 OrderRequest, ExecutionReport, IOrderVenue,
-                                    MarketFokGateway (stub)
-      config.hpp                    AppConfig + flat-JSON loader
-    src/                            implementations (one file per component;
-                                    tls_schannel.cpp kept unused for MSVC builds)
-    connectors/mt5/MqlPriceFeeder.mq5  MT5 EA slow-leg price feeder (TCP)
-    connectors/ctrader/README.md       cTrader connector — implemented & verified
-    third_party/mbedtls/            vendored mbedTLS 3.6.2 (+ ca-bundle.crt)
-    config/mvp_config.json          run parameters (mode: replay | udp | hftfeed |
-                                    ctrader | ctrader-demo)
-    config/risk_limits.json         risk manager limits
-    data/*.fix                      sample replay feeds (fast + slow venue)
-    tests/test_core.cpp             dependency-free unit checks (8 suites)
+      types.hpp                    fixed-point Px (1e-8) / Lots (1e-2) + parse
+      market_data.hpp              TickBuffer SPSC, FIX parsers, sources
+      fix_session.hpp              FIX 4.4 market-data session (L1)
+      fix_order_session.hpp        FIX 4.4 order session (35=D/35=8)
+      ctrader_session.hpp          cTrader Open API (TLS, protobuf)
+      ea_executor.hpp              MT5 EA bridge: orders, reports, AUDIT/POS
+      execution.hpp                IOrderVenue + audit virtuals
+      recovery.hpp                 OrderReaper, PositionJournal, reconcile plan
+      strategy.hpp                 momentum, meanrev, signals, macro/gap
+      two_leg_spread / ml_alpha    hedge strategy + linear ML alpha
+      online_learner.hpp           online weights, A/B promotion, checkpoints
+      risk.hpp                     RiskLimits, RiskManager (4 ordered checks)
+      position.hpp                 PositionKeeper (report-driven, exact P&L)
+      scheduler.hpp                per-symbol routing + priority round-robin
+      ui_bridge.hpp                shared-memory snapshot/audit/command rings
+      connections.hpp              DPAPI connection profiles (MT5/cFIX/...)
+      metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp truefx_source.hpp
+    src/                           implementations (one per component)
+    apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
+    connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
+    connectors/ctrader/README.md   cTrader connector notes
+    config/                        run configs + risk_limits.json
+    tests/test_core.cpp            core suite (38)
+    tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
+    tools/                         screenshot, tick scanner, ML trainer
+    third_party/                   imgui, mbedtls (vendored)
 
 ## Build
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
+    ctest --test-dir build --output-on-failure   # both suites
 
-or compile directly (verified with zig 0.17 `zig c++`, works with MinGW gcc):
+Windows: MSVC 2022 (build_release used in the field). Run `hft_ui.exe` from
+`build_release/Release` so the bundled JetBrains Mono font loads. Run tests
+from the REPO ROOT (the ML fixture `models/` is resolved relative to CWD).
 
-    zig c++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
-        src/market_data/*.cpp src/strategy/*.cpp src/risk/*.cpp \
-        src/execution/*.cpp src/config/*.cpp tests/test_core.cpp \
-        -o build/hft_tests.exe -lws2_32
+## Modes (`"mode"` in the config JSON)
 
-## Run
+| mode | fast leg | slow leg / execution |
+|---|---|---|
+| `replay` | deterministic `data/*.fix` | replay fixtures |
+| `udp` | UDP :20001 | UDP :20002 |
+| `dpdk` | `DpdkSource` (Linux, optional) | MT5 EA feeder |
+| `hftfeed` | hftfeed.com FIX 4.4 (pending trial) | MT5 EA feeder |
+| `cfix` | cTrader FIX API quotes (IC Markets) | MT5 EA feeder |
+| `cfix-demo` | replay | live cFIX quotes |
+| `truefx` / `truefx-demo` | TrueFX HTTPS (anonymous=delayed) | MT5 EA / cFIX |
+| `twoleg` | MT5 feeder A | MT5 feeder B + EA executors A/B |
 
-    ./build/hft_tests    # unit checks; exit code 0 = all passed
-    ./build/hft_mvp      # replay mode (run from the project root)
+Execution venues (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`,
+`ctrader`, `ea` (MT5 EA bridge, multi-venue in twoleg mode; loopback only,
+optional `EA_AUTH_TOKEN`).
 
-Modes (`"mode"` in `config/mvp_config.json`):
+## Configuration highlights
 
-- `replay` — deterministic offline run over `data/*.fix` (CI-safe).
-- `hftfeed` — fast leg = hftfeed FIX 4.4 (set `hftfeed_sender_comp_id` +
-  `hftfeed_username` from the portal; password via env `HFTFEED_PASSWORD`,
-  never in config files); slow leg = MT5 EA feeder on `slow_tcp_port`.
-- `cfix` — fast leg = cTrader FIX API quote connection (L1 spot; the
-  arbitrage gap fires REAL orders through the trade connection when
-  `order_venue: "cfixapi"`); slow leg = MT5 EA feeder.
-- `cfix-demo` — fast leg = replay, slow leg = live cFIX quotes: used to
-  verify the live order cycle end-to-end (VERIFIED against
-  `demo.cfixapi.com` IC Markets demo: order 35=D → NEW (721 pos id) →
-  FILLED → TP close → FILLED → realized P&L, all report-driven).
-- `truefx` — fast leg = TrueFX free live feed (HTTPS poll; anonymous =
-  delayed snapshot ~minutes, registered = real-time via env
-  `TRUEFX_PASSWORD`); slow leg = MT5 EA feeder.
-- `truefx-demo` — **fully free independent 2-leg**: fast = TrueFX, slow =
-  live cFIX quotes (both free, no replay).
-- `ctrader` — fast leg = hftfeed, slow leg = cTrader Open API (TLS+protobuf,
-  secrets via env `CTRADER_CLIENT_SECRET` / `CTRADER_ACCESS_TOKEN`).
-- `ctrader-demo` — fast leg = replay, slow leg = cTrader (connector test).
-- `udp` — raw per-venue UDP listeners (ports 20001/20002).
+- Symbols & per-symbol overrides: `"symbols": "XAUUSDs,BTCUSD"` plus keys like
+  `"XAUUSDs.engines": "momentum"`, `".point"`, `".contract_size"`,
+  `".max_spread_points"`.
+- Risk: `config/risk_limits.json` (daily loss, position cap, order rate,
+  min order spacing, max spread) + `max_open_positions`, stale gate
+  `stale_limit_sec`, readiness gate `startup_cooldown_sec`.
+- TwoLeg: `hedge_mirror`, `exit_mode: "combined_gap"`, `combined_target_points`,
+  `leg_tp_points`, `leg_sl_points`.
+- Security: secrets ONLY via env (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`,
+  `TRUEFX_PASSWORD`, `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or the DPAPI
+  store written by the UI Connections tab
+  (`%LOCALAPPDATA%\hft-platform\connections.json`). Nothing secret in configs.
+- Recovery: journal `state/positions.journal` (O/C records), EA AUDIT ticket
+  snapshots, watchdog 5 s REPORT deadline + 3 s probe window.
+- Persistence: `persist_ticks` -> `ticks/TFW1` binary (kdb/ClickHouse
+  importable); metrics `metrics_port` (loopback, optional bearer token).
 
-Observability (`config/mvp_config.json`):
+## Desktop UI (`hft_ui`)
 
-- `"metrics_port": 9095` — Prometheus text exposition at
-  `http://localhost:9095/metrics` (0 = disabled).
-- `"persist_ticks": true` — binary tick log under `ticks/` (config
-  `ticks_dir`); record = 64-byte fixed struct (u64 recv/exch ns, u32 venue,
-  char[12] symbol, i64 Px bid/ask, f64 sizes) + "TFW1" header.
+Dashboard (metrics, per-symbol book, latency chart), Processors (live cards:
+TwoLegHedge quotes/armed/stack, OneLeg fast-slow gap, MLAlpha weights/score;
+START/STOP, Pause/Resume, FLATTEN ALL double-confirm), Connections (MT5,
+cTrader FIX, hftfeed profiles saved via DPAPI), Orders/Audit (engine audit
+ring incl. recovery/watchdog/REVERT lines), Backtester (launch + results).
+The engine never blocks on the UI; a UI crash has zero trading impact.
 
-cTrader FIX API (`cfix*` config keys): password via env `CFIXAPI_PASSWORD`.
-Venue quirks handled: tag 21 rejected (omit), 59 deprecated (omit), tag 38
-in base-currency units (1 lot = 100000), tag 721 PosMaintRptID required to
-close positions on hedged accounts (captured from the fill's ExecutionReport),
-265=1 MDUpdateType required on MarketDataRequest, `35=j` BusinessMessageReject
-and `35=3` SessionReject are logged.
+## Roadmap status (27-item plan)
 
-Order execution — `"order_venue"` in `config/mvp_config.json`:
+| # | Item | Status |
+|---|---|---|
+| 1 | EA order timeout/reaper | DONE — OrderReaper wired (Probe->AssumeNoFill) |
+| 2 | Startup journal + reconcile | DONE — journal + AUDIT adopt/close/drop gate |
+| 3 | AUDIT ticket list | DONE — POS/AUDITEND ticket lines (EA + parser) |
+| 4 | ONNX + feature store + benchmark | TODO |
+| 5 | Smart order router | TODO |
+| 6 | 10+ simultaneous strategies | Partial — scheduler readiness, 4 families |
+| 7 | L2/L3 book, microprice, delta encoding | TODO |
+| 8 | Co-location/VPS | Operational (docs/colocation.md) |
+| 9 | DPDK bare-metal/hugepages/timestamps | Partial — af_packet verified |
+| 10 | UDP multicast | TODO |
+| 11 | Multi-account scheduler | TODO |
+| 12 | State persistence & supervisor | Partial — position journal; no service wrapper |
+| 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | Partial — FOK/IOC market now |
+| 14 | Full risk suite (VaR/DD/credit/slip/TCA) | Partial — 4 checks + spread/stale |
+| 15 | Multi-venue 5+ with scoring | Partial — 2 brokers + cFIX |
+| 16 | MiFID II (best-ex/RTS/audit chain) | TODO |
+| 17 | Security hardening | Partial — loopback EA/metrics + bearer + EA token; tick encryption TODO |
+| 18 | CI/CD | TODO |
+| 19 | Coverage gate + sanitizers | TODO |
+| 20 | Chaos/fault injection | TODO (manual RST/kill tests done) |
+| 21 | FixSim QA simulator | CANCELLED by user |
+| 22 | Latency benchmarks vs KPI | TODO |
+| 23 | Real backtester over `ticks/*.tfx` | TODO (fixture replay only) |
+| 24 | Synthetic tick generator | TODO |
+| 25 | Fuzz FIX parser/parse_px | TODO |
+| 26 | README current | DONE |
+| 27 | Runbook + architecture docs | DONE |
 
-- `stub` (default) — offline synthetic fills, CI-safe.
-- `ctrader` — market orders routed into the authenticated cTrader session
-  (`ProtoOANewOrderReq` 2106; fills arrive as `ProtoOAExecutionEvent` 2126);
-  requires a `ctrader`/`ctrader-demo` mode for the session.
-- `fix` — FIX 4.4 `NewOrderSingle` (35=D, 40=1 Market, 59=4 FOK) with
-  ExecutionReport (35=8) parsing; configure `orderfix_host/port/
-  sender_comp_id/username` + env `FIXORDER_PASSWORD`.
-
-TLS: vendored mbedTLS (see `third_party/`); CA bundle defaults to
-`third_party/ca-bundle.crt` (override via env `HFT_CA_BUNDLE`); run from the
-project root or set the env var.
-
-Expected replay session: the fast venue spikes ~70 pts above the stale slow
-quotes -> OPEN BUY 0.01 on the slow venue -> the slow venue catches up ->
-CLOSE at TP -> later re-entries are REJECTED by MinOrderTimeSec (120 s).
-
-## Mapping to the strategic plan (Phase 1 targets)
-
-| Plan component         | Target                     | Implementation                                     |
-|------------------------|----------------------------|----------------------------------------------------|
-| Market Data Handler v1 | < 500 ns ingest-to-queue   | `TickBuffer` SPSC + `FixMarketDataParser` (L1)     |
-| FIX 4.4 session (fast) | hftfeed Top of Book        | `FixMarketDataSession` (logon/subscribe/heartbeat) |
-| Strategy Engine v1     | momentum/cross-venue arb   | `MomentumArbitrageStrategy` (1LEG, main.xml params) |
-| Risk Manager v1        | P&L / position / rate      | `RiskManager` (4 ordered checks)                   |
-| Execution Engine v1    | FIX gateway, < 5 us RTT    | `IOrderVenue`: stub / `FixOrderSession` (35=D) / cTrader orders (2106) |
-| Position truth         | fills, not sends           | `PositionKeeper`: report-driven, cum/incr fills    |
-| Fixed-point pricing    | exact, deterministic       | `Px` int64 @ 1e-8, `Lots` micro-lots @ 1e-2; wire strings parsed to Px WITHOUT strtod; SpotEvent x1000 exact |
-| Feed hardening         | plan Risk 2 (gaps/stale)   | `FixSeqTracker` (gap -> ResendRequest, dup drop) + per-venue staleness gate (`stale_limit_sec`) + feed-latency stats |
-| **Multi-symbol**       | plan §2 Phase 2            | `symbols` CSV config; per-venue multi subscribe (FIX 146=N repeated 55, TrueFX multi-pair, cTrader repeated symbolId); per-symbol `SymbolEngine{IStrategy, PositionKeeper, RiskManager}`; `StrategyScheduler` routes ticks + priority round-robin drain; per-symbol risk caps; global daily-loss breaker; orders 721 per position |
-| **Strategy Engine v2** | plan §2 Phase 2            | Three strategies: momentum (1LEG arb), meanrev (rolling-mean deviation, exit-at-mean), `MlAlphaStrategy` (linear scorer over real-time features; model hot-loaded from flat JSON, ONNX upgrade path documented); per-symbol selection & overrides via config keys |
-| **Persistence**        | tick log (kdb/CH-importable) | `TickWriter`: binary append-only, header "TFW1" + 64-byte records (recv/exch ns, venue, symbol, Px bid/ask, sizes); dir `ticks/` (config `ticks_dir`), enable `persist_ticks: true` |
-| **Metrics**            | Prometheus pull            | `MetricsServer`: HTTP /metrics (Prometheus text), atomic snapshot (no hot-path locks): ticks/orders/fills/rejects/risk-rejects/stale-gated/feed-latency avg+max + per-symbol net-lots/realized/orders/fills; `metrics_port` (0 = off) |
-| **TrueFX adapter**     | free live FX feed          | `TrueFxSource`: HTTPS (TLS keep-alive, port 443), CSV 9-field big-figure+pip parse (EXACT), dup-snapshot suppression. **Anonymous = delayed snapshot** (~1 update/minutes); register free at truefx.com for real-time (env `TRUEFX_PASSWORD`) |
-| Slow-leg connectors    | MT4/MT5, cTrader           | `TcpSource` + MQL5 EA; cTrader implemented (TLS)   |
-| Kernel bypass          | < 100 ns/packet            | `UdpSource` placeholder -> `DpdkSource` (Linux)    |
-
-## Feed providers: FixSim vs hftfeed (different roles)
-
-- **hftfeed.com** — LIVE low-latency multi-venue tick feed (Equinix LD4
-  London, ~80 us routed-to-sent, FIX 4.4 over plain TCP, 45 symbols,
-  numeric keys EURUSD=1013). Plan ~$300/mo rising to $499 (Nov 2026),
-  $50 24h trial. **This is the production fast leg.**
-- **fixsim.com** — FIX protocol TESTING simulator (web-based, FIX 4.0-5.0
-  SP2): a scripted counterparty that answers logons/orders with fills,
-  partials, rejects on demand. Free sandbox + 7-day trial. **This is a
-  QA/CI tool**, not a feed — ideal to exercise edge cases deterministically
-  (rejects, partials, session rejects) without touching a live venue.
-- We already have a free live test venue: the cTrader FIX API demo
-  (`cfix-demo` mode), which is verified end-to-end.
-
-## Next implementation steps (in order)
-
-1. TrueFX approval -> set env `TRUEFX_USER`/`TRUEFX_PASSWORD` -> real-time
-   independent fast leg in `truefx-demo`/`truefx` modes (adapter ready).
-2. Strategy Engine expansion (plan §2 Phase 2): per-symbol parameter sets,
-   additional strategies (mean reversion / market making), ML alpha (ONNX).
-3. `DpdkSource` backend (Linux, DPDK 23.11, hugepages, NUMA pinning) plus
-   hardware timestamping (Solarflare / Mellanox).
+Tracks keep commits local until each stage completes; push policy is
+user-controlled.

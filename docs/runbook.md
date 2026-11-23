@@ -1,0 +1,184 @@
+# Runbook — hft-platform operations
+
+Operational procedures for the Windows deployment: build, start order, EA
+attachment, tokens, incident playbooks and crash recovery. Commands assume
+`C:\workspace\hft-platform` and the MSVC build directory
+`build_release\Release`.
+
+## 1. Prerequisites
+
+- MT5 terminals logged in manually (TradeQuo `TradeQuo-Demo`, IC Markets
+  `ICMarketsSC-Demo`) — MT5 credentials are never stored by the engine.
+- Both terminals: **Algo Trading ON** and `127.0.0.1` whitelisted
+  (Tools → Options → Expert Advisors → add `127.0.0.1`).
+- EAs compiled in MetaEditor and attached:
+  - `MqlPriceFeeder.mq5` on the traded chart (symbol must be EXACTLY what the
+    engine config uses, e.g. `XAUUSDs` on TradeQuo — note the broker suffix).
+  - `MqlTradeExecutor.mq5` on the same chart (same symbol; it uses
+    `InpSymbolOverride` only if you intentionally trade a different symbol).
+- Secrets via environment (never in repo configs):
+
+| Env var | Used by |
+|---|---|
+| `CFIXAPI_PASSWORD` | cFIX quote/trade sessions (IC Markets FIX API) |
+| `HFTFEED_PASSWORD` | hftfeed fast leg (trial pending) |
+| `TRUEFX_PASSWORD` | TrueFX registered feed |
+| `CTRADER_CLIENT_SECRET` / `CTRADER_ACCESS_TOKEN` | cTrader OpenAPI |
+| `EA_AUTH_TOKEN` | EA bridge enforcement (`AUTH|token`); empty = off |
+| `METRICS_TOKEN` | Prometheus bearer token; empty = open (loopback only) |
+
+- Optional alternative to env: the UI **Connections** tab writes
+  `%LOCALAPPDATA%\hft-platform\connections.json` with DPAPI-encrypted
+  passwords; the engine consumes it at startup.
+
+## 2. Build & test
+
+```bat
+cd /d C:\workspace\hft-platform
+cmake -S . -B build_release -G "Visual Studio 17 2022" -A x64
+cmake --build build_release --config Release
+build_release\Release\hft_tests.exe          rem run from REPO ROOT (models/)
+build_release\Release\hft_tests_roadmap.exe  rem recovery suite
+```
+
+## 3. Startup order (STRICT)
+
+1. Open both MT5 terminals; verify EAs show "CONNECTED" in their Experts log
+   (they retry every second; they need the engine listener, so order 2 first
+   is also fine — the EAs self-heal).
+2. Start the engine from `build_release\Release` (relative font/assets and
+   `ticks/` paths depend on CWD):
+
+```bat
+cd /d C:\workspace\hft-platform\build_release\Release
+set CFIXAPI_PASSWORD=****
+set EA_AUTH_TOKEN=****        rem optional; must match EA input InpAuthToken
+set METRICS_TOKEN=****        rem optional
+hft_mvp.exe ..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+```
+
+3. Start the UI AFTER the engine (it attaches to existing shared memory):
+
+```bat
+hft_ui.exe
+```
+
+4. Verify:
+   - Engine log: `SYSTEM ready — cooldown Ns` then `SYSTEM entries ENABLED`.
+   - UI title pill: **ENGINE LIVE**; Dashboard ticks increase.
+   - If the journal had open tickets: `RECOVERY ...` lines appear and entries
+     stay gated until `RECOVERY done` (see §6).
+   - `ea audit :21003 <SYM>|<count>|<net>` appears periodically — this is the
+     terminal ground truth used for reconciliation.
+
+Example configs: `config/oneleg_xauusd.json` (cFIX fast + TradeQuo MT5 slow),
+`config/twoleg_live.json` (two MT5 brokers, hedge pairs).
+
+## 4. EA ports & symbols
+
+| Terminal | EA | Port | Config key |
+|---|---|---|---|
+| TradeQuo (broker A / slow leg) | MqlPriceFeeder | 20003 | `slow_tcp_port` |
+| TradeQuo | MqlTradeExecutor | 21003 | `ea_port` |
+| IC Markets (broker B / twoleg) | MqlPriceFeeder | 20004 | `legb_tcp_port` |
+| IC Markets | MqlTradeExecutor | 21004 | `ea_port_b` |
+
+- Feeder sends the CHART symbol name. TradeQuo gold is `XAUUSDs`; use the
+  exact name in `"symbols"` (or map it with `"symbol_map": "FROM=TO"`).
+- One feeder + one executor per terminal; a second EA on the same port is
+  rejected loudly (`SECOND EA rejected`).
+
+## 5. Daily operation (UI)
+
+- **STOP <engine>** — stop new entries for that engine; exits continue.
+  **START** resumes. Every command is echoed in the Audit tab.
+- **Pause entries / Resume entries** — global entry gate.
+- **FLATTEN ALL** — red button, double-confirm (first click arms, second
+  sends); closes EVERY open ticket at both brokers via close-by-position.
+- Watch the audit kinds: `OPEN`, `MIRROR`, `FILL`, `CLOSE`, `PAIR`,
+  `REVERT` (orphan protection), `HOLD` (leg MaxTP/SL armed), `SKIP`
+  (max position/cooldown), `REJECT` (risk/venue).
+
+## 6. Crash-recovery playbook (P0)
+
+Log lines and actions:
+
+- `WATCHDOG probe order=<id> <SYM>` — REPORT overdue; engine asked the EA for
+  an AUDIT snapshot. Usually followed by:
+  - `WATCHDOG no-fill order=<id>` — engine assumed the order never filled;
+    the entry gate is released. If the terminal actually filled it, the next
+    AUDIT shows an unknown ticket and the engine closes it.
+  - Or the AUDIT matches a new terminal ticket: the engine treats it as a
+    lost REPORT and closes it (close-unknown) for a timed-out entry.
+- On restart with open positions:
+  - `RECOVERY journal=N open ticket(s)` — entries gated.
+  - `RECOVERY adopt <engine> ticket=<t>` — journal+terminal match; the book
+    (keeper + open_pos) is rebuilt at the reported open price.
+  - `RECOVERY close-unknown t=<t> id=<id>` — terminal ticket the journal does
+    not know (lost REPORT): engine sent a close-by-ticket. Confirm with the
+    terminal journal and the next `ea audit` count drop.
+  - `RECOVERY drop-stale ticket=<t>` — journal ticket absent at the terminal
+    (closed externally): journal record closed, nothing else to do.
+  - `RECOVERY done <SYM> adopt=.. unknown=.. stale=..` — entries enabled.
+- If `RECOVERY` never completes (no AUDIT arrives): check the EA is attached
+  and on the correct port; check `ea executor ... EA client connected` and
+  that EA Authentication (if `EA_AUTH_TOKEN` set) is matched.
+- Manual fallback: in BOTH terminals use **Close All** for the traded symbol,
+  verify `ea audit` shows count 0. Only when flat, you may archive the
+  journal: stop the engine, move `state/positions.journal` aside (the engine
+  will start flat and journal new fills). NEVER delete the journal while
+  positions are open — it is the only record for reconciliation.
+- Known limit: TwoLeg pair state (locked gap) is not restored for adopted
+  legs; per-leg TP/SL still applies. If a recovered hedge is ambiguous,
+  FLATTEN ALL and restart clean.
+
+## 7. Incident table
+
+| Symptom | Meaning / action |
+|---|---|
+| `metrics:` curl 401 | `METRICS_TOKEN` set; send `Authorization: Bearer <token>` |
+| `EA AUTH FAILED - disconnecting` | EA `InpAuthToken` != engine `EA_AUTH_TOKEN`; fix and re-attach |
+| `connect 127.0.0.1:21003 failed (err 5272)` | engine not listening / wrong port; start engine or fix `InpPort` |
+| err 4014 in EA log | `127.0.0.1` not whitelisted in the terminal |
+| `STALE venue data — entries gated` | a required venue has no ticks within `stale_limit_sec`; check feeder/EAs |
+| `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
+| `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
+| `REJECT ... min order spacing` | risk spacing (config `min_order_time_sec` / risk_limits) |
+| AUDIT count != engine book | run recovery: restart the engine (journal + AUDIT reconcile) |
+
+## 8. Metrics & logs
+
+```bat
+curl -H "Authorization: Bearer %METRICS_TOKEN%" http://127.0.0.1:9095/metrics
+curl -H "Authorization: Bearer %METRICS_TOKEN%" http://127.0.0.1:9095/         rem HTML
+```
+
+Engine stdout/log captures live in `logs/` (operator-managed); the UI Audit
+tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
+(TFW1). Scan a file with `python tools/scan_tfx.py <file.tfx>`.
+
+## 9. Shutdown
+
+1. UI: **FLATTEN ALL** if positions are open (double-confirm), or STOP the
+   engines and let exits run.
+2. Verify `ea audit` count 0 in both terminals.
+3. Stop the engine (Ctrl-C / taskkill), then close the UI and terminals.
+4. Keep `state/positions.journal` — it is empty (all closed) or will be
+   reconciled on the next start.
+
+## 10. Secrets hygiene
+
+- Never paste passwords into config files, code, commits or chat logs that
+  are archived. Use env vars or the DPAPI Connections store.
+- The Connections store file may be committed by mistake if copied into the
+  repo; it lives in `%LOCALAPPDATA%` by design — do not copy it into the tree.
+- Rotate `EA_AUTH_TOKEN` / `METRICS_TOKEN` per deployment; they are local
+  loopback guards, not a substitute for TLS on untrusted networks.
+
+## 11. Current limitations (see README roadmap)
+
+- No CI yet; build/test manual (commands above).
+- No tick-log encryption at rest; EA bridge is plaintext loopback.
+- Backtester supports fixture replay only; no `.tfx` research backtester yet.
+- Multi-venue execution limited to configured EA venues (2 in twoleg +
+  cFIX/cTrader paths); SOR/VaR/MiFID tooling are roadmap items.
