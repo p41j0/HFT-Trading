@@ -163,10 +163,10 @@ std::size_t UiReader::drain_audit(UiAuditEvent* out, std::size_t max_events,
     if (hdr_ == nullptr || audit_ == nullptr) return 0;
     const std::uint64_t write_idx = hdr_->audit_write_idx;
     if (first_audit_read_) {
-        // start at the current tail — no historical replay on attach
-        audit_read_idx_ = write_idx;
+        // attach: replay the latest backlog (up to one screen) so a UI
+        // opened after the engine start still shows recent activity
+        audit_read_idx_ = write_idx > max_events ? write_idx - max_events : 0;
         first_audit_read_ = false;
-        return 0;
     }
     std::size_t n = 0;
     std::uint64_t missed_events = 0;

@@ -567,9 +567,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::Spacing();
 
             // ---- TwoLegHedge card (per-type details) ----
+            // card labels follow the snapshot — the engine trades whatever
+            // symbol config selects (BTCUSD, XAUUSD, ...), never assume one
+            char lbl_two[48], lbl_one[48], lbl_ml[48];
+            const auto proc_label = [&](std::int32_t kind, const char* base,
+                                        char* buf, std::size_t n) {
+                if (s.proc_kind == kind && s.proc_symbol[0] != '\0')
+                    std::snprintf(buf, n, "%s (%s)", base, s.proc_symbol);
+                else
+                    std::snprintf(buf, n, "%s", base);
+            };
+            proc_label(2, "TwoLegHedge", lbl_two, sizeof(lbl_two));
+            proc_label(1, "OneLeg momentum", lbl_one, sizeof(lbl_one));
+            proc_label(3, "MLAlpha", lbl_ml, sizeof(lbl_ml));
             if (ImGui::BeginTable("tl", 4, ImGuiTableFlags_Borders |
                                             ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupColumn("TwoLegHedge (BTCUSD)");
+                ImGui::TableSetupColumn(lbl_two);
                 ImGui::TableSetupColumn("state");
                 ImGui::TableSetupColumn("legs");
                 ImGui::TableSetupColumn("gap");
@@ -599,7 +612,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             // ---- OneLeg card (momentum: fast vs slow venue gap) ----
             if (ImGui::BeginTable("ol", 3, ImGuiTableFlags_Borders |
                                              ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupColumn("OneLeg momentum (BTCUSD)");
+                ImGui::TableSetupColumn(lbl_one);
                 ImGui::TableSetupColumn("fast / slow px");
                 ImGui::TableSetupColumn("gap pts");
                 ImGui::TableHeadersRow();
@@ -620,7 +633,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             // ---- MLAlpha card (online learner weights) ----
             if (ImGui::BeginTable("ml", 4, ImGuiTableFlags_Borders |
                                              ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupColumn("MLAlpha (BTCUSD)");
+                ImGui::TableSetupColumn(lbl_ml);
                 ImGui::TableSetupColumn("weights w0..w3 + b");
                 ImGui::TableSetupColumn("score / threshold");
                 ImGui::TableSetupColumn("online updates");
@@ -642,16 +655,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
             // ---- controls: Start/Stop per processor + Flatten All ----
             ImGui::Spacing();
-            const bool twoleg_active = s.proc_kind == 2 && !s.proc_stopped;
-            if (twoleg_active) {
-                if (ImGui::Button("STOP TwoLegHedge", ImVec2(180, 28)))
-                    ui_controls.push_command(hft::UiCmdStrategyStop, s.proc_name);
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Button, kColMuted);
-                if (ImGui::Button("START TwoLegHedge", ImVec2(180, 28)))
-                    ui_controls.push_command(hft::UiCmdStrategyStart, "BTCUSD/A");
-                ImGui::PopStyleColor();
+            const bool proc_present = s.proc_kind != 0;
+            char proc_btn[64];
+            if (proc_present && !s.proc_stopped)
+                std::snprintf(proc_btn, sizeof(proc_btn), "STOP %s", s.proc_name);
+            else if (proc_present)
+                std::snprintf(proc_btn, sizeof(proc_btn), "START %s", s.proc_name);
+            else
+                std::snprintf(proc_btn, sizeof(proc_btn), "no processor");
+            ImGui::BeginDisabled(!proc_present);
+            if (!s.proc_stopped)
+                ImGui::PushStyleColor(ImGuiCol_Button, kColSecondary);
+            if (ImGui::Button(proc_btn, ImVec2(200, 28)) && proc_present) {
+                ui_controls.push_command(
+                    s.proc_stopped ? hft::UiCmdStrategyStart
+                                   : hft::UiCmdStrategyStop,
+                    s.proc_name);
             }
+            if (!s.proc_stopped)
+                ImGui::PopStyleColor();
+            ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::Button(entries_pause_ui ? "Resume entries" : "Pause entries",
                               ImVec2(160, 28)))

@@ -82,7 +82,9 @@ Named mapping `hft_ui_bridge_v2` — one allocation, three zones:
    **the processor card shows the live gap even while flat**.
 2. **Audit ring** — 4096-slot `UiAuditEvent` (ts, kind, engine, text),
    engine overwrites, UI keeps its own read cursor; a lagging UI drops
-   events and surfaces the miss count in the Audit tab.
+   events and surfaces the miss count in the Audit tab. On attach the
+   reader replays the latest backlog (up to one table screen) so a UI
+   opened after the engine still shows recent activity.
 3. **Command ring (UI→engine — the ONLY control path)** — 256-slot
    `UiCommand` (ts, kind, target engine), UI writes, engine drains one
    command per loop iteration. A UI restart resets the write cursor; the
@@ -103,6 +105,8 @@ Commands (`UiCommandKind`): `StrategyStart`, `StrategyStop`, `FlattenAll`,
     STOPPED (UI)).
   - OneLeg (fast-leads momentum): fast/slow price, current gap pts, min gap.
   - MLAlpha: weights w0..w3 + bias, last score / threshold, online updates.
+  Card titles follow the live snapshot engine symbol (`OneLeg momentum (XAUUSDs)`,
+  controls read `STOP XAUUSDs/A`) — no symbol is hardcoded in the UI.
   Controls: **START / STOP** per processor (STOP gates entries — exits keep
   working), **Pause / Resume entries**, **FLATTEN ALL** (red, 2 px border,
   always top-right, double-confirm: first click arms, second click sends).
