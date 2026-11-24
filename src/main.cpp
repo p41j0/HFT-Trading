@@ -625,9 +625,6 @@ int main(int argc, char** argv) {
                     cfg.slow_replay_path.c_str());
     }
 
-    // R-04: EA_SECRET provides HMAC-SHA256 shared secret for EA bridge auth
-    const char* ea_secret_env = std::getenv("EA_SECRET");
-
     MarketFokGateway                 gateway;
     std::unique_ptr<FixOrderSession> fix_venue;
     std::unique_ptr<EaOrderVenue>    ea_venue;
@@ -680,14 +677,12 @@ int main(int argc, char** argv) {
         // connects to its listener and trades on ORDER|... commands.
         // Venue 2 = broker A (:ea_port), venue 3 = broker B (:ea_port_b,
         // created in twoleg mode). Per-venue id spaces avoid collisions.
-        // R-04: EA_SECRET env var provides HMAC-SHA256 shared secret for order auth.
         ea_venue = std::make_unique<EaOrderVenue>(cfg.ea_port,
                                                   symbol_names.empty()
                                                       ? "EURUSD"
                                                       : symbol_names[0],
                                                   1000000,
-                                                  std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "",
-                                                  ea_secret_env ? ea_secret_env : "");
+                                                  std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
         venue    = ea_venue.get();
         ea_venue->set_report_rate_limit(cfg.report_rate_limit_per_sec);
         multi.set_route(cfg.slow_venue_id, venue);
@@ -699,8 +694,7 @@ int main(int argc, char** argv) {
                                                             ? "EURUSD"
                                                             : symbol_names[0],
                                                         2000000,
-                                                        std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "",
-                                                        ea_secret_env ? ea_secret_env : "");
+                                                        std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
             multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
             ea_venue_b->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             std::printf("ea executor B: listening :%u (venue %u)\n",
@@ -720,8 +714,7 @@ int main(int argc, char** argv) {
                 static_cast<std::uint16_t>(port),
                 symbol_names.empty() ? "EURUSD" : symbol_names[0],
                 3000000 + static_cast<std::uint64_t>(i) * 1000000,
-                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "",
-                ea_secret_env ? ea_secret_env : ""));
+                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             multi.set_route(vid, extra_eas.back().get());
             extra_eas.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             if (i < ex_feeds.size()) {
@@ -754,8 +747,7 @@ int main(int argc, char** argv) {
                 static_cast<std::uint16_t>(port),
                 symbol_names.empty() ? "EURUSD" : symbol_names[0],
                 4000000 + static_cast<std::uint64_t>(i) * 1000000,
-                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "",
-                ea_secret_env ? ea_secret_env : ""));
+                std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             fanout_venues.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             const double mult = i < fmults.size() ? std::atof(fmults[i].c_str()) : 1.0;
             fw.push_back({fanout_venues.back().get(), mult > 0 ? mult : 1.0});
