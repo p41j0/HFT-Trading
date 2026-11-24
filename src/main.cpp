@@ -756,6 +756,13 @@ int main(int argc, char** argv) {
     clog.prune_older_than(cfg.compliance_retention_days);
     hft::Surveillance surv(hft::Surveillance::Config{});
     hft::ClockGuard clock_guard;
+    if (rec_active) { // chain marker: order ids restart per process
+        hft::ComplianceEvent ss{};
+        ss.ts_ns = now_ns();
+        ss.kind = 3;
+        ss.status = "SESSION_START";
+        clog.append(ss);
+    }
     hft::OrderReaper reaper;
     reaper.order_timeout_ns = 5000000000LL;
     reaper.probe_grace_ns   = 3000000000LL;
@@ -827,6 +834,7 @@ int main(int argc, char** argv) {
     std::unordered_map<std::uint64_t, SymbolEngine*> order_owner_;
     std::unordered_map<std::uint64_t, bool> resting_orders; // limit/stop live
     std::unordered_map<std::uint64_t, Px>   order_ref;      // signal ref px per id
+    std::unordered_map<std::uint64_t, Side> order_side;     // signal side per id
     hft::DrawdownGuard dd_guard;
     std::unordered_map<std::string, hft::VolatilityFilter> vol_filters;
     std::vector<double> trade_returns;
@@ -841,6 +849,8 @@ int main(int argc, char** argv) {
         std::string engine;
         std::uint32_t venue = 0;
         Px ref = 0;
+        OrderType type = OrderType::Market;
+        Px price = 0;
     };
     std::vector<AlgoPending> algo_queue;
     const hft::AlgoKind algo_kind = cfg.algo_execution == "vwap"
@@ -1008,6 +1018,7 @@ int main(int argc, char** argv) {
                                  o.venue_id, now_ns());
             resting_orders[id] = (o.type != OrderType::Market);
             order_ref[id] = o.limit_price;
+            order_side[id] = o.side;
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
             {
@@ -1158,6 +1169,7 @@ int main(int argc, char** argv) {
                                     e->name.c_str());
                         ui_audit(hft::UiAudit_System, e->name,
                                  "STOP (UI) - exits continue");
+                        algo_queue.clear();
                     }
                     break;
                 }
@@ -1167,12 +1179,14 @@ int main(int argc, char** argv) {
                     for (const auto& e : engines)
                         if (!e->open_pos.empty())
                             close_all_positions(e.get(), "flatten all (UI)");
+                    algo_queue.clear();
                     break;
                 }
                 case hft::UiCmdPauseEntries:
                     entries_paused = true;
                     std::printf("UI    entries PAUSED\n");
                     ui_audit(hft::UiAudit_System, "", "entries PAUSED (UI)");
+                    algo_queue.clear();
                     break;
                 case hft::UiCmdResumeEntries:
                     entries_paused = false;
@@ -1203,17 +1217,22 @@ int main(int argc, char** argv) {
                     resting_orders[rep->client_order_id] = true;
                 }
                 const auto oref = order_ref.find(rep->client_order_id);
+                const auto oside = order_side.find(rep->client_order_id);
+                const Side osd = oside != order_side.end() ? oside->second : eng->keeper.side();
                 if (oref != order_ref.end() && rep->position_id != 0 &&
-                    std::strcmp(rep->status, "FILLED") == 0 && eng->keeper.open()) {
-                    const Px rf = oref->second;
-                    const double pts = eng->keeper.side() == Side::Buy
-                        ? static_cast<double>(rep->avg_price - rf) / static_cast<double>(point_px)
-                        : static_cast<double>(rf - rep->avg_price) / static_cast<double>(point_px);
+                    std::strcmp(rep->status, "FILLED") == 0 &&
+                    rep->avg_price > 0 && oref->second > 0) {
+                    const double pts = osd == Side::Buy
+                        ? static_cast<double>(rep->avg_price - oref->second) /
+                              static_cast<double>(point_px)
+                        : static_cast<double>(oref->second - rep->avg_price) /
+                              static_cast<double>(point_px);
                     metrics_snap.slip_sum_points.fetch_add(
                         static_cast<std::int64_t>(std::llround(pts)), std::memory_order_relaxed);
                     metrics_snap.slip_n.fetch_add(1, std::memory_order_relaxed);
                 }
                 order_ref.erase(rep->client_order_id);
+                order_side.erase(rep->client_order_id);
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
@@ -1224,7 +1243,7 @@ int main(int argc, char** argv) {
                     ce.order_id = rep->client_order_id;
                     ce.engine = eng->name;
                     ce.symbol = eng->symbol;
-                    ce.side = rep->avg_price > 0 ? eng->keeper.side() : Side::Buy;
+                    ce.side = osd;
                     ce.qty = rep->filled_qty;
                     ce.price = rep->avg_price;
                     const auto cv = order_venue_of.find(rep->client_order_id);
@@ -1550,7 +1569,29 @@ int main(int argc, char** argv) {
 
         // startup readiness (per tick): both feeders + executors connected,
         // then a short cooldown before the first entry
+        const bool sys_conn = system_ready();
+        if (sys_conn && ready_since == 0) {
+            ready_since = now_ns();
+            std::printf("SYSTEM  ready — cooldown %ds before entries\n",
+                        cfg.startup_cooldown_sec);
+        }
+        if (!sys_conn) ready_since = 0;
+        const bool entries_enabled =
+            sys_conn && rec_done && ready_since != 0 &&
+            now_ns() - ready_since >=
+                static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
+        if (sys_conn && !ready_announced && entries_enabled) {
+            ready_announced = true;
+            std::printf("SYSTEM  entries ENABLED\n");
+        }
+
         // #13 algo slicing: emit due child orders (one per pass)
+        if (algo_enabled && !algo_queue.empty() &&
+            (!entries_enabled || entries_paused)) {
+            std::printf("ALGO  cancelled %zu pending slice(s) - entries gated\n",
+                        algo_queue.size());
+            algo_queue.clear();
+        }
         if (algo_enabled && !algo_queue.empty()) {
             const Nanos anow = now_ns();
             for (auto qit = algo_queue.begin(); qit != algo_queue.end();) {
@@ -1567,7 +1608,7 @@ int main(int argc, char** argv) {
                 SymbolEngine* aeng = nullptr;
                 for (const auto& e2 : engines)
                     if (e2->name == qit->engine) aeng = e2.get();
-                if (aeng == nullptr) {
+                if (aeng == nullptr || aeng->stopped) {
                     qit = algo_queue.erase(qit);
                     continue;
                 }
@@ -1575,9 +1616,10 @@ int main(int argc, char** argv) {
                 co.venue_id = qit->venue;
                 co.side = qit->side;
                 co.qty = sl.lots;
-                co.limit_price = qit->ref;
-                co.type = OrderType::Market;
-                co.tif = TimeInForce::IOC;
+                co.limit_price = qit->price;
+                co.type = qit->type;
+                co.tif = qit->type == OrderType::Market ? TimeInForce::IOC
+                                                       : TimeInForce::GTC;
                 co.created_ns = anow;
                 std::strncpy(co.symbol, qit->symbol, sizeof(co.symbol) - 1);
                 const auto cid = send_tracked(co, aeng);
@@ -1595,22 +1637,6 @@ int main(int argc, char** argv) {
                 ++qit;
                 break; // one child per loop pass
             }
-        }
-
-        const bool sys_conn = system_ready();
-        if (sys_conn && ready_since == 0) {
-            ready_since = now_ns();
-            std::printf("SYSTEM  ready — cooldown %ds before entries\n",
-                        cfg.startup_cooldown_sec);
-        }
-        if (!sys_conn) ready_since = 0;
-        const bool entries_enabled =
-            sys_conn && rec_done && ready_since != 0 &&
-            now_ns() - ready_since >=
-                static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
-        if (sys_conn && !ready_announced && entries_enabled) {
-            ready_announced = true;
-            std::printf("SYSTEM  entries ENABLED\n");
         }
 
         // P0 order watchdog: REPORT deadline -> AUDIT probe
@@ -1637,13 +1663,32 @@ int main(int argc, char** argv) {
                     oit->second->keeper.on_report(hyp);
                     order_owner_.erase(oit);
                 }
-                hedge_pairs.erase(
-                    std::remove_if(hedge_pairs.begin(), hedge_pairs.end(),
-                                   [](const HedgePair& h) {
-                                       return h.prim_done && h.mir_done &&
-                                              !h.prim_filled && !h.mir_filled;
-                                   }),
-                    hedge_pairs.end());
+                order_ref.erase(ev.order_id);
+                order_side.erase(ev.order_id);
+                resting_orders.erase(ev.order_id);
+                // a hedge leg whose REPORT was lost must still be resolved:
+                // if its sibling filled, close the unhedged leg (orphan revert)
+                for (auto hit = hedge_pairs.begin(); hit != hedge_pairs.end();) {
+                    if (hit->primary_id == ev.order_id) hit->prim_done = true;
+                    if (hit->mirror_id == ev.order_id) hit->mir_done = true;
+                    if (!(hit->prim_done && hit->mir_done)) {
+                        ++hit;
+                        continue;
+                    }
+                    if (hit->prim_filled != hit->mir_filled) {
+                        SymbolEngine* orphan = hit->prim_filled
+                            ? hit->prim_eng : hit->mir_eng;
+                        if (orphan != nullptr && !orphan->open_pos.empty()) {
+                            const auto last = orphan->open_pos.back();
+                            close_one_ticket(orphan, last.first, last.second,
+                                             "watchdog orphan revert");
+                        }
+                        std::printf("REVERT orphan pair id=%llu/%llu\n",
+                                    (unsigned long long)hit->primary_id,
+                                    (unsigned long long)hit->mirror_id);
+                    }
+                    hit = hedge_pairs.erase(hit);
+                }
             }
         }
             if (!rec_done && !rec_asked && system_ready()) {
@@ -1687,10 +1732,19 @@ int main(int argc, char** argv) {
                         std::printf("RECOVERY close-unknown t=%llu id=%llu\n", (unsigned long long)tt.ticket, (unsigned long long)cid);
                     }
                 }
-                for (const auto& r : plan.drop_stale)
-                    journal.append_close(r.symbol, r.ticket, now_ns());
-                rec_done = true;
-                std::printf("RECOVERY done %s adopt=%zu unknown=%zu stale=%zu\n", snap.symbol.c_str(), plan.adopt.size(), plan.close_unknown.size(), plan.drop_stale.size());
+                const bool mapped = rx != nullptr ||
+                    (plan.adopt.empty() && plan.close_unknown.empty());
+                if (!mapped) {
+                    std::printf("RECOVERY cannot map %s venue %u - entries stay gated | ",
+                                snap.symbol.c_str(), snap.venue_id);
+                } else {
+                    for (const auto& r : plan.drop_stale)
+                        journal.append_close(r.symbol, r.ticket, now_ns());
+                    rec_done = true;
+                    std::printf("RECOVERY done %s adopt=%zu unknown=%zu stale=%zu | ",
+                                snap.symbol.c_str(), plan.adopt.size(),
+                                plan.close_unknown.size(), plan.drop_stale.size());
+                }
             }
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
@@ -1926,6 +1980,7 @@ int main(int argc, char** argv) {
                         std::printf("SOR    no fresh quote — skip entry\n");
                         continue;
                     }
+                    std::size_t sor_sent = 0;
                     for (const auto& sl : slices) {
                         OrderRequest so{};
                         so.venue_id = sl.venue_id;
@@ -1937,15 +1992,20 @@ int main(int argc, char** argv) {
                         so.created_ns = now_ns();
                         std::strncpy(so.symbol, sig->symbol, sizeof(so.symbol) - 1);
                         const auto sorid = send_tracked(so, eng);
+                        if (sorid == 0) {
+                            std::printf("SOR venue=%u rejected | ", sl.venue_id);
+                            continue;
+                        }
                         bind_order(sorid, eng);
                         eng->keeper.register_order(sorid, false, so.side, so.qty, so.limit_price);
-                        std::printf("OPEN  SOR [%s] venue=%u %s %s id=%llu\n",
+                        std::printf("OPEN  SOR [%s] venue=%u %s %s id=%llu | ",
                                     eng->name.c_str(), sl.venue_id,
                                     so.side == Side::Buy ? "BUY" : "SELL",
                                     lots_to_string(so.qty).c_str(),
                                     (unsigned long long)sorid);
+                        ++sor_sent;
                     }
-                    sor_routed = true;
+                    sor_routed = sor_sent > 0;
                 }
                 if (sor_routed) continue;
                 OrderRequest o{};
@@ -1975,6 +2035,12 @@ int main(int argc, char** argv) {
                 }
                 o.created_ns  = now_ns();
                 std::strncpy(o.symbol, sig->symbol, sizeof(o.symbol) - 1);
+                if (algo_enabled) {
+                    bool algo_pending = false;
+                    for (const auto& aq : algo_queue)
+                        if (aq.engine == eng->name) algo_pending = true;
+                    if (algo_pending) continue;
+                }
                 if (algo_enabled && sig->qty >= cfg.algo_min_qty_micro) {
                     AlgoPending ap{};
                     ap.slices = hft::plan_algo(algo_kind, sig->qty,
@@ -1985,6 +2051,8 @@ int main(int argc, char** argv) {
                     ap.side = sig->side;
                     ap.venue = o.venue_id;
                     ap.ref = o.limit_price;
+                    ap.type = o.type;
+                    ap.price = o.limit_price;
                     ap.engine = eng->name;
                     std::strncpy(ap.symbol, o.symbol, sizeof(ap.symbol) - 1);
                     if (!ap.slices.empty()) {

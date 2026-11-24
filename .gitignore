@@ -33,8 +33,10 @@ live_ab_run*.log
 
 # Linux build dir (WSL trial)
 build_linux/
+build_gcc/
+build_asan/
 *.bak
-ui_smoke*.png
+ui_*.png
 
 # Runtime state (journal, tick-log key, reports)
 state/

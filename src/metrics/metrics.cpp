@@ -69,7 +69,10 @@ void handle_scrape(int client, const MetricsSnap& snap,
 
     if (!token.empty()) {
         const std::string need = "Authorization: Bearer " + token;
-        if (std::strstr(req, need.c_str()) == nullptr) {
+        const std::string need_crlf = need + "\r\n";
+        const std::string need_lf   = need + "\n";
+        if (std::strstr(req, need_crlf.c_str()) == nullptr &&
+            std::strstr(req, need_lf.c_str()) == nullptr) {
             const std::string deny = "HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             ::send(client, deny.data(), static_cast<int>(deny.size()), 0);
             return;

@@ -37,7 +37,7 @@ def main() -> None:
 
     rng = random.Random(a.seed)
     scale = 1e8  # Px unit
-    sp = max(1, a.spread_points) / 100.0  # points of 0.01 -> price
+    sp = max(1, a.spread_points) * a.point
     dt = 1.0 / a.rate
     total = int(a.minutes * 60 * a.rate)
     t0 = 1_771_000_000_000_000_000  # arbitrary ns base

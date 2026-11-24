@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <map>
@@ -321,6 +322,7 @@ int main(int argc, char** argv) {
                                                static_cast<double>(total_trades)
                                          : 0.0;
 
+    std::filesystem::create_directories("state/reports");
     const char* out_csv = "state/reports/backtest_trades.csv";
     const char* out_json = "state/reports/backtest_summary.json";
     std::FILE* fc = std::fopen(out_csv, "w");

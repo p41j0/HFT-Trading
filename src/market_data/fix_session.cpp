@@ -165,6 +165,8 @@ void FixMarketDataSession::close_socket(Nanos retry_delay_ns) {
 #endif
     sock_  = -1;
     state_ = State::Disconnected;
+    books_.clear(); // stale depth must not survive a reconnect
+    gap_waiting_ = false;
     next_retry_ns_ = retry_delay_ns > 0 ? now_ns() + retry_delay_ns : 0;
 }
 
@@ -330,21 +332,33 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
     // --- inbound sequence tracking: gaps -> ResendRequest, dupes -> drop ---
     std::int64_t seq = seq_s.empty() ? -1 : std::strtoll(seq_s.c_str(), nullptr, 10);
     if (seq >= 0) {
-        const SeqEvent ev = in_seq_.on_seq(seq);
-        if (ev == SeqEvent::Duplicate) {
+        const std::int64_t expected = in_seq_.expected();
+        if (seq < expected) {
             ++dupes_;
             return;
         }
-        if (ev == SeqEvent::Gap) {
+        if (seq > expected) {
             ++gaps_;
-            std::printf("fixsession: seq gap %lld..%lld — ResendRequest\n",
-                        static_cast<long long>(in_seq_.gap_from()),
-                        static_cast<long long>(in_seq_.gap_to()));
-            auto rf = header("2");
-            rf.push_back("7=" + std::to_string(in_seq_.gap_from()));
-            rf.push_back("16=" + std::to_string(in_seq_.gap_to()));
-            send_frame(std::move(rf));
+            const Nanos now = now_ns();
+            if (!gap_waiting_ || now > gap_deadline_ns_) {
+                gap_waiting_    = true;
+                gap_deadline_ns_ = now + 2000000000LL;
+                std::printf("fixsession: seq gap %lld..%lld - ResendRequest\n",
+                            static_cast<long long>(expected),
+                            static_cast<long long>(seq));
+                auto rf = header("2");
+                rf.push_back("7=" + std::to_string(expected));
+                rf.push_back("16=" + std::to_string(seq));
+                send_frame(std::move(rf));
+                return;
+            }
+            gap_waiting_ = false;
+            std::printf("fixsession: gap resync at 34=%lld (no resend in 2s)\n",
+                        static_cast<long long>(seq));
+        } else {
+            gap_waiting_ = false;
         }
+        if (in_seq_.on_seq(seq) != SeqEvent::Ok) return;
     }
 
     switch (msg_type) {

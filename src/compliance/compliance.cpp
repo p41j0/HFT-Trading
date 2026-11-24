@@ -3,6 +3,7 @@
 #include <mbedtls/sha256.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -72,7 +73,12 @@ bool ComplianceLog::append(const ComplianceEvent& ev) {
     if (fresh)
         f << "ts_ns,kind,order_id,engine,symbol,side,qty_micro,price_px,venue,"
              "status,ticket,latency_ns,prev_hash,hash\n";
-    const std::string row = canonical(ev);
+    // CSV fields must stay comma-free (the hash is computed over the rows as
+    // written, verify() re-parses the same fields)
+    ComplianceEvent e2 = ev;
+    for (auto* s : {&e2.engine, &e2.symbol, &e2.status})
+        std::replace(s->begin(), s->end(), ',', ';');
+    const std::string row = canonical(e2);
     const std::string h = sha256_hex(prev_hash_ + "|" + row);
     f << row << ',' << prev_hash_ << ',' << h << '\n';
     f.flush();

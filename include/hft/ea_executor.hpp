@@ -78,6 +78,7 @@ private:
     std::string   acc_;
     std::string   auth_token_;
     bool          authed_ = false;
+    bool          auth_warned_ = false;
     std::deque<ExecutionReport> reports_;
     std::map<std::string, TerminalSnapshot> snapshots_; // symbol -> snapshot
     std::map<std::string, TerminalSnapshot> partial_;   // building snapshots

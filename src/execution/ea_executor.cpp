@@ -319,6 +319,7 @@ void EaOrderVenue::accept_client() {
         ioctlsocket(c, FIONBIO, &nb);
         client_fd_ = static_cast<std::intptr_t>(c);
         authed_ = auth_token_.empty();
+        auth_warned_ = false;
         need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
@@ -330,6 +331,7 @@ void EaOrderVenue::accept_client() {
         fcntl(c, F_SETFL, fcntl(c, F_GETFL, 0) | O_NONBLOCK);
         client_fd_ = static_cast<std::intptr_t>(c);
         authed_ = auth_token_.empty();
+        auth_warned_ = false;
         need_flush_ = true;
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
@@ -443,7 +445,14 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 else { close_socket(client_fd_); client_fd_ = -1; acc_.clear(); }
                 continue;
             }
-            if (!authed_) continue;
+            if (!authed_) {
+                if (!auth_warned_) {
+                    auth_warned_ = true;
+                    std::printf("ea executor :%u: unauthenticated traffic dropped | ",
+                                static_cast<unsigned>(port_));
+                }
+                continue;
+            }
             if (line.rfind("AUDIT|", 0) == 0) {
                 // ground truth from the terminal: its real open positions —
                 // settles any engine-books vs MT5 discrepancy immediately

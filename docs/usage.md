@@ -1,0 +1,362 @@
+# hft-platform — Panduan Penggunaan
+
+Dokumen ini menjelaskan cara memasang, menjalankan, dan mengoperasikan
+**hft-platform** (engine C++20 + desktop UI `hft_ui`) untuk latency arbitrage
+antar-broker, termasuk semua perkakas pendukung (backtester, benchmark,
+compliance, chaos/fuzz, CI).
+
+> **Lingkungan yang sudah LIVE-VERIFIED**: Windows 11, MSVC 2022
+> (Visual Studio 17 2022), dua terminal MT5 demo (TradeQuo + IC Markets),
+> akun cTrader FIX API demo, dan WSL2 Ubuntu 22.04 untuk build GCC/ASan/DPDK.
+
+---
+
+## 1. Prasyarat
+
+**Windows (engine + UI)**
+- Visual Studio 2022 Build Tools (workload C++ desktop) / MSVC 14.4x
+- CMake ≥ 3.20 (dipakai dari VS: `.../CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe`)
+- Dua terminal MetaTrader 5 yang sudah login manual ke akun demo
+- Python 3.10+ (tools: `make_ticks.py`, `chaos_test.py`, `scan_tfx.py`)
+- Font `assets/fonts/JetBrainsMono-Regular.ttf` sudah dibundel (fallback Consolas)
+
+**Linux (CI/pengukuran/DPDK)**
+- GCC 11+ atau Clang 14+, CMake ≥ 3.20, Python 3
+- Opsional: `libdpdk-dev` (build `-DHFT_ENABLE_DPDK=ON`), `clang` (fuzzer)
+
+---
+
+## 2. Build & Test
+
+```bat
+cd /d C:\workspace\hft-platform
+cmake -S . -B build_release -G "Visual Studio 17 2022" -A x64
+cmake --build build_release --config Release
+```
+
+Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
+`hft_tests.exe` (38 suite inti), `hft_tests_roadmap.exe` (suite recovery/
+compliance/risk/strategi baru), `hft_backtest.exe`, `hft_compliance.exe`,
+`hft_bench.exe`.
+
+```bat
+build_release\Release\hft_tests.exe          rem jalankan dari REPO ROOT
+build_release\Release\hft_tests_roadmap.exe  rem (models/ relatif CWD)
+```
+
+Opsional (Linux):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure          # core + roadmap
+cmake -S . -B build_san -DHFT_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build_fuzz -DCMAKE_CXX_COMPILER=clang++ -DHFT_ENABLE_FUZZ=ON
+cmake --build build_fuzz --target hft_fuzz_fix
+./build_fuzz/hft_fuzz_fix -max_total_time=30 fuzz/corpus
+```
+
+CI: `.github/workflows/ci.yml` — Windows MSVC, Linux GCC (build+ctest+bench),
+ASan/UBSan, gcovr coverage gate (`tools/coverage_gate.py`, floor 30), chaos EA
+scenario, dan libFuzzer 30 dtk.
+
+---
+
+## 3. Mode engine
+
+`"mode"` di config JSON memilih kedua leg:
+
+| mode | leg cepat (fast) | leg lambat / eksekusi (slow) |
+|---|---|---|
+| `replay` | deterministik `data/*.fix` | replay fixtures |
+| `udp` | UDP :20001 | UDP :20002 |
+| `dpdk` | `DpdkSource` (Linux, opsional `dpdk_eal_args`) | MT5 EA feeder (TCP) |
+| `hftfeed` | hftfeed.com FIX 4.4 (trial tertunda) | MT5 EA feeder |
+| `cfix` | cTrader FIX API quote (IC Markets) | MT5 EA feeder |
+| `cfix-demo` | replay | cFIX quote |
+| `truefx` / `truefx-demo` | TrueFX HTTPS (anonim = delayed) | MT5 EA / cFIX |
+| `twoleg` | MT5 feeder broker A | MT5 feeder broker B + 2 EA executor |
+
+Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
+`ea` (MT5 EA bridge; loopback).
+
+Contoh config siap pakai:
+- `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
+- `config/twoleg_live.json` — TwoLeg hedge BTCUSD/DOGUSD 2 broker
+- `config/backtest_replay.json` — replay untuk backtester
+- `config/chaos_replay.json` — skenario chaos (UDP + EA kehilangan REPORT pertama)
+
+### Jenis strategi per simbol
+
+`"<SYM>.engines"` bisa salah satu/lebih dari:
+`momentum` (1LEG gap fast vs slow), `meanrev` (deviasi rolling mean),
+`ml_alpha` (skorer linear/ONNX), `twoleg` (hedge pair — butuh dua venue),
+`breakout` (tembus range), `imbalance` (tebal tipisnya depth),
+`leadlag` (lead fast venue harus persist), `rangefade` (fade range),
+`microrev` (fade microprice vs mid — butuh depth), `vwaprev` (fade VWAP).
+
+Kunci penting: `point`, `lot`, `min_gap_points`, `max_spread_points`,
+`contract_size`, `engines`/`engine_venues` (TwoLeg), `exit_mode`,
+`tp_points`/`sl_points`, `combined_target_points`, `leg_tp_points`/
+`leg_sl_points`, `hedge_mirror`.
+
+Fitur eksekusi baru (opsional, default off):
+`entry_order_type` = `market|limit|stop|postonly` + `entry_limit_offset_points`;
+`algo_execution` = `twap|vwap` + `algo_slices`, `algo_interval_ms`,
+`algo_min_qty_micro` (0.01 lot = 1 micro-lot);
+`use_microprice`: true;
+`sor_enabled`, `sor_venues`, `sor_split_tolerance_points`,
+`sor_latency_penalty_points`;
+`extra_ea_ports`/`extra_feed_ports` (venue 4,5,...), `fanout_ea_ports`/
+`fanout_multipliers`;
+risk: `max_drawdown_pct`, `max_vol_points`, `max_notional`,
+`account_leverage`, `max_margin`;
+compliance/recovery: `compliance_path`, `compliance_retention_days`,
+`journal_orders_path`, `heartbeat_path`, `max_clock_offset_ms`.
+
+---
+
+## 4. Rahasia & profil koneksi
+
+Kebijakan repo: **tidak ada secret di file config**.
+
+| Sumber | Dipakai untuk |
+|---|---|
+| Env `CFIXAPI_PASSWORD` | password FIX cTrader/cFIX |
+| Env `HFTFEED_PASSWORD` | hftfeed |
+| Env `TRUEFX_PASSWORD` / `TRUEFX_USER` | TrueFX real-time |
+| Env `CTRADER_CLIENT_SECRET` / `CTRADER_ACCESS_TOKEN` | cTrader OpenAPI |
+| Env `EA_AUTH_TOKEN` | token bridge EA (harus sama dengan `InpAuthToken` di EA) |
+| Env `METRICS_TOKEN` | bearer `/metrics` & dashboard |
+| UI **Connections** → Save | profil MT5 / cTrader FIX / hftfeed, DPAPI di `%LOCALAPPDATA%\hft-platform\connections.json` |
+
+Engine membaca store DPAPI **hanya bila file benar-benar ada** (default built-in
+tidak pernah menimpa config repo). Password store tidak pernah ditulis ke repo.
+
+---
+
+## 5. Menyiapkan MT5 (slow leg / eksekusi)
+
+1. Login terminal secara manual (TradeQuo `TradeQuo-Demo`, IC Markets
+   `ICMarketsSC-Demo`). Engine tidak menyimpan kredensial MT5.
+2. Aktifkan **Algo Trading** (tombol toolbar) dan ceklis *Allow Algo Trading*
+   pada properti EA.
+3. Whitelist `127.0.0.1`: Tools → Options → Expert Advisors → tambahkan
+   `127.0.0.1` (tanpa whitelist: error 4014).
+4. Buka chart simbol yang **persis** sama dengan `"symbols"` di config
+   (TradeQuo gold = `XAUUSDs`; suffix `s` sudah ditangani test/proc).
+5. Attach `connectors/mt5/MqlPriceFeeder.mq5` (feeder, default port `20003`
+   untuk broker A; `20004` untuk broker B) dan
+   `connectors/mt5/MqlTradeExecutor.mq5` (executor, default `21003` /
+   `21004`).
+6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
+   value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
+   menolak dan mengabaikan report palsu sampai token benar.
+7. Satu feeder + satu executor per terminal; EA kedua pada port yang sama
+   akan ditolak secara eksplisit (`SECOND EA rejected`).
+
+---
+
+## 6. Menjalankan live
+
+Urutan **wajib**:
+
+```bat
+cd /d C:\workspace\hft-platform\build_release\Release
+set CFIXAPI_PASSWORD=****
+set EA_AUTH_TOKEN=****            rem opsional; samakan dengan InpAuthToken
+set METRICS_TOKEN=****           rem opsional
+hft_mvp.exe ..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+```
+
+lalu (setelah engine hidup):
+
+```bat
+hft_ui.exe
+```
+
+UI **harus dimulai setelah engine** (ia attach ke shared memory `hft_ui_bridge_v2`).
+Engine juga aman berjalan tanpa UI.
+
+Tanda hidup:
+- log engine: `SYSTEM ready — cooldown Ns` lalu `SYSTEM entries ENABLED`;
+- `ea executor … EA client connected` (executor) dan `tcp source … feeder connected`
+  (feeder);
+- `ea audit :21003 XAUUSDs|<count>|...` periodik = ground truth terminal;
+- UI pill **ENGINE LIVE**, tab Dashboard tick bertambah.
+
+Jika mulai dengan posisi terbuka (journal tidak kosong), engine menahan entry dan
+mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
+
+---
+
+## 7. Desktop UI (`hft_ui`)
+
+| Tab | Isi |
+|---|---|
+| Dashboard | metrik, buku per simbol, grafik latency (pause/resume, wheel zoom, reset zoom) |
+| Processors | kartu TwoLegHedge (quote A/B, entry gap, combined/target, armed, stack), OneLeg (fast/slow, gap, min), MLAlpha (w0..w3, b, score/threshold, updates); **START/STOP** per engine, **Pause/Resume entries**, **FLATTEN ALL** merah (dua klik konfirmasi, selalu kanan-atas) |
+| Connections | editor MT5 (TradeQuo), cTrader FIX (ICMarkets), hftfeed (FIX 4.4); **Save** → DPAPI store di `%LOCALAPPDATA%` |
+| Orders / Audit | audit trail engine (OPEN/MIRROR/EXEC/CLOSE/REVERT/PAIR train/HOLD/SKIP/REJECT/WATCHDOG/RECOVERY), newest first; replay backlog saat attach |
+| Backtester | tombol RUN BACKTEST (menjalankan `hft_mvp` dengan `config\backtest_replay.json`) + metrik sesi replay |
+
+Arti tombol: **STOP** = hentikan entry engine itu, exit tetap dikelola;
+**Pause entries** = gate global entry (pending slice TWAP/VWAP dibatalkan);
+**FLATTEN ALL** = tutup SEMUA tiket via close-by-position (dua kali klik).
+
+---
+
+## 8. Recovery, watchdog, dan reconcile
+
+File state (gitignored):
+- `state/positions.journal` — tiket yang dibuka/ditutup engine (sumber kebenaran buku);
+- `state/orders.journal` — siklus hidup order S/R;
+- `state/compliance/orders.csv` — audit trail hash-chain SHA-256 (lihat §9);
+- `state/ticks.key` — kunci AES-256 arus tick bila `persist_encrypt: true`.
+
+Log yang perlu dikenal:
+
+| Log | Arti | Tindakan |
+|---|---|---|
+| `WATCHDOG probe order=… SYM` | REPORT telat; engine minta AUDIT dan membatalkan order resting | tunggu 1–2 baris berikutnya |
+| `WATCHDOG no-fill order=…` | tidak ada fill dilaporkan; gate engine dilepas, tiket terminal yang muncul tetap ditutup lewat rekonsiliasi | cek `ea audit` apakah count berubah |
+| `REVERT orphan pair …` | satu kaki hedge terisi, kembarannya reject/void → kaki terisi ditutup | cek jurnal kedua broker |
+| `RECOVERY journal=N …` | restart dengan tiket terbuka; entry ditahan | biarkan engine jalan |
+| `RECOVERY adopt …` | tiket ada di journal dan terminal; buku dibangun ulang pada harga open | exit TP/SL tetap aktif |
+| `RECOVERY close-unknown …` | tiket hanya ada di terminal (REPORT hilang = orphan) — engine mengirim close | cek `ea audit` turun |
+| `RECOVERY drop-stale …` | tiket hanya ada di journal (sudah ditutup manual) — journal dibersihkan | tidak ada aksi |
+| `RECOVERY … entries stay gated` | engine tidak menemukan venue/simbol untuk snapshot; entry ditahan | cek port/simbol EA; engine minta AUDIT lagi otomatis |
+| `ALGO cancelled … entries gated` | STOP/Pause/Flatten membatalkan slice TWAP/VWAP yang belum terkirim | tidak ada aksi |
+| `CLOCK offset-ms=… limit=…` | jam host vs exchange melewati `max_clock_offset_ms` | sinkronkan waktu host (NTP) |
+
+**Fallback manual**: bila ragu, di KEDUA terminal gunakan *Close All* untuk simbol
+yang diperdagangkan; pastikan `ea audit` menunjukkan count 0. Saat flat, hentikan
+engine lalu arsipkan `state/positions.journal`; jangan pernah menghapus journal saat posisi terbuka.
+
+Batas yang diketahui: untuk posisi hasil-adopt, state pair TwoLeg (gap terkunci)
+tidak dipulihkan; TP/SL per-leg tetap aktif. Fan-out multi-account hanya memulihkan
+buku akun primary.
+
+---
+
+## 9. Compliance & export (MiFID-style)
+
+Setiap order dan report dicatat ke `state/compliance/orders.csv` (CSV, kolom
+`ts_ns,…,prev_hash,hash`). Setiap baris ber-hash SHA-256 atas prev_hash + isi baris,
+jadi penyuntingan/penyisipan terdeteksi saat verifikasi.
+
+```bat
+hft_compliance --verify state\compliance\orders.csv
+hft_compliance config\oneleg_xauusd.json state\compliance\orders.csv
+```
+
+- `--verify` → `CHAIN OK (N events)` atau lokasi pelanggaran.
+- Mode kedua menulis `state/reports/rts_transactions.csv` (RTS 6/23-style: waktu
+  UTC, venue, instrument, sisi, qty, harga, kondisi, buyer/seller, strategi) dan
+  `state/reports/best_execution.csv` (order, fill, reject, avg slippage points,
+  avg latency ms per venue).
+- Buyer/seller diambil dari env `MIFID_BUYER_ID` / `MIFID_SELLER_ID`; default
+  `UNKNOWN` (isi LEI di deployment nyata).
+- Retensi: `compliance_retention_days` menghapus file lama di direktori compliance.
+- Setiap start engine menulis baris `kind=3 SESSION_START` sehingga id order yang
+  berulang antar-restart dapat dipisahkan.
+- Batas: hash-chain ini tamper-*evident*, bukan signed-WORM; submission XML ARM
+  ke venue/ARM tetap di luar repo.
+
+---
+
+## 10. Backtester & generator
+
+```bat
+rem buat tick sintetis TFW1 (2 venue, venue B lagging)
+python tools\make_ticks.py --out ticks\synth_xau.tfx --symbol XAUUSDs ^
+  --minutes 5 --rate 4 --lag-sec 0.6 --vol-per-sqrt-sec 0.6 --seed 11
+
+rem replay
+hft_backtest.exe config\oneleg_xauusd.json ticks\synth_xau.tfx
+```
+
+Output: ringkasan konsol (trades, win rate, gross/fees/net, max DD, Sharpe
+per-trade, avg points), `state/reports/backtest_trades.csv` (agregat per
+simbol), `state/reports/backtest_summary.json`.
+
+Model eksekusi: entry diisi pada tick pertama setelah `backtest_latency_ms`
+(default 150 ms) di sisi BBO + `backtest_slippage_points` (default 2), exit TP/SL
+jika titik ≥ tp atau ≤ −sl, komisi `backtest_fee_per_lot` per sisi. Batas:
+hanya strategi momentum/meanrev; TwoLeg tidak disimulasikan; Mark‑to‑market
+memakai harga trade venue terakhir; jurnal tidak di-replay dari TFWE terenkripsi.
+
+---
+
+## 11. Benchmark
+
+```bat
+hft_bench.exe 200000
+```
+
+Angka acuan (mesin demo, Release): parse_px ±24 ns, parse_lots ±33 ns,
+FixCodec ±3 µs/frame, momentum 40 ns, risk 230 ns, EA command 510 ns,
+TickBuffer 22 ns. KPI roadmap: ingest < 500 ns, sinyal < 1 µs, risk < 500 ns,
+order-encode < 1 µs — semuanya lulus untuk komponen CPU.
+
+---
+
+## 12. Supervisor
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\run_supervisor.ps1 `
+  -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe `
+  -Ui build_release\Release\hft_ui.exe
+```
+
+Supervisor me-restart engine setelah crash (backoff 5 s, maksimum 20 kali),
+merotasi `logs\engine.log` jika > 64 MB, dan me-restart bila `heartbeat_path`
+tidak update lebih dari 10 s. Setelan dapat diubah lewat parameter.
+
+---
+
+## 13. Chaos audit & fuzzing
+
+```bat
+python tools\chaos_test.py --engine build_release\Release\hft_mvp.exe ^
+  --config config\chaos_replay.json
+```
+
+Skenario: fake EA menerima order lalu **membuang REPORT pertama**; harness
+meng-assert `SYSTEM entries ENABLED`, `WATCHDOG probe`, dan `WATCHDOG no-fill`.
+Dipakai juga di CI (`chaos-ea` job).
+
+Fuzz: `-DHFT_ENABLE_FUZZ=ON` dengan Clang membangun `hft_fuzz_fix`
+(`fuzz/fuzz_fix.cpp`) yang menguji frame FIX, parser quotes, dan parser EA
+dengan corpus `fuzz/corpus/`.
+
+---
+
+## 14. Troubleshooting
+
+| Gejala | Sebab / Solusi |
+|---|---|
+| `ENGINE STALE` di UI | UI dijalankan sebelum engine, atau engine mati; restart UI (engine tetap jalan) |
+| EA log `err 4014` | `127.0.0.1` belum di whitelist terminal |
+| EA `5272` | engine tidak listen di port itu / proses lain memegang port; cek `netstat -ano` |
+| `EA AUTH FAILED - disconnecting` | `InpAuthToken` EA ≠ env `EA_AUTH_TOKEN` engine |
+| `unauthenticated traffic dropped` | EA tidak mengisi `InpAuthToken`; isi lalu re-attach |
+| `STALE venue data` | salah satu feeder belum tick dalam `stale_limit_sec`; cek EA feeder & simbol chart |
+| `route MISS symbol=…` | nama simbol chart ≠ entri `"symbols"`; gunakan nama persis broker (mis. `XAUUSDs`) |
+| `SKIP max_open_positions` | stack penuh; tunggu exit atau FLATTEN ALL |
+| `REJECT min order spacing` | `risk_limits.json` min_order_time_sec (atau per-simbol) |
+| `/metrics` 401 | `METRICS_TOKEN` diset; kirim `Authorization: Bearer <token>` dengan nilai persis |
+| `RECOVERY … stay gated` | snapshot datang dari venue/simbol yang tidak punya engine; perbaiki port/simbol; engine akan mencoba AUDIT lagi |
+| order limit tidak terisi | `entry_order_type` non-market memakai `limit_price`; watchdog membatalkannya di ~5 s bila belum ada REPORT |
+
+---
+
+## 15. Scope & keamanan
+
+- Secret hanya lewat env atau DPAPI Connections store (di luar repo).
+- EA listener loopback `127.0.0.1` + token; metrics loopback + bearer.
+- Tick archive dapat dienkripsi saat diam (`persist_encrypt`, TFWE v2
+  AES-256-CTR+HMAC, kunci DPAPI). Pembaca TFWE belum disertakan di tools;
+  gunakan kunci `state/ticks.key` dan `open_tick_record` bila menulis tool arsip.
+- Audit-chain tanpa anchor eksternal dan tanpa XML ARM submission.
+- Jaringan broker, MT5 VPS, dan hardware timestamping bersifat operasional
+  (di luar repo).

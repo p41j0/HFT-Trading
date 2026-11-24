@@ -95,7 +95,15 @@ private:
 inline void OrderBook::insert_level(bool buy, const DepthLevel& lvl) {
     std::array<DepthLevel, kDepth>& side = buy ? bids_ : asks_;
     int& n = buy ? nbid_ : nask_;
-    if (lvl.size <= 0.0 || n >= kDepth) return;
+    if (lvl.size <= 0.0) return;
+    if (n >= kDepth) {
+        // book full: a worse-than-worst level is dropped, a better one
+        // evicts the worst level (last slot, both sides sorted best-first)
+        const bool beats_worst = buy ? (lvl.price > side[kDepth - 1].price)
+                                : (lvl.price < side[kDepth - 1].price);
+        if (!beats_worst) return;
+        n = kDepth - 1;
+    }
     int at = n;
     for (int i = 0; i < n; ++i) {
         const bool better = buy ? (side[i].price < lvl.price)
