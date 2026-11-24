@@ -263,6 +263,11 @@ void FixOrderSession::connect_and_logon() {
 #endif
     freeaddrinfo(res);
 
+    if (cfg_.password.empty())
+        std::printf("fixorder: WARNING empty password for %s:%u "
+                    "(set CFIXAPI_PASSWORD or the Connections window)\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+
     // Logon — first message after connect (141=Y resets both seqnums).
     out_seq_ = 1;
     auto f   = header("A");
@@ -272,7 +277,11 @@ void FixOrderSession::connect_and_logon() {
     f.push_back("553=" + cfg_.username);
     f.push_back("554=" + cfg_.password);
     send_frame(std::move(f));
-    if (sock_ >= 0) state_ = State::LogonSent;
+    if (sock_ >= 0) {
+        state_ = State::LogonSent;
+        std::printf("fixorder: connected %s:%u - logon sent\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+    }
 }
 
 void FixOrderSession::handle_frame(const std::string& frame) {
@@ -373,18 +382,45 @@ void FixOrderSession::drain_socket() {
     for (int i = 0; i < 16; ++i) {
 #ifdef _WIN32
         const int n = ::recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
+        const int err = n < 0 ? WSAGetLastError() : 0;
+        const bool would_block = err == WSAEWOULDBLOCK || err == WSAEINTR;
 #else
         const auto n = ::recv(static_cast<int>(sock_), buf, sizeof(buf), 0);
+        const int err = n < 0 ? errno : 0;
+        const bool would_block = err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
 #endif
-        if (n <= 0) break;
+        if (n == 0) {
+            // Peer FIN — close now so the next send_order() reconnects
+            // instead of writing into a half-closed socket forever.
+            std::printf("fixorder: peer closed %s:%u - reconnect in 2s\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+            close_socket(2000000000LL);
+            break;
+        }
+        if (n < 0) {
+            if (would_block) break; // no more data this poll
+            std::printf("fixorder: recv error %d %s:%u - reconnect in 2s\n",
+                        err, cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+            close_socket(2000000000LL);
+            break;
+        }
         frames.clear();
         codec_.extract_frames(buf, static_cast<std::size_t>(n), frames);
         for (const auto& f : frames) handle_frame(f);
         if (sock_ < 0) break;
     }
 
+    // Logon ack timeout: a silent peer after our logon must not pin the
+    // session in LogonSent forever — drop it and let ensure_connected retry.
+    if (sock_ >= 0 && state_ == State::LogonSent &&
+        now_ns() - last_tx_ns_ >= 10000000000LL) {
+        std::printf("fixorder: logon ack timeout %s:%u - reconnect in 2s\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+        close_socket(2000000000LL);
+    }
+
     // heartbeat after HeartBtInt of silence
-    if (state_ == State::LoggedOn &&
+    if (sock_ >= 0 && state_ == State::LoggedOn &&
         now_ns() - std::max<Nanos>(last_tx_ns_, last_rx_ns_) >=
             static_cast<Nanos>(cfg_.heart_bt_int) * 1000000000LL) {
         send_frame(header("0"));

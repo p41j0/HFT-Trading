@@ -246,6 +246,18 @@ int main(int argc, char** argv) {
         cfg.hftfeed_password = conns.hftfeed.password;
     }
 
+    // cFIX password resolution: DPAPI store first, env fallback. Fail loudly
+    // at startup — an empty password makes cServer drop the session instantly →
+    // CLOSE_WAIT with no quotes and easy-to-miss silence.
+    if (cfg.cfix_password.empty()) {
+        if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) cfg.cfix_password = pw;
+    }
+    if (cfg.cfix_password.empty() &&
+        (cfg.mode == "cfix" || cfg.mode == "cfix-demo" || cfg.order_venue == "cfixapi")) {
+        std::printf("WARNING cfix: password empty — set CFIXAPI_PASSWORD or save it "
+                    "in the Connections window; cServer will reject the logon\n");
+    }
+
     const auto symbol_names = split_list(cfg.symbols);
     const auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
     const auto cfix_ids     = split_list(cfg.cfix_symbol);

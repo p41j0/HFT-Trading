@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -271,6 +272,11 @@ void FixMarketDataSession::connect_and_logon() {
 #endif
     freeaddrinfo(res);
 
+    if (cfg_.password.empty())
+        std::printf("fixsession: WARNING empty password for %s:%u "
+                    "(set CFIXAPI_PASSWORD or the Connections window)\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+
     // Logon — must be the first message within 5s of connecting; 141=Y makes
     // the server reset both sequence numbers (ours restarts at 1).
     out_seq_ = 1;
@@ -281,7 +287,11 @@ void FixMarketDataSession::connect_and_logon() {
     if (!cfg_.username.empty()) f.push_back("553=" + cfg_.username);
     if (!cfg_.password.empty()) f.push_back("554=" + cfg_.password);
     send_frame(std::move(f));
-    if (sock_ >= 0) state_ = State::LogonSent;
+    if (sock_ >= 0) {
+        state_ = State::LogonSent;
+        std::printf("fixsession: connected %s:%u - logon sent\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+    }
 }
 
 void FixMarketDataSession::subscribe() {
@@ -383,6 +393,8 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
     switch (msg_type) {
         case 'A': // logon acknowledged -> restart inbound numbering + subscribe
             if (seq >= 0) in_seq_.reset(seq + 1);
+            std::printf("fixsession: logon ack %s:%u - subscribing\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
             subscribe();
             break;
         case 'Y': // market data request REJECTED — server tells us why
@@ -431,6 +443,9 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
             break;
         }
         case '5': // logout (rate limit / low seqnum / shutdown) — backoff retry
+            std::printf("fixsession: 35=5 logout %s:%u | %.200s\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port),
+                        frame.c_str());
             close_socket(5000000000LL);
             break;
         case '0': // heartbeat — keepalive only
@@ -452,19 +467,47 @@ std::size_t FixMarketDataSession::poll(TickBuffer& sink) {
     for (int i = 0; i < 16; ++i) {
 #ifdef _WIN32
         const int n = recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
+        const int err = n < 0 ? WSAGetLastError() : 0;
+        const bool would_block = err == WSAEWOULDBLOCK || err == WSAEINTR;
 #else
         const auto n = recv(static_cast<int>(sock_), buf, sizeof(buf), 0);
+        const int err = n < 0 ? errno : 0;
+        const bool would_block = err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
 #endif
-        if (n <= 0) break;
+        if (n == 0) {
+            // Peer sent FIN (session logout/reject/shutdown). Without this
+            // branch the socket leaks in CLOSE_WAIT and the feed never
+            // reconnects even though the TCP session is dead.
+            std::printf("fixsession: peer closed %s:%u - reconnect in 2s\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+            close_socket(2000000000LL);
+            break;
+        }
+        if (n < 0) {
+            if (would_block) break; // no more data this poll
+            std::printf("fixsession: recv error %d %s:%u - reconnect in 2s\n",
+                        err, cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+            close_socket(2000000000LL);
+            break;
+        }
         frames.clear();
         codec_.extract_frames(buf, static_cast<std::size_t>(n), frames);
         for (const auto& f : frames) handle_frame(f, sink);
         if (sock_ < 0) break; // handle_frame may have logged us out
     }
 
+    // Logon ack is required before subscribing; cServer rejects (and closes)
+    // within 5s, so a silent peer means a half-open session -> retry.
+    if (sock_ >= 0 && state_ == State::LogonSent &&
+        now_ns() - last_tx_ns_ >= 10000000000LL) {
+        std::printf("fixsession: logon ack timeout %s:%u - reconnect in 2s\n",
+                    cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+        close_socket(2000000000LL);
+    }
+
     // Heartbeat after HeartBtInt of total silence (server closes after 2
     // intervals; TestRequests are answered immediately in handle_frame).
-    if (state_ == State::Subscribed &&
+    if (sock_ >= 0 && state_ == State::Subscribed &&
         now_ns() - std::max<Nanos>(last_tx_ns_, last_rx_ns_) >=
             static_cast<Nanos>(cfg_.heart_bt_int) * 1000000000LL) {
         send_frame(header("0"));
