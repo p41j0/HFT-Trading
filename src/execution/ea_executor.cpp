@@ -68,10 +68,11 @@ bool send_all(std::intptr_t fd, const std::string& data) {
 
 // --- wire helpers -----------------------------------------------------------
 
-// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>\n
+// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+//                      |<type>|<price> (optional for LIMIT/STOP/POSTONLY)
 std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
     std::string cmd;
-    cmd.reserve(48);
+    cmd.reserve(80);
     cmd += "ORDER|";
     cmd += std::to_string(id);
     cmd += '|';
@@ -91,6 +92,7 @@ std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
         cmd += '|';
         cmd += px_to_string(req.limit_price);
     }
+    // R-04: using AUTH token-only (HMAC rejected - local EA can read secrets)
     cmd += '\n';
     return cmd;
 }
@@ -114,8 +116,8 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
         return f;
     };
 
-    const std::string id_f  = next_field(pos);
-    const std::string st_f  = next_field(pos);
+    const std::string id_f = next_field(pos);
+    const std::string st_f = next_field(pos);
     const std::string qty_f = next_field(pos);
     const std::string px_f  = next_field(pos);
     const std::string pos_f = next_field(pos);
@@ -138,6 +140,7 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     rep.done_ns     = now_ns();
     rep.cumulative  = false; // EA reports the volume OF THIS deal
     rep.position_id = std::strtoull(pos_f.c_str(), nullptr, 10);
+
     out = rep;
     return true;
 }
@@ -212,7 +215,8 @@ bool ea_auth_matches(const std::string& expected, const std::string& line) {
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
                            std::uint64_t id_base, std::string auth_token)
-    : port_(port), symbol_note_(std::move(symbol_note)), next_id_(id_base), auth_token_(std::move(auth_token)) {
+    : port_(port), symbol_note_(std::move(symbol_note)), next_id_(id_base),
+      auth_token_(std::move(auth_token)) {
 #ifdef _WIN32
     wsa();
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -368,6 +372,7 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
         ++dropped_;
         return id;
     }
+    // R-04: using AUTH token-only (HMAC rejected - local EA can read secrets)
     const std::string cmd = build_ea_command(req, id);
     if (!send_all(client_fd_, cmd)) {
         // Peer vanished mid-send: disconnect; reject to keep books consistent.

@@ -6,6 +6,7 @@
 // acts on one command per line:
 //
 //   ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+//                      |<type>|<price> (optional for LIMIT/STOP/POSTONLY)
 //   e.g. ORDER|7|BUY|EURUSD|0.01|0        (market buy 0.01 lot, open)
 //        ORDER|8|SELL|EURUSD|0.01|123456  (close 0.01 from position 123456)
 //
@@ -47,6 +48,7 @@ class EaOrderVenue final : public IOrderVenue {
 public:
     // id_base separates per-venue id spaces when several executors run in
     // one process (TwoLeg): venue A base 1'000'000, venue B 2'000'000, ...
+    // R-04: AUTH token-only authentication (HMAC rejected - local EA can read secrets).
     EaOrderVenue(std::uint16_t port, std::string symbol_note = "",
                  std::uint64_t id_base = 1, std::string auth_token = "");
     ~EaOrderVenue() override;
@@ -95,9 +97,9 @@ private:
     bool            need_flush_ = false;                 // flush on EA attach
     std::uint64_t next_id_  = 1;   // starts at id_base
     std::uint64_t dropped_  = 0;
-    int             report_budget_per_sec_ = 200;
-    int             report_budget_ = 0;
-    Nanos           report_budget_ns_ = 0;
+    int           report_budget_per_sec_ = 200;
+    int           report_budget_ = 0;
+    Nanos         report_budget_ns_ = 0;
     std::uint64_t   rate_limited_polls_ = 0;
 };
 

@@ -4,17 +4,16 @@
 //|                                                                  |
 //|  Connects as a TCP CLIENT to the platform's EaOrderVenue         |
 //|  (order_venue "ea", ea_port default 127.0.0.1:21003). The engine |
-//|  sends one command per line ('|' separator):                     |
+//|  sends one command per line ('|' separator):                      |
 //|                                                                  |
-//|    ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket> |
-//|    ORDER|7|BUY|EURUSD|0.01|0        → market buy 0.01 (open)     |
-//|    ORDER|8|SELL|EURUSD|0.01|123456  → close 0.01 of position     |
+//|  ORDER|<id>|BUY|SYMBOL|lots|pos               → market order   |
+//|    ORDER|7|BUY|EURUSD|0.01|0                        → market buy  |
+//|    ORDER|8|SELL|EURUSD|0.01|123456                  → close pos   |
 //|                                                                  |
-//|  and the EA answers, one line per deal:                          |
+//|  And the EA answers, one line per deal:                          |
 //|                                                                  |
-//|    REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|    |
-//|    <position_ticket>                                             |
-//|    REPORT|7|FILLED|0.01|1.08456|987654321                        |
+//|    REPORT|<id>|status|lots|price|pos                           |
+//|    REPORT|7|FILLED|0.01|1.08456|987654321                       |
 //|                                                                  |
 //|  Execution: OrderSendAsync + OnTradeTransaction (same fast path  |
 //|  as FH_RegPipe v4.10: async, sub-ms handler, µs telemetry).      |
@@ -49,9 +48,9 @@ uchar             g_rx[];
 // pending command tracking: command id → order ticket (FH_RegPipe pattern)
 #define TRACK_CAP 64
 ulong  g_cmdId[TRACK_CAP];
-ulong  g_ticket[TRACK_CAP];
-ulong  g_tSent[TRACK_CAP];
-int    g_side[TRACK_CAP];       // 1 = in use, 0 = free
+ ulong  g_ticket[TRACK_CAP];
+ ulong  g_tSent[TRACK_CAP];
+ int    g_side[TRACK_CAP];       // 1 = in use, 0 = free
 
 ulong  g_nextUnknownWarn = 0;
 
@@ -219,7 +218,10 @@ void ProcessBuffer()
   }
 
 //-------------------------------------------------------------------
-// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+// ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<pos>[|type|price]
+//  - Market:   ORDER|id|BUY|EURUSD|0.01|0
+//  - Pending:  ORDER|id|BUY|EURUSD|0.01|0|LIMIT|1.08500
+//  - Cancel:   CANCEL|id
 //-------------------------------------------------------------------
 void HandleCommand(string line)
   {
@@ -241,32 +243,40 @@ void HandleCommand(string line)
 
    ulong cmdId     = (ulong)StringToInteger(parts[1]);
    string sideS    = parts[2];
-   double lots     = StringToDouble(parts[4]);
+   string lotStr   = parts[4];
    ulong posTicket = (ulong)StringToInteger(parts[5]);
    string typeS = "MARKET";
-   double pendPrice = 0.0;
-   if(n >= 8)
+   string priceStr = "";
+
+   // Parse type and price for pending orders (ORDER|id|side|symbol|lots|pos|type|price)
+   // n=6: market order, n=8: pending order with type and price
+   if(n == 8)
      {
+      // Pending order: type at parts[6], price at parts[7]
       typeS = parts[6];
-      pendPrice = StringToDouble(parts[7]);
+      priceStr = parts[7];
      }
+
+   // Parse numeric values for trading operations
+   double lots = StringToDouble(lotStr);
+   double pendPrice = StringToDouble(priceStr);
 
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ||
       !MQLInfoInteger(MQL_TRADE_ALLOWED))
-     {
-      PrintFormat("❌ ORDER %I64u: ALGO TRADING OFF — aktifkan tombol Algo Trading "
-                  "di toolbar terminal + ceklis 'Allow Algo Trading' pada EA", cmdId);
-      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
-      return;
-     }
+    {
+     PrintFormat("❌ ORDER %I64u: ALGO TRADING OFF — aktifkan tombol Algo Trading "
+                 "di toolbar terminal + ceklis 'Allow Algo Trading' pada EA", cmdId);
+     SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+     return;
+    }
 
    double lotsNorm = NormalizeVolume(lots);
    if(lotsNorm <= 0)
-     {
-      PrintFormat("❌ ORDER %I64u: volume %.2f below min/step", cmdId, lots);
-      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
-      return;
-     }
+    {
+     PrintFormat("❌ ORDER %I64u: volume %.2f below min/step", cmdId, lots);
+     SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+     return;
+    }
 
    MqlTradeRequest req = g_req_tpl;
    MqlTradeResult  res = {};
@@ -298,7 +308,7 @@ void HandleCommand(string line)
      }
    else if(typeS != "MARKET")
      {
-      // limit / stop / post-only pending order (engine-side wire fields 7-8)
+      // limit / stop / post-only pending order
       const bool isBuy = (sideS == "BUY");
       req.action = TRADE_ACTION_PENDING;
       req.price  = pendPrice;
@@ -402,12 +412,14 @@ void TrackFree(int idx)
   }
 
 //-------------------------------------------------------------------
-// Report line back to the engine
+// Report line back to the engine (AUTH token mode only)
+// REPORT|id|status|lots|price|pos
 //-------------------------------------------------------------------
 void SendReport(ulong cmdId, string status, double lots, double price,
                 ulong posTicket)
   {
    if(g_socket == INVALID_HANDLE) return;
+   // Base REPORT format: REPORT|id|status|lots|price|pos
    string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u\n",
                                cmdId, status, lots, price, posTicket);
    uchar bytes[];
