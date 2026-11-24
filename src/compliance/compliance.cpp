@@ -59,7 +59,11 @@ std::string sha256_hex(const std::string& data) {
 }
 
 ComplianceLog::ComplianceLog(std::string path) : path_(std::move(path)) {
-    if (!path_.empty()) prev_hash_ = last_hash_of(path_);
+    if (path_.empty()) return;
+    prev_hash_ = last_hash_of(path_);
+    // Anchor checkpoints carry the running event number over the file's
+    // whole lifetime (not this process), so resume the index on restart.
+    events_ = lines();
 }
 
 bool ComplianceLog::append(const ComplianceEvent& ev) {
@@ -82,8 +86,13 @@ bool ComplianceLog::append(const ComplianceEvent& ev) {
     const std::string h = sha256_hex(prev_hash_ + "|" + row);
     f << row << ',' << prev_hash_ << ',' << h << '\n';
     f.flush();
+    if (!f) return false;
     prev_hash_ = h;
-    return static_cast<bool>(f);
+    ++events_;
+    if (anchor_ != nullptr && anchor_every_ > 0 &&
+        events_ % anchor_every_ == 0)
+        anchor_->append(events_, h, e2.ts_ns, nullptr); // best effort
+    return true;
 }
 
 std::size_t ComplianceLog::lines() const {

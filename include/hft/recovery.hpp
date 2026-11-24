@@ -112,6 +112,19 @@ struct JournalRecord {
     Nanos         ts_ns  = 0;
 };
 
+// R-01: one TwoLeg hedge pair, journaled as a unit so a restart can restore
+// the locked entry gap instead of adopting two unrelated positions.
+struct PairRecord {
+    std::uint64_t pair_id  = 0; // primary order id at entry
+    std::uint64_t ticket_a = 0;
+    std::uint32_t venue_a  = 0;
+    std::uint64_t ticket_b = 0;
+    std::uint32_t venue_b  = 0;
+    Px            entry_gap = 0ull;
+    int           pair_kind = 0; // 0 = long A, 1 = long B
+    Nanos         ts_ns     = 0;
+};
+
 class PositionJournal {
 public:
     explicit PositionJournal(std::string path) : path_(std::move(path)) {}
@@ -121,6 +134,10 @@ public:
     bool append_open(const std::string& symbol, std::uint64_t ticket, Side side,
                      Lots lots, Px price, Nanos ts);
     bool append_close(const std::string& symbol, std::uint64_t ticket, Nanos ts);
+    // Pair lifecycle (P| / PC| records, same append-only file).
+    bool append_pair(const PairRecord& pair);
+    bool append_pair_close(std::uint64_t pair_id, Nanos ts);
+    std::vector<PairRecord> open_pairs() const;
 
     // Parses every complete record; a torn trailing line is ignored.
     std::vector<JournalRecord> load() const;
@@ -141,6 +158,15 @@ public:
                      Lots lots, Px price, std::uint32_t venue, Nanos ts);
     bool append_report(std::uint64_t id, const char* status, Lots qty, Px px,
                        std::uint64_t ticket, Nanos ts);
+    // R-09: child-order plan bookkeeping. A plan is never resumed after a
+    // restart; the records tell the operator that a parent plan was cut.
+    bool append_algo_plan(const std::string& engine, const std::string& kind,
+                          Lots total, int slices, int interval_ms, Nanos ts);
+    bool append_algo_done(const std::string& engine, const char* reason,
+                          Nanos ts);
+    std::vector<std::string> open_algo_plans() const;
+    // R-05: ids with S| but no terminal R|/X| record (may still rest at venue).
+    std::vector<std::uint64_t> pending_order_ids() const;
     std::size_t lines() const;
 private:
     std::string path_;
@@ -166,6 +192,10 @@ struct RecoveryPlan {
     std::vector<TerminalTicket> adopt;
     std::vector<TerminalTicket> close_unknown;
     std::vector<JournalRecord>  drop_stale;
+    // R-01: both legs adopted -> pair state may be restored; otherwise the
+    // pair record is stale/split and must be surfaced to the operator.
+    std::vector<PairRecord>     adopt_pairs;
+    std::vector<PairRecord>     drop_pairs;
     bool flat() const noexcept {
         return adopt.empty() && close_unknown.empty();
     }
@@ -173,6 +203,7 @@ struct RecoveryPlan {
 
 RecoveryPlan build_recovery_plan(
     const std::map<std::uint64_t, JournalRecord>& journal_open,
-    const TerminalSnapshot& terminal);
+    const TerminalSnapshot& terminal,
+    const std::vector<PairRecord>& pairs = {});
 
 } // namespace hft

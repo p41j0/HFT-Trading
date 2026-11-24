@@ -199,8 +199,13 @@ bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out) {
 bool ea_auth_matches(const std::string& expected, const std::string& line) {
     if (expected.empty()) return true;
     const std::string pre = "AUTH|";
-    if (line.rfind(pre,0) != 0) return false;
-    return line.compare(pre.size(), std::string::npos, expected) == 0;
+    if (line.rfind(pre, 0) != 0) return false;
+    if (line.size() != pre.size() + expected.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        diff |= static_cast<unsigned char>(line[pre.size() + i]) ^
+                static_cast<unsigned char>(expected[i]);
+    return diff == 0;
 }
 
 // --- venue ------------------------------------------------------------------
@@ -388,6 +393,20 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
         need_flush_ = false;
     }
 
+    // R-14: token bucket on REPORT delivery. AUDIT/POS traffic is tiny and
+    // stays in acc_ until the next window; reports are never dropped.
+    const Nanos rate_now = now_ns();
+    if (report_budget_per_sec_ > 0 &&
+        (report_budget_ns_ == 0 ||
+         rate_now - report_budget_ns_ >= 1000000000LL)) {
+        report_budget_ = report_budget_per_sec_;
+        report_budget_ns_ = rate_now;
+    }
+    if (report_budget_per_sec_ > 0 && report_budget_ <= 0) {
+        ++rate_limited_polls_;
+        return std::nullopt;
+    }
+
     // Drain socket -> lines -> parsed reports.
     char buf[2048];
     while (reports_.size() < kMaxReportsPerPoll) {
@@ -486,6 +505,7 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
 
     ExecutionReport out = std::move(reports_.front());
     reports_.pop_front();
+    if (report_budget_per_sec_ > 0) --report_budget_;
     return out;
 }
 

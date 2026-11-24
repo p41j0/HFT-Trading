@@ -87,8 +87,45 @@ int main(int argc, char** argv) {
         std::printf("CHAIN FAILED: %s\n", err.c_str());
         return 1;
     }
+    if (argc >= 4 && std::strcmp(argv[1], "--verify-anchor") == 0) {
+        // argv[2] = anchor ledger, argv[3] = compliance CSV.
+        const char* pub = std::getenv("HFT_ANCHOR_PUBLIC_KEY");
+        ComplianceAnchor anchor(argv[2], pub != nullptr ? pub : "");
+        std::string err;
+        if (anchor.verify(argv[3], &err)) {
+            std::printf("ANCHOR OK (%zu checkpoints)\n", anchor.checkpoints());
+            return 0;
+        }
+        std::printf("ANCHOR FAILED: %s\n", err.c_str());
+        return 1;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--anchor-head") == 0) {
+        // Off-host WORM export helper: print the latest checkpoint line.
+        std::uint64_t count = 0;
+        std::string chain, record, err;
+        if (!ComplianceAnchor::head(argv[2], &count, &chain, &record, &err)) {
+            std::printf("ANCHOR HEAD FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("%llu|%s|%s\n",
+                    static_cast<unsigned long long>(count), chain.c_str(),
+                    record.c_str());
+        return 0;
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--anchor-keygen") == 0) {
+        std::string err;
+        if (!ComplianceAnchor::generate_keypair(argv[2], argv[3], &err)) {
+            std::printf("KEYGEN FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("KEYGEN OK: private=%s public=%s\n", argv[2], argv[3]);
+        return 0;
+    }
     if (argc < 3) {
         std::printf("usage: hft_compliance --verify <csv>\n"
+                    "       hft_compliance --verify-anchor <anchor> <csv>\n"
+                    "       hft_compliance --anchor-head <anchor>\n"
+                    "       hft_compliance --anchor-keygen <private.pem> <public.pem>\n"
                     "       hft_compliance <config.json> <csv> [out_dir]\n");
         return 2;
     }

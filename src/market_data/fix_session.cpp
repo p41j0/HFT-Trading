@@ -1,6 +1,7 @@
 #include "hft/fix_session.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +39,9 @@ WsaInit& wsa() {
 #endif
 
 constexpr char SOH = '\x01';
+
+std::atomic<std::uint64_t> g_fix_gaps{0};
+std::atomic<std::uint64_t> g_fix_gap_resyncs{0};
 
 } // namespace
 
@@ -141,6 +145,14 @@ FixMarketDataSession::FixMarketDataSession(FixSessionConfig cfg, std::uint32_t v
 }
 
 FixMarketDataSession::~FixMarketDataSession() { close_socket(); }
+
+std::uint64_t FixMarketDataSession::total_gaps() noexcept {
+    return g_fix_gaps.load(std::memory_order_relaxed);
+}
+
+std::uint64_t FixMarketDataSession::total_gap_resyncs() noexcept {
+    return g_fix_gap_resyncs.load(std::memory_order_relaxed);
+}
 
 std::string FixMarketDataSession::fix_timestamp() const {
     const std::time_t t = std::time(nullptr);
@@ -339,10 +351,12 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
         }
         if (seq > expected) {
             ++gaps_;
+            g_fix_gaps.fetch_add(1, std::memory_order_relaxed);
             const Nanos now = now_ns();
+            const int gap_ms = cfg_.gap_timeout_ms > 0 ? cfg_.gap_timeout_ms : 2000;
             if (!gap_waiting_ || now > gap_deadline_ns_) {
                 gap_waiting_    = true;
-                gap_deadline_ns_ = now + 2000000000LL;
+                gap_deadline_ns_ = now + static_cast<Nanos>(gap_ms) * 1000000LL;
                 std::printf("fixsession: seq gap %lld..%lld - ResendRequest\n",
                             static_cast<long long>(expected),
                             static_cast<long long>(seq));
@@ -353,8 +367,13 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
                 return;
             }
             gap_waiting_ = false;
-            std::printf("fixsession: gap resync at 34=%lld (no resend in 2s)\n",
-                        static_cast<long long>(seq));
+            ++gap_resyncs_;
+            g_fix_gap_resyncs.fetch_add(1, std::memory_order_relaxed);
+            // The missing range never arrived: levels are unrecoverable.
+            books_.clear();
+            std::printf("fixsession: gap resync at 34=%lld (no resend in %d ms) - depth rebuilt\n",
+                        static_cast<long long>(seq), gap_ms);
+            subscribe();
         } else {
             gap_waiting_ = false;
         }

@@ -127,6 +127,7 @@ AppConfig load_app_config(const std::string& path) {
         get_str(s, "hftfeed_sender_comp_id", cfg.hftfeed_sender_comp_id);
     cfg.hftfeed_username  = get_str(s, "hftfeed_username", cfg.hftfeed_username);
     cfg.hftfeed_symbol_key = get_str(s, "hftfeed_symbol_key", cfg.hftfeed_symbol_key);
+    cfg.fix_gap_timeout_ms = get_int(s, "fix_gap_timeout_ms", cfg.fix_gap_timeout_ms);
     cfg.ctrader_host       = get_str(s, "ctrader_host", cfg.ctrader_host);
     cfg.ctrader_port       = get_u16(s, "ctrader_port", cfg.ctrader_port);
     cfg.ctrader_client_id  = get_str(s, "ctrader_client_id", cfg.ctrader_client_id);
@@ -139,13 +140,6 @@ AppConfig load_app_config(const std::string& path) {
     cfg.cfix_target_comp_id = get_str(s, "cfix_target_comp_id", cfg.cfix_target_comp_id);
     cfg.cfix_username      = get_str(s, "cfix_username", cfg.cfix_username);
     cfg.cfix_symbol        = get_str(s, "cfix_symbol", cfg.cfix_symbol);
-    cfg.truefx_host        = get_str(s, "truefx_host", cfg.truefx_host);
-    cfg.truefx_port        = get_u16(s, "truefx_port", cfg.truefx_port);
-    cfg.truefx_pair        = get_str(s, "truefx_pair", cfg.truefx_pair);
-    cfg.truefx_symbol      = get_str(s, "truefx_symbol", cfg.truefx_symbol);
-    cfg.truefx_user        = get_str(s, "truefx_user", cfg.truefx_user);
-    cfg.truefx_poll_ms     = get_int(s, "truefx_poll_ms", cfg.truefx_poll_ms);
-    cfg.truefx_quality     = get_str(s, "truefx_quality", cfg.truefx_quality);
     cfg.entry_order_type   = get_str(s, "entry_order_type", cfg.entry_order_type);
     cfg.entry_limit_offset_points = get_num(s, "entry_limit_offset_points",
                                             cfg.entry_limit_offset_points);
@@ -163,8 +157,18 @@ AppConfig load_app_config(const std::string& path) {
     cfg.fanout_ea_ports = get_str(s, "fanout_ea_ports", cfg.fanout_ea_ports);
     cfg.fanout_multipliers = get_str(s, "fanout_multipliers", cfg.fanout_multipliers);
     cfg.compliance_path = get_str(s, "compliance_path", cfg.compliance_path);
+    cfg.venue_stats_path = get_str(s, "venue_stats_path", cfg.venue_stats_path);
     cfg.compliance_retention_days = get_int(s, "compliance_retention_days",
                                            cfg.compliance_retention_days);
+    cfg.compliance_anchor_path = get_str(s, "compliance_anchor_path",
+                                         cfg.compliance_anchor_path);
+    cfg.compliance_anchor_public_key =
+        get_str(s, "compliance_anchor_public_key",
+                cfg.compliance_anchor_public_key);
+    cfg.compliance_anchor_every = get_int(s, "compliance_anchor_every",
+                                         cfg.compliance_anchor_every);
+    cfg.report_rate_limit_per_sec = get_int(s, "report_rate_limit_per_sec",
+                                            cfg.report_rate_limit_per_sec);
     cfg.max_clock_offset_ms = get_num(s, "max_clock_offset_ms", cfg.max_clock_offset_ms);
     cfg.account_leverage = get_num(s, "account_leverage", cfg.account_leverage);
     cfg.max_margin = get_num(s, "max_margin", cfg.max_margin);

@@ -13,7 +13,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <system_error>
 #include <vector>
 
 namespace hft {
@@ -110,5 +114,75 @@ private:
     }
     SorConfig cfg_;
 };
+
+// --- R-10: venue score persistence -------------------------------------------
+// Scores are advisory (never risk-critical), but resetting them to neutral on
+// every restart hides a chronically slow or rejecting venue for a while.
+// Format: JSON Lines, one object per venue. Torn/unknown lines are ignored.
+inline bool venue_json_num(const std::string& line, const char* key, double* out) {
+    const std::string k = std::string("\"") + key + "\":";
+    const std::size_t p = line.find(k);
+    if (p == std::string::npos || out == nullptr) return false;
+    const char* first = line.c_str() + p + k.size();
+    char* end = nullptr;
+    const double v = std::strtod(first, &end);
+    if (end == first) return false;
+    *out = v;
+    return true;
+}
+
+inline bool save_venue_stats(
+    const std::string& path,
+    const std::map<std::uint32_t, VenueStats>& stats) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty())
+        std::filesystem::create_directories(parent, ec);
+    std::ofstream f(path, std::ios::trunc);
+    if (!f) return false;
+    f.precision(17);
+    for (const auto& [venue, s] : stats) {
+        f << "{\"venue\":" << venue
+          << ",\"orders\":" << s.orders
+          << ",\"fills\":" << s.fills
+          << ",\"rejects\":" << s.rejects
+          << ",\"fill_ratio\":" << s.fill_ratio
+          << ",\"reject_ratio\":" << s.reject_ratio
+          << ",\"rtt_ns\":" << s.rtt_ns << "}\n";
+    }
+    f.flush();
+    return static_cast<bool>(f);
+}
+
+inline bool load_venue_stats(
+    const std::string& path,
+    std::map<std::uint32_t, VenueStats>& stats) {
+    if (path.empty()) return false;
+    std::ifstream f(path);
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        double venue = 0.0, orders = 0.0, fills = 0.0, rejects = 0.0;
+        double fill_ratio = 1.0, reject_ratio = 0.0, rtt_ns = 0.0;
+        if (!venue_json_num(line, "venue", &venue) ||
+            !venue_json_num(line, "orders", &orders) ||
+            !venue_json_num(line, "fills", &fills) ||
+            !venue_json_num(line, "rejects", &rejects) ||
+            !venue_json_num(line, "fill_ratio", &fill_ratio) ||
+            !venue_json_num(line, "reject_ratio", &reject_ratio) ||
+            !venue_json_num(line, "rtt_ns", &rtt_ns))
+            continue; // torn/foreign line
+        VenueStats s{};
+        s.orders = static_cast<std::uint64_t>(orders);
+        s.fills = static_cast<std::uint64_t>(fills);
+        s.rejects = static_cast<std::uint64_t>(rejects);
+        s.fill_ratio = fill_ratio;
+        s.reject_ratio = reject_ratio;
+        s.rtt_ns = rtt_ns;
+        stats[static_cast<std::uint32_t>(venue)] = s;
+    }
+    return true;
+}
 
 } // namespace hft

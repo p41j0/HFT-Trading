@@ -92,6 +92,9 @@ struct FixSessionConfig {
     // Symbols per MarketDataRequest: cServer silently drops oversized 146=N
     // lists — symbol discovery uses small chunks (e.g. 20).
     int           md_chunk_size = 100;
+    // R-08: wait for a ResendRequest answer before dropping the missing depth
+    // levels and rebuilding the book from a fresh subscribe (ms).
+    int           gap_timeout_ms = 2000;
     // Multi-symbol subscription: (wire key on 55=, TickData.symbol name).
     // Empty -> fall back to the legacy single-symbol ctor arguments.
     std::vector<std::pair<std::string, std::string>> symbols;
@@ -119,6 +122,11 @@ public:
     std::uint64_t snaps_rx() const noexcept { return snaps_rx_; }
     std::uint64_t gaps() const noexcept { return gaps_; }
     std::uint64_t dupes() const noexcept { return dupes_; }
+    std::uint64_t gap_resyncs() const noexcept { return gap_resyncs_; }
+
+    // Process-wide totals for the metrics endpoint.
+    static std::uint64_t total_gaps() noexcept;
+    static std::uint64_t total_gap_resyncs() noexcept;
 
 private:
     enum class State { Disconnected, LogonSent, Subscribed };
@@ -136,7 +144,7 @@ private:
     std::string         symbol_key_;             // legacy single symbol
     std::string         symbol_name_;
     std::unordered_map<std::string, std::string> name_by_key_; // multi-symbol
-    std::unordered_map<std::string, OrderBook>  books_;        // wire key -> L2
+    std::unordered_map<std::string, OrderBook<>>  books_;        // wire key -> L2
     bool          gap_waiting_ = false;
     Nanos         gap_deadline_ns_ = 0;
     std::int64_t        out_seq_ = 1;   // 34= (141=Y resets both sides at logon)
@@ -144,6 +152,7 @@ private:
     std::uint64_t       frames_rx_ = 0;
     std::uint64_t       snaps_rx_  = 0;
     std::uint64_t       gaps_      = 0;
+    std::uint64_t       gap_resyncs_ = 0;
     std::uint64_t       dupes_     = 0;
     std::intptr_t       sock_ = -1;
     State               state_ = State::Disconnected;

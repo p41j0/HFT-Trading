@@ -38,6 +38,7 @@ struct AppConfig {
     std::uint16_t ea_port_b        = 21004; // EaOrderVenue executor for broker B
 
     // hftfeed.com FIX 4.4 fast feed (Top of Book L1, plain TCP).
+    // TRIAL POSTPONED (ditunda) by the user — mode kept for later activation.
     // Password is NOT stored here — read the HFTFEED_PASSWORD environment
     // variable at runtime so no secrets land in config files.
     std::string   hftfeed_host           = "fix-server.hftfeed.com";
@@ -45,6 +46,8 @@ struct AppConfig {
     std::string   hftfeed_sender_comp_id = "CLIENT1"; // assigned by the hftfeed portal
     std::string   hftfeed_username;                   // portal e-mail (tag 553)
     std::string   hftfeed_symbol_key   = "1013";      // EURUSD numeric key (tag 55)
+    // R-08: FIX gap timeout before dropping depth and re-subscribing (ms).
+    int           fix_gap_timeout_ms   = 2000;
     // runtime-only password (from Connections window DPAPI store or env
     // HFTFEED_PASSWORD) — never persisted in repo config files
     std::string   hftfeed_password;
@@ -69,24 +72,13 @@ struct AppConfig {
     std::string   cfix_username       = "10139618";
     std::string   cfix_symbol         = "1";    // EURUSD numeric id on demo
 
-    // TrueFX — FREE live FX tick feed (indicative; anonymous works for
-    // tests). Registered credentials via env TRUEFX_PASSWORD.
-    std::string   truefx_host        = "webrates.truefx.com";
-    std::uint16_t truefx_port        = 443;   // TLS (http 80 301-redirects here)
-    std::string   truefx_pair        = "EUR/USD";
-    std::string   truefx_symbol      = "EURUSD";
-    std::string   truefx_user;                     // optional
-    int           truefx_poll_ms     = 250;
-    std::string   truefx_quality     = "f";
-
     // Order execution venue: "stub" (default, offline synthetic fills) |
     // "ctrader" (market orders via the authenticated cTrader session) |
     // "fix" (FIX 4.4 35=D venue below; password via env FIXORDER_PASSWORD).
     std::string   order_venue         = "stub";
 
     // Multi-symbol: comma-separated TickData.symbol names, aligned by index
-    // with the per-venue symbol lists (hftfeed_symbol_key, cfix_symbol,
-    // truefx_pair, truefx_symbol).
+    // with the per-venue symbol lists (hftfeed_symbol_key, cfix_symbol).
     std::string   symbols             = "EURUSD";
 
     // Metrics (Prometheus pull): HTTP /metrics endpoint on metrics_port
@@ -152,6 +144,16 @@ struct AppConfig {
     // Compliance (#16): hash-chained audit CSV + retention + clock guard
     std::string compliance_path = "state/compliance/orders.csv";
     int         compliance_retention_days = 0; // 0 = keep forever
+    // R-10: SOR venue scores persisted across restarts (JSON Lines).
+    std::string venue_stats_path = "state/venue_stats.json";
+    // R-06: append-only signed checkpoint ledger for the compliance chain.
+    // Empty path = off. The private key path is env-only (HFT_ANCHOR_PRIVATE_KEY)
+    // so no signing material path ever lives in a repo config.
+    std::string compliance_anchor_path;
+    std::string compliance_anchor_public_key;
+    int         compliance_anchor_every = 100;
+    // R-14: EA REPORT lines drained per second (0 = unlimited)
+    int         report_rate_limit_per_sec = 200;
     double      max_clock_offset_ms = 0.0;     // 0 = clock guard off
     double      account_leverage = 0.0;        // 0 = margin check off
     double      max_margin = 0.0;              // account-ccy margin cap (0 = off)

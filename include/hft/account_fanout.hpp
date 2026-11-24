@@ -9,11 +9,12 @@
 // opposite position by accident.
 //
 // Reports from followers never reach the engine (they are internal copies);
-// only the primary account's reports bubble up. Recovery AUDIT applies to the
-// primary account only — follower positions must be flattened from their
-// terminals after a crash (documented limitation).
+// only the primary account's reports bubble up. Recovery AUDIT goes to every
+// follower too, and any follower ticket the fan-out does not own is logged
+// loudly for manual flattening (R-02: followers are never auto-adopted).
 #include "execution.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <optional>
 
@@ -43,6 +44,7 @@ public:
     bool take_audit(TerminalSnapshot& out) override;
 
     std::uint64_t skipped_followers() const noexcept { return skipped_; }
+    std::uint64_t follower_orphans() const noexcept { return follower_orphans_; }
 
 private:
     void drain_followers();
@@ -67,6 +69,7 @@ private:
     std::map<std::uint64_t, std::map<std::size_t, FollowerPos>> tickets_;
     std::map<std::uint64_t, std::map<std::size_t, FollowerPos>> pending_pos_;
     std::uint64_t skipped_ = 0;
+    std::uint64_t follower_orphans_ = 0;
 };
 
 inline std::uint64_t AccountFanout::send_order(const OrderRequest& req) {
@@ -154,9 +157,39 @@ inline bool AccountFanout::cancel_order(std::uint64_t id) {
 
 inline void AccountFanout::request_audit(const char* symbol) {
     primary_->request_audit(symbol);
+    // R-02: followers are not adopted, but their snapshots must be observed so
+    // an unmanageable leftover position is reported instead of silently lost.
+    for (auto& f : followers_)
+        f.venue->request_audit(symbol);
 }
 
 inline bool AccountFanout::take_audit(TerminalSnapshot& out) {
+    for (std::size_t i = 0; i < followers_.size(); ++i) {
+        TerminalSnapshot fs{};
+        if (!followers_[i].venue->take_audit(fs) || !fs.complete) continue;
+        for (const auto& tt : fs.tickets) {
+            bool known = false;
+            for (const auto& [pid, m] : tickets_) {
+                (void)pid;
+                const auto it = m.find(i);
+                if (it != m.end() && it->second.ticket == tt.ticket)
+                    known = true;
+            }
+            for (const auto& [pid, m] : pending_pos_) {
+                (void)pid;
+                const auto it = m.find(i);
+                if (it != m.end() && it->second.ticket == tt.ticket)
+                    known = true;
+            }
+            if (!known) {
+                ++follower_orphans_;
+                std::printf("RECOVERY follower %zu orphan t=%llu %s lots=%lld "
+                            "- close it manually (never adopted)\n",
+                            i + 1, static_cast<unsigned long long>(tt.ticket),
+                            fs.symbol.c_str(), static_cast<long long>(tt.lots));
+            }
+        }
+    }
     return primary_->take_audit(out);
 }
 

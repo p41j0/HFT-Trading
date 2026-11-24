@@ -37,7 +37,9 @@ cmake --build build_release --config Release
 Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
 `hft_tests.exe` (38 suite inti), `hft_tests_roadmap.exe` (suite recovery/
 compliance/risk/strategi baru), `hft_backtest.exe`, `hft_compliance.exe`,
-`hft_bench.exe`.
+`hft_read_tfx.exe` (arsip .tfx → CSV), `hft_bench.exe`.
+
+ONNX opsional: `cmake -S . -B build_release -DHFT_ENABLE_ONNX=ON -Donnxruntime_ROOT=<dir>`.
 
 ```bat
 build_release\Release\hft_tests.exe          rem jalankan dari REPO ROOT
@@ -70,10 +72,9 @@ scenario, dan libFuzzer 30 dtk.
 | `replay` | deterministik `data/*.fix` | replay fixtures |
 | `udp` | UDP :20001 | UDP :20002 |
 | `dpdk` | `DpdkSource` (Linux, opsional `dpdk_eal_args`) | MT5 EA feeder (TCP) |
-| `hftfeed` | hftfeed.com FIX 4.4 (trial tertunda) | MT5 EA feeder |
+| `hftfeed` | hftfeed.com FIX 4.4 (trial **DITUNDA**, belum dijadwalkan) | MT5 EA feeder |
 | `cfix` | cTrader FIX API quote (IC Markets) | MT5 EA feeder |
 | `cfix-demo` | replay | cFIX quote |
-| `truefx` / `truefx-demo` | TrueFX HTTPS (anonim = delayed) | MT5 EA / cFIX |
 | `twoleg` | MT5 feeder broker A | MT5 feeder broker B + 2 EA executor |
 
 Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
@@ -111,7 +112,10 @@ Fitur eksekusi baru (opsional, default off):
 risk: `max_drawdown_pct`, `max_vol_points`, `max_notional`,
 `account_leverage`, `max_margin`;
 compliance/recovery: `compliance_path`, `compliance_retention_days`,
-`journal_orders_path`, `heartbeat_path`, `max_clock_offset_ms`.
+`compliance_anchor_path`, `compliance_anchor_public_key`,
+`compliance_anchor_every`, `venue_stats_path`, `report_rate_limit_per_sec`,
+`fix_gap_timeout_ms`, `journal_orders_path`, `heartbeat_path`,
+`max_clock_offset_ms`.
 
 ---
 
@@ -122,11 +126,11 @@ Kebijakan repo: **tidak ada secret di file config**.
 | Sumber | Dipakai untuk |
 |---|---|
 | Env `CFIXAPI_PASSWORD` | password FIX cTrader/cFIX |
-| Env `HFTFEED_PASSWORD` | hftfeed |
-| Env `TRUEFX_PASSWORD` / `TRUEFX_USER` | TrueFX real-time |
+| Env `HFTFEED_PASSWORD` | hftfeed (trial ditunda) |
 | Env `CTRADER_CLIENT_SECRET` / `CTRADER_ACCESS_TOKEN` | cTrader OpenAPI |
 | Env `EA_AUTH_TOKEN` | token bridge EA (harus sama dengan `InpAuthToken` di EA) |
 | Env `METRICS_TOKEN` | bearer `/metrics` & dashboard |
+| Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat penandatangan anchor (bukan isi key; di luar repo) |
 | UI **Connections** → Save | profil MT5 / cTrader FIX / hftfeed, DPAPI di `%LOCALAPPDATA%\hft-platform\connections.json` |
 
 Engine membaca store DPAPI **hanya bila file benar-benar ada** (default built-in
@@ -259,8 +263,41 @@ hft_compliance config\oneleg_xauusd.json state\compliance\orders.csv
 - Retensi: `compliance_retention_days` menghapus file lama di direktori compliance.
 - Setiap start engine menulis baris `kind=3 SESSION_START` sehingga id order yang
   berulang antar-restart dapat dipisahkan.
-- Batas: hash-chain ini tamper-*evident*, bukan signed-WORM; submission XML ARM
-  ke venue/ARM tetap di luar repo.
+- Batas: hash-chain ini tamper-*evident*; submission XML ARM ke venue/ARM tetap
+  di luar repo.
+
+### Anchor bertanda tangan (R-06)
+
+Rewriter lokal bisa menghitung ulang seluruh CSV dari GENESIS. Anchor append-only
+menyimpan checkpoint yang *ditandatangani* ECDSA P-256 (mbedTLS vendored) di file
+terpisah, sehingga rewrite penuh tetap terdeteksi saat verifikasi silang.
+
+```bat
+hft_compliance --anchor-keygen state\compliance\anchor.key state\compliance\anchor.pub
+hft_compliance --verify-anchor state\compliance\anchor.log state\compliance\orders.csv
+hft_compliance --anchor-head state\compliance\anchor.log
+```
+
+Config engine (path publik boleh di repo; **private key hanya env**):
+
+| Key | Arti |
+|---|---|
+| `compliance_anchor_path` | ledger checkpoint, mis. `state/compliance/anchor.log` |
+| `compliance_anchor_public_key` | PEM publik untuk verifikasi |
+| `compliance_anchor_every` | tulis checkpoint tiap N event (default 100) |
+| Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat; bila diset tiap checkpoint ditandatangani |
+| Env `HFT_ANCHOR_PUBLIC_KEY` | override path publik untuk `--verify-anchor` |
+
+- Format baris: `A|1|<events>|<chain_hash>|<ts_ns>|<prev_record_hash>|<sig_hex|->`
+  dengan `prev_record_hash` = SHA-256 baris checkpoint sebelumnya (`GENESIS_A` awal).
+- `verify` fail-closed: ledger hilang/korup, urutan hash putus, tanda tangan salah,
+  atau CSV lebih pendek dari checkpoint terakhir → gagal.
+- `--verify-anchor` memeriksa **seluruh** rantai CSV lalu mencocokkan setiap
+  checkpoint; `--anchor-head` mencetak checkpoint terakhir untuk diekspor ke
+  media WORM/off-host (objektif: salinan lokal tidak bisa memalsukan anchor yang
+  sudah diekspor).
+- Anchor menulis check point tiap `every` event; ekor < `every` tidak tercakup
+  sampai checkpoint berikutnya. Private key tidak pernah ditulis ke config repo.
 
 ---
 
@@ -357,6 +394,8 @@ dengan corpus `fuzz/corpus/`.
 - Tick archive dapat dienkripsi saat diam (`persist_encrypt`, TFWE v2
   AES-256-CTR+HMAC, kunci DPAPI). Pembaca TFWE belum disertakan di tools;
   gunakan kunci `state/ticks.key` dan `open_tick_record` bila menulis tool arsip.
-- Audit-chain tanpa anchor eksternal dan tanpa XML ARM submission.
+- Audit-chain: `compliance_anchor_path/year` opsional menulis checkpoint ECDSA
+  P-256; verifikasi silang dengan `hft_compliance --verify-anchor`. Ekspor
+  anchor ke media WORM/off-host dan XML ARM tetap prosedur deployment.
 - Jaringan broker, MT5 VPS, dan hardware timestamping bersifat operasional
   (di luar repo).

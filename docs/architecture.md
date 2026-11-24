@@ -13,9 +13,9 @@ the process model, data flow, protocols and the recovery/security design.
 └──────────┬─────────────────┘        └──────────────────────────────┘
            │ TCP (loopback)
    ┌───────┴────────┬───────────────────┬──────────────────┐
-   │ MT5 EA bridge  │ cFIX FIX 4.4      │ hftfeed/TrueFX   │
+   │ MT5 EA bridge  │ cFIX FIX 4.4      │ hftfeed (trial)  │
    │ :21003 / :21004│ quotes/trade      │ fast feed        │
-   │ MqlPriceFeeder │ (TLS/plain)       │ (TCP/HTTPS)      │
+   │ MqlPriceFeeder │ (TLS/plain)       │ postponed        │
    │ MqlTradeExecutor│                  │                  │
    └────────────────┘                   └──────────────────┘
 ```
@@ -156,15 +156,15 @@ One fixed shared-memory allocation, three zones:
 ## 9. Security posture
 
 - Secrets never in repo configs: env vars only (`CFIXAPI_PASSWORD`,
-  `HFTFEED_PASSWORD`, `TRUEFX_PASSWORD`, `CTRADER_*`, `EA_AUTH_TOKEN`,
-  `METRICS_TOKEN`) or the DPAPI-encrypted Connections store outside the repo
+  `HFTFEED_PASSWORD`, `CTRADER_*`, `EA_AUTH_TOKEN`, `METRICS_TOKEN`) or the
+  DPAPI-encrypted Connections store outside the repo
   (`%LOCALAPPDATA%\hft-platform\connections.json`).
 - EA listener binds `127.0.0.1`; optional `EA_AUTH_TOKEN` — the EA sends
   `AUTH|token` after connect, the engine drops unauthenticated traffic.
 - Metrics binds `127.0.0.1`; optional `Authorization: Bearer` token.
-- TLS (vendored mbedTLS) for cTrader OpenAPI and TrueFX HTTPS; cFIX quote
+- TLS (vendored mbedTLS) for cTrader OpenAPI; cFIX quote
   proven on plain 5201 (SSL 5211 supported by config); hftfeed plain TCP
-  per provider. EA bridge is plaintext but loopback-only + AUTH token; MQL5
+  per provider (trial postponed). EA bridge is plaintext but loopback-only + AUTH token; MQL5
   sockets expose no TLS API, so TLS there requires an external terminator.
 - Tick archive at rest: optional TFWE v2 (AES-256-CTR + HMAC-SHA256), key
   wrapped with DPAPI (`state/ticks.key`), tamper-evident per record.

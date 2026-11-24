@@ -62,7 +62,7 @@ Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
       scheduler.hpp                per-symbol routing + priority round-robin
       ui_bridge.hpp                shared-memory snapshot/audit/command rings
       connections.hpp              DPAPI connection profiles (MT5/cFIX/...)
-      metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp truefx_source.hpp
+      metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
@@ -70,7 +70,7 @@ Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
     config/                        run configs + risk_limits.json
     tests/test_core.cpp            core suite (38)
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
-    tools/                         screenshot, tick scanner, ML trainer
+    tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
 
 ## Build
@@ -90,10 +90,9 @@ from the REPO ROOT (the ML fixture `models/` is resolved relative to CWD).
 | `replay` | deterministic `data/*.fix` | replay fixtures |
 | `udp` | UDP :20001 | UDP :20002 |
 | `dpdk` | `DpdkSource` (Linux, optional) | MT5 EA feeder |
-| `hftfeed` | hftfeed.com FIX 4.4 (pending trial) | MT5 EA feeder |
+| `hftfeed` | hftfeed.com FIX 4.4 (trial postponed) | MT5 EA feeder |
 | `cfix` | cTrader FIX API quotes (IC Markets) | MT5 EA feeder |
 | `cfix-demo` | replay | live cFIX quotes |
-| `truefx` / `truefx-demo` | TrueFX HTTPS (anonymous=delayed) | MT5 EA / cFIX |
 | `twoleg` | MT5 feeder A | MT5 feeder B + EA executors A/B |
 
 Execution venues (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`,
@@ -111,11 +110,16 @@ optional `EA_AUTH_TOKEN`).
 - TwoLeg: `hedge_mirror`, `exit_mode: "combined_gap"`, `combined_target_points`,
   `leg_tp_points`, `leg_sl_points`.
 - Security: secrets ONLY via env (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`,
-  `TRUEFX_PASSWORD`, `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or the DPAPI
+  `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or the DPAPI
   store written by the UI Connections tab
   (`%LOCALAPPDATA%\hft-platform\connections.json`). Nothing secret in configs.
-- Recovery: journal `state/positions.journal` (O/C records), EA AUDIT ticket
-  snapshots, watchdog 5 s REPORT deadline + 3 s probe window.
+- Recovery: journal `state/positions.journal` (O/C + P pair records), EA AUDIT
+  ticket snapshots, watchdog 5 s REPORT deadline + 3 s probe window, resting
+  order sweep at startup.
+- Compliance anchor (R-06): `compliance_anchor_path` + `compliance_anchor_every`
+  write ECDSA P-256 checkpoints (`A|1|…`); the signing key path is env-only
+  (`HFT_ANCHOR_PRIVATE_KEY`), never a repo config. Verify with
+  `hft_compliance --verify-anchor`.
 - Persistence: `persist_ticks` -> `ticks/TFW1` binary (kdb/ClickHouse
   importable); metrics `metrics_port` (loopback, optional bearer token).
 
@@ -142,22 +146,24 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 8 | Co-location/VPS | OUT OF SCOPE — operational provisioning (docs/colocation.md is a decision matrix only) |
 | 9 | DPDK bare-metal/hugepages/timestamps | DONE (software) — af_packet verified; `dpdk_eal_args` override + lcore/socket/hugepage preflight logging; physical NIC & hardware timestamping are ops/bare-metal, out of scope |
 | 10 | UDP multicast | DONE — UdpSource group join (IP_ADD_MEMBERSHIP) + fast_udp_group/slow_udp_group |
-| 11 | Multi-account scheduler | DONE — AccountFanout follower EA ports × multipliers with per-account ticket translation (recovery=primary only) |
+| 11 | Multi-account scheduler | DONE — AccountFanout follower EA ports × multipliers with per-account ticket translation; follower AUDIT now logs orphan positions (never auto-adopts) |
 | 12 | State persistence & supervisor | DONE — position+order journals, heartbeat file, tools/run_supervisor.ps1 (restart, log rotation, heartbeat staleness) |
 | 13 | Limit/stop/post-only/iceberg/TWAP/VWAP | DONE — limit/stop/post-only wire + EA pending orders & cancel-on-watchdog; TWAP/VWAP planner + live child-order slicing (algo_execution/algo_slices/algo_interval_ms/algo_min_qty_micro) |
 | 14 | Full risk suite (VaR/DD/credit/slip/TCA) | DONE — drawdown breaker, vol filter, credit cap, leverage margin cap, unrealized MTM, slippage/TCA + VaR99 gauges |
 | 15 | Multi-venue 5+ with scoring | DONE — extra_ea_ports/extra_feed_ports (venues 4,5,...) + SOR venue scoring |
-| 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain, hft_compliance exporter (RTS-style CSV + best-ex), surveillance (self-cross/reject spike/OTR), clock guard, retention; XML ARM submission + LEI registry still external |
-| 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token, tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
+| 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain + ECDSA P-256 signed anchor ledger (`--anchor-keygen/--verify-anchor/--anchor-head`), hft_compliance exporter (RTS-style CSV + best-ex), surveillance, clock guard gate/alert, retention; XML ARM submission + LEI registry still external |
+| 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token (constant-time compare + report rate limit), tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
 | 18 | CI/CD | DONE — .github/workflows/ci.yml (Win MSVC + Linux, ASan/UBSan, coverage, chaos, fuzz) |
 | 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 30 (gcov baseline 39.3%), ratchet toward 95) |
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
+| 21 | Tick archive reader | DONE — `tools/read_tfx.cpp` (`hft_read_tfx`): TFW1/TFWE v2 → CSV, per-record HMAC verification |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (host-dependent: parse 24ns, lots 33ns, strategy 40ns, risk 230ns, EA order 510ns; all CPU KPIs within budget) |
 | 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` (momentum/meanrev, latency/slippage/fees, JSON+CSV). TwoLeg not simulated |
 | 24 | Synthetic tick generator | DONE — `tools/make_ticks.py` (TFW1, 2 venues + lag) |
 | 25 | Fuzz FIX parser/parse_px | DONE — fuzz/fuzz_fix.cpp libFuzzer + corpus; hostile-input corpus test in roadmap suite |
 | 26 | README current | DONE |
 | 27 | Runbook + architecture docs | DONE |
+| 28 | §6 residual-risk fixes | DONE — pair journal/recovery, follower audit warnings, resting-order sweep, signed anchor, FIX gap re-subscribe, algo plan journal, venue-stat persistence, OrderBook depth template, TFX reader, report rate limit, clock gate/alert; ONNX CI + 95% coverage remain deployment gates |
 
 **Scope note:** operational provisioning (FPGA firmware, co-location
 contracts/fiber, UPS/redundant power, DR site, SOC 2, MiFID reporting

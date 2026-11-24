@@ -70,7 +70,6 @@ add_library(hft_core
     src/market_data/fix_session.cpp
     src/market_data/tls_mbedtls.cpp
     src/market_data/ctrader_session.cpp
-    src/market_data/truefx_source.cpp
     src/strategy/momentum_arbitrage.cpp
     src/strategy/two_leg_spread.cpp
     src/strategy/breakout.cpp
@@ -87,6 +86,7 @@ add_library(hft_core
     src/persistence/tick_writer.cpp
     src/persistence/tick_crypto.cpp
     src/compliance/compliance.cpp
+    src/compliance/anchor.cpp
     src/config/config.cpp
     src/ui/ui_bridge.cpp
     src/execution/recovery.cpp
@@ -153,6 +153,9 @@ target_link_libraries(hft_backtest PRIVATE hft_core)
 
 add_executable(hft_compliance apps/compliance/main.cpp)
 target_link_libraries(hft_compliance PRIVATE hft_core)
+
+add_executable(hft_read_tfx tools/read_tfx.cpp)
+target_link_libraries(hft_read_tfx PRIVATE hft_core)
 
 add_executable(hft_bench bench/hft_bench.cpp)
 target_link_libraries(hft_bench PRIVATE hft_core)

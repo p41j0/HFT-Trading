@@ -39,6 +39,28 @@ static int failures = 0;
         }                                                               \
     } while (0)
 
+// Recompute every chain hash after editing the first event's timestamp:
+// exactly what an operator with file access could do locally.
+static void rewrite_compliance_chain(const std::string& path) {
+    std::ifstream in(path);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+    in.close();
+    std::ofstream out(path, std::ios::trunc);
+    std::string prev = "GENESIS";
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i == 0 || lines[i].empty()) { out << lines[i] << '\n'; continue; }
+        const std::size_t hc = lines[i].rfind(',');
+        const std::size_t pc = lines[i].rfind(',', hc - 1);
+        std::string row = lines[i].substr(0, pc);
+        if (i == 1) row[0] = '9';
+        const std::string h = sha256_hex(prev + "|" + row);
+        out << row << ',' << prev << ',' << h << '\n';
+        prev = h;
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -81,7 +103,18 @@ int main() {
         CHECK(j.enabled());
         CHECK(j.append_open("XAUUSDs", 335410, Side::Buy, 1, 358615000000LL, 111));
         CHECK(j.append_open("XAUUSDs", 335716, Side::Sell, 1, 358698000000LL, 222));
+        CHECK(j.append_open("XAUUSDs", 888888, Side::Buy, 1, 358700000000LL, 223));
         CHECK(j.append_close("XAUUSDs", 335410, 333));
+        // R-01: pair records round-trip; PC closes the journal entry.
+        CHECK(j.append_pair({42, 335716, 3, 888888, 2, 12345, 0, 444}));
+        CHECK(j.append_pair({43, 335716, 3, 999999, 2, 777, 1, 555}));
+        CHECK(j.append_pair({44, 335716, 3, 999999, 2, 778, 1, 557}));
+        CHECK(j.append_pair_close(43, 666));
+        const auto pairs = j.open_pairs();
+        CHECK(pairs.size() == 2 && pairs[0].pair_id == 42);
+        CHECK(pairs[0].ticket_a == 335716 && pairs[0].ticket_b == 888888);
+        CHECK(pairs[0].entry_gap == 12345 && pairs[0].pair_kind == 0);
+        CHECK(pairs[1].pair_id == 44);
         // torn tail must be ignored by load()
         std::FILE* f = std::fopen(p.c_str(), "ab");
         CHECK(f != nullptr);
@@ -90,7 +123,7 @@ int main() {
             std::fclose(f);
         }
         auto open = j.open_tickets();
-        CHECK(open.size() == 1);
+        CHECK(open.size() == 2);
         CHECK(open.count(335410) == 0);
         CHECK(open.count(335716) == 1);
         CHECK(open.count(99) == 0);
@@ -101,9 +134,14 @@ int main() {
         snap.symbol   = "XAUUSDs";
         snap.complete = true;
         snap.tickets.push_back({335716, 1, 1, 358698000000LL}); // adopt
+        snap.tickets.push_back({888888, 0, 1, 358700000000LL}); // adopt pair b
         snap.tickets.push_back({999999, 0, 1, 350000000000LL}); // unknown
-        auto plan = build_recovery_plan(open, snap);
-        CHECK(plan.adopt.size() == 1 && plan.adopt[0].ticket == 335716);
+        auto plan = build_recovery_plan(open, snap, pairs);
+        CHECK(plan.adopt.size() == 2);
+        CHECK(plan.adopt_pairs.size() == 1 &&
+              plan.adopt_pairs[0].pair_id == 42);
+        CHECK(plan.drop_pairs.size() == 1 &&
+              plan.drop_pairs[0].pair_id == 44);
         CHECK(plan.close_unknown.size() == 1 &&
               plan.close_unknown[0].ticket == 999999);
         CHECK(plan.drop_stale.empty());
@@ -137,6 +175,7 @@ int main() {
         CHECK(ea_auth_matches("", "REPORT|x"));
         CHECK(ea_auth_matches("abc", "AUTH|abc"));
         CHECK(!ea_auth_matches("abc", "AUTH|abd"));
+        CHECK(!ea_auth_matches("abc", "AUTH|abc|extra"));
         CHECK(!ea_auth_matches("abc", "REPORT|1|FILLED|0.01|1|2"));
         CHECK(!ea_auth_matches("abc", "AUTH|"));
     }
@@ -239,7 +278,7 @@ int main() {
 
     // OrderBook: delta updates, best/microprice/imbalance, depth cap.
     {
-        OrderBook ob;
+        OrderBook<> ob;
         ob.apply({Side::Buy, MdUpdateAction::New, 1084500000, 2.0});
         ob.apply({Side::Buy, MdUpdateAction::New, 1084490000, 3.0});
         ob.apply({Side::Sell, MdUpdateAction::New, 1084510000, 4.0});
@@ -259,7 +298,72 @@ int main() {
         for (int i = 0; i < 30; ++i)
             ob.apply({Side::Buy, MdUpdateAction::New,
                       static_cast<Px>(1084000000 - i * 1000), 1.0});
-        CHECK(ob.bid_levels() == OrderBook::kDepth);
+        CHECK(ob.bid_levels() == OrderBook<>::kDepth);
+    }
+
+    // R-11: compile-time depth and per-book sequence gap counter.
+    {
+        OrderBook<4> deeper;
+        for (int i = 0; i < 6; ++i)
+            deeper.apply({Side::Sell, MdUpdateAction::New,
+                          static_cast<Px>(1084500000 + i * 1000), 1.0});
+        CHECK(deeper.ask_levels() == 4);
+        CHECK(deeper.seq_gaps() == 0);
+        deeper.note_sequence(10);
+        deeper.note_sequence(11);
+        CHECK(deeper.seq_gaps() == 0);
+        deeper.note_sequence(13);
+        CHECK(deeper.seq_gaps() == 1);
+    }
+
+    // R-03: encrypted .tfx archive decodes with the reader primitives.
+    {
+        const std::string dir = "test_tmp_tfx";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string keyp = dir + "/ticks.key";
+        {
+            TickWriter w(dir, "enc", true, keyp);
+            CHECK(w.ok());
+            TickData t{};
+            t.venue_id = 2;
+            t.receive_ts_ns = 5000;
+            t.exchange_ts_ns = 4000;
+            t.bid = 1084500000;
+            t.ask = 1084510000;
+            t.bid_size = 1.5;
+            t.ask_size = 2.5;
+            std::strncpy(t.symbol, "XAUUSDs", sizeof(t.symbol) - 1);
+            w.write(t);
+            w.flush();
+        }
+        TickKey key{};
+        CHECK(load_or_create_tick_key(keyp, key));
+        std::FILE* tf = std::fopen((dir + "/enc.tfx").c_str(), "rb");
+        CHECK(tf != nullptr);
+        if (tf != nullptr) {
+            char magic[4] = {};
+            std::uint32_t ver = 0;
+            std::uint64_t start = 0;
+            std::uint8_t iv[16] = {};
+            std::uint8_t sealed[kTickSealedSize] = {};
+            CHECK(std::fread(magic, 1, 4, tf) == 4);
+            CHECK(std::memcmp(magic, "TFWE", 4) == 0);
+            CHECK(std::fread(&ver, sizeof(ver), 1, tf) == 1 && ver == 2);
+            CHECK(std::fread(&start, sizeof(start), 1, tf) == 1);
+            CHECK(std::fread(iv, 1, sizeof(iv), tf) == sizeof(iv));
+            CHECK(std::fread(sealed, 1, sizeof(sealed), tf) ==
+                  sizeof(sealed));
+            TickRecord rec{};
+            CHECK(open_tick_record(key, iv, 0, sealed, &rec));
+            CHECK(rec.venue_id == 2);
+            CHECK(rec.receive_ns == 5000 && rec.exchange_ns == 4000);
+            CHECK(rec.bid == 1084500000 && rec.ask == 1084510000);
+            sealed[3] ^= 0x01;
+            CHECK(!open_tick_record(key, iv, 0, sealed, &rec));
+            std::fclose(tf);
+        }
+        std::filesystem::remove_all(dir);
     }
 
     // FeatureStore: rolling features + <2 us compute budget.
@@ -363,6 +467,11 @@ int main() {
         CHECK(oj.append_report(1, "FILLED", 1, 1084560000, 555, 200));
         CHECK(oj.append_send(2, "EURUSD", Side::Sell, 1, 1084570000, 2, 300));
         CHECK(oj.lines() == 3);
+        // R-05: id 2 sent but did not report: still a resting candidate.
+        const auto pend = oj.pending_order_ids();
+        CHECK(pend.size() == 1 && pend[0] == 2);
+        CHECK(oj.append_report(2, "REJECTED", 0, 0, 0, 400));
+        CHECK(oj.pending_order_ids().empty());
         std::filesystem::remove_all(dir);
     }
 
@@ -475,9 +584,46 @@ int main() {
         SmartOrderRouter r2(sc);
         auto one = r2.route(Side::Buy, 10, qs, stats);
         CHECK(one.size() == 1 && one[0].venue_id == 2 && one[0].lots == 10);
+
+        // Health and latency penalties can move the route to the runner-up.
+        sc.health_penalty_points = 500.0;
+        r2.set_config(sc);
+        std::map<std::uint32_t, VenueStats> sick;
+        sick[2].reject_ratio = 1.0;
+        auto avoid = r2.route(Side::Buy, 10, qs, sick);
+        CHECK(avoid.size() == 1 && avoid[0].venue_id == 3);
+        sc.health_penalty_points = 0.0;
+        sc.latency_penalty_points = 500.0;
+        r2.set_config(sc);
+        sick[2].reject_ratio = 0.0;
+        sick[2].rtt_ns = 1000000000.0;
+        auto slow = r2.route(Side::Buy, 10, qs, sick);
+        CHECK(slow.size() == 1 && slow[0].venue_id == 3);
+
         std::vector<VenueQuote> stale_only;
         stale_only.push_back({2, 0, 0, 0, false});
         CHECK(r2.route(Side::Buy, 10, stale_only, stats).empty());
+    }
+
+    // R-10: venue scores survive a restart (JSON Lines file).
+    {
+        const std::string path = "test_tmp_venue_stats.json";
+        std::filesystem::remove(path);
+        std::map<std::uint32_t, VenueStats> src;
+        src[2].orders = 40;
+        src[2].fills = 35;
+        src[2].rejects = 5;
+        src[2].fill_ratio = 0.875;
+        src[2].reject_ratio = 0.125;
+        src[2].rtt_ns = 4200000.0;
+        CHECK(save_venue_stats(path, src));
+        std::map<std::uint32_t, VenueStats> dst;
+        CHECK(load_venue_stats(path, dst));
+        CHECK(dst.size() == 1);
+        CHECK(dst[2].orders == 40 && dst[2].fills == 35 && dst[2].rejects == 5);
+        CHECK(std::fabs(dst[2].fill_ratio - 0.875) < 1e-12);
+        CHECK(std::fabs(dst[2].rtt_ns - 4200000.0) < 1e-9);
+        std::filesystem::remove(path);
     }
 
     // Account fan-out: follower multiplier + ticket translation on close.
@@ -570,6 +716,148 @@ int main() {
         std::filesystem::remove_all(dir);
     }
 
+    // R-06: ECDSA-signed anchor ledger cross-checks the compliance chain.
+    {
+        const std::string dir = "test_tmp_anchor";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string csv = dir + "/orders.csv";
+        const std::string ledger = dir + "/anchor.log";
+        const std::string priv = dir + "/anchor.key";
+        const std::string pub = dir + "/anchor.pub";
+        CHECK(ComplianceAnchor::generate_keypair(priv, pub));
+        CHECK(!ComplianceAnchor::generate_keypair(priv, pub)); // no clobber
+
+        ComplianceLog log(csv);
+        ComplianceAnchor anc(ledger, pub, priv, 2);
+        CHECK(anc.signing());
+        log.set_anchor(&anc, 2);
+        for (int i = 0; i < 5; ++i) {
+            ComplianceEvent e{};
+            e.ts_ns = 1000 + i;
+            e.kind = 1;
+            e.order_id = static_cast<std::uint64_t>(i + 1);
+            e.symbol = "EURUSD";
+            e.side = Side::Buy;
+            e.qty = 1;
+            e.price = 108450000 + i;
+            e.venue = 2;
+            e.status = "SENT_ENTRY";
+            CHECK(log.append(e));
+        }
+        CHECK(anc.checkpoints() == 2);
+        std::string err;
+        CHECK(anc.verify(csv, &err));
+
+        // head() exposes the latest checkpoint for WORM export.
+        std::uint64_t hc = 0;
+        std::string chain, record, herr;
+        CHECK(ComplianceAnchor::head(ledger, &hc, &chain, &record, &herr));
+        CHECK(hc == 4);
+
+        std::string good;
+        {
+            std::ifstream in(csv);
+            good.assign(std::istreambuf_iterator<char>(in),
+                        std::istreambuf_iterator<char>());
+        }
+
+        // A single-byte edit of a chained row breaks checkpoint cross-check.
+        {
+            std::string bad = good;
+            const std::size_t p = bad.find("EURUSD");
+            if (p != std::string::npos) bad[p] = 'X';
+            std::ofstream out(csv, std::ios::trunc);
+            out << bad;
+        }
+        CHECK(!anc.verify(csv, &err));
+        {
+            std::ofstream out(csv, std::ios::trunc);
+            out << good;
+        }
+        CHECK(anc.verify(csv, &err));
+
+        // Tail truncation past the last checkpoint must be rejected.
+        {
+            std::size_t cut = 0;
+            for (int i = 0; i < 4; ++i) cut = good.find('\n', cut) + 1;
+            std::ofstream out(csv, std::ios::trunc);
+            out << good.substr(0, cut);
+        }
+        CHECK(!anc.verify(csv, &err));
+
+        // A fully re-hashed file satisfies the local chain verifier, but the
+        // signed out-of-band checkpoints still catch the rewrite.
+        {
+            std::ofstream out(csv, std::ios::trunc);
+            out << good;
+        }
+        CHECK(anc.verify(csv, &err));
+        rewrite_compliance_chain(csv);
+        ComplianceLog rewritten(csv);
+        CHECK(rewritten.verify());
+        CHECK(!anc.verify(csv, &err));
+
+        // Editing the ledger's chain hash breaks its ECDSA signature.
+        {
+            std::ofstream out(csv, std::ios::trunc);
+            out << good;
+        }
+        CHECK(anc.verify(csv, &err));
+        std::string led;
+        {
+            std::ifstream in(ledger);
+            led.assign(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+        }
+        const std::string good_led = led;
+        const std::size_t b1 = led.find("|1|");
+        const std::size_t b2 = led.find('|', b1 + 3);
+        if (b2 != std::string::npos)
+            led[b2 + 1] = led[b2 + 1] == 'a' ? 'b' : 'a';
+        {
+            std::ofstream out(ledger, std::ios::trunc);
+            out << led;
+        }
+        CHECK(!anc.verify(csv, &err));
+        {
+            std::ofstream out(ledger, std::ios::trunc);
+            out << good_led;
+        }
+        CHECK(anc.verify(csv, &err));
+
+        // Unsigned ledgers still bind the CSV (rewrite/truncation detected).
+        const std::string csv2 = dir + "/unsigned.csv";
+        const std::string ledger2 = dir + "/unsigned.log";
+        ComplianceLog ulog(csv2);
+        ComplianceAnchor uanc(ledger2);
+        ulog.set_anchor(&uanc, 1);
+        ComplianceEvent ue{};
+        ue.ts_ns = 2000;
+        ue.kind = 1;
+        ue.symbol = "EURUSD";
+        ue.status = "SENT_ENTRY";
+        CHECK(ulog.append(ue));
+        CHECK(!uanc.signing());
+        CHECK(uanc.verify(csv2, &err));
+
+        // Restart resumes the event index from the file, so checkpointing
+        // continues instead of failing the "count increasing" guard.
+        ComplianceLog rlog(csv);
+        ComplianceAnchor ranc(ledger, pub, priv, 2);
+        rlog.set_anchor(&ranc, 2);
+        ComplianceEvent re{};
+        re.ts_ns = 5000;
+        re.kind = 1;
+        re.symbol = "EURUSD";
+        re.status = "SENT_ENTRY";
+        CHECK(rlog.append(re));
+        CHECK(ranc.checkpoints() == 3);
+        CHECK(ranc.verify(csv, &err));
+
+        std::filesystem::remove_all(dir);
+    }
+
     // Compliance surveillance: self-cross, reject spike, OTR, clock guard.
     {
         Surveillance s(Surveillance::Config{});
@@ -608,7 +896,7 @@ int main() {
         CHECK(r.depth[0].side == Side::Buy && r.depth[0].price == 108500000);
         CHECK(r.depth[1].side == Side::Sell && r.depth[1].size == 15.0);
 
-        OrderBook book;
+        OrderBook<> book;
         for (std::size_t i = 0; i < r.depth_count; ++i) book.apply(r.depth[i]);
         Px bp = 0, ap = 0;
         double bs = 0, as = 0;

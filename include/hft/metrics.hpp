@@ -45,6 +45,14 @@ struct MetricsSnap {
     std::atomic<std::uint64_t> slip_n{0};            // fills measured
     std::atomic<std::int64_t>  unrealized_cents{0};  // mark-to-market P&L x100
     std::atomic<std::int64_t>  var99_cents{0};       // historical VaR 99 x100
+    // R-15 clock discipline: median exchange-vs-local offset, breach flag.
+    std::atomic<std::int64_t>  clock_offset_us{0};
+    std::atomic<int>           clock_breached{0};
+    // R-08 FIX market-data sequence gaps / depth rebuilds.
+    std::atomic<std::uint64_t> fix_gaps{0};
+    std::atomic<std::uint64_t> fix_gap_resyncs{0};
+    // R-02 follower positions outside the fan-out ticket map.
+    std::atomic<std::uint64_t> fanout_orphans{0};
 
     // per-symbol gauges (slot index = engine index)
     std::atomic<std::uint64_t> sym_orders[kMaxMetricSymbols];

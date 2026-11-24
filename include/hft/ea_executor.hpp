@@ -67,6 +67,15 @@ public:
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }
 
+    // R-14: cap REPORT lines returned to the hot path per wall-clock second.
+    // Excess reports stay queued (never dropped); 0 disables the cap.
+    void set_report_rate_limit(int per_sec) noexcept {
+        report_budget_per_sec_ = per_sec > 0 ? per_sec : 0;
+    }
+    std::uint64_t rate_limited_polls() const noexcept {
+        return rate_limited_polls_;
+    }
+
 private:
     void accept_client();
     void send_line(const std::string& line);
@@ -86,6 +95,10 @@ private:
     bool            need_flush_ = false;                 // flush on EA attach
     std::uint64_t next_id_  = 1;   // starts at id_base
     std::uint64_t dropped_  = 0;
+    int             report_budget_per_sec_ = 200;
+    int             report_budget_ = 0;
+    Nanos           report_budget_ns_ = 0;
+    std::uint64_t   rate_limited_polls_ = 0;
 };
 
 } // namespace hft

@@ -129,6 +129,16 @@ void handle_scrape(int client, const MetricsSnap& snap,
               static_cast<double>(snap.unrealized_cents.load(std::memory_order_relaxed)) / 100.0);
         gauge("hft_var99", "historical VaR 99% of trade returns (ccy)",
               static_cast<double>(snap.var99_cents.load(std::memory_order_relaxed)) / 100.0);
+        gauge("hft_clock_offset_ms", "median exchange-vs-local clock offset (ms)",
+              static_cast<double>(snap.clock_offset_us.load(std::memory_order_relaxed)) / 1000.0);
+        gauge("hft_clock_breached", "1 when the clock offset limit is breached",
+              static_cast<double>(snap.clock_breached.load(std::memory_order_relaxed)));
+        gauge("hft_fix_gaps_total", "FIX market-data sequence gaps detected",
+              static_cast<double>(snap.fix_gaps.load(std::memory_order_relaxed)));
+        gauge("hft_fix_gap_resyncs_total", "FIX depth books rebuilt after gap timeout",
+              static_cast<double>(snap.fix_gap_resyncs.load(std::memory_order_relaxed)));
+        gauge("hft_fanout_orphans", "follower positions not owned by the fan-out map",
+              static_cast<double>(snap.fanout_orphans.load(std::memory_order_relaxed)));
     }
 
     // ML Online Learning metrics

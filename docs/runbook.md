@@ -21,8 +21,7 @@ attachment, tokens, incident playbooks and crash recovery. Commands assume
 | Env var | Used by |
 |---|---|
 | `CFIXAPI_PASSWORD` | cFIX quote/trade sessions (IC Markets FIX API) |
-| `HFTFEED_PASSWORD` | hftfeed fast leg (trial pending) |
-| `TRUEFX_PASSWORD` | TrueFX registered feed |
+| `HFTFEED_PASSWORD` | hftfeed fast leg (trial postponed) |
 | `CTRADER_CLIENT_SECRET` / `CTRADER_ACCESS_TOKEN` | cTrader OpenAPI |
 | `EA_AUTH_TOKEN` | EA bridge enforcement (`AUTH|token`); empty = off |
 | `METRICS_TOKEN` | Prometheus bearer token; empty = open (loopback only) |

@@ -143,7 +143,17 @@ public:
 
     // Hedge-pair lifecycle (called by main once the pair is live / closed).
     void begin_pair() { pair_open_ = true; }
+    // R-01: restore a pair journaled before a restart, including its locked
+    // entry gap so the combined exit remains correct.
+    void begin_pair(int kind, Px entry_gap) noexcept {
+        pair_kind_      = kind;
+        pair_entry_gap_ = entry_gap;
+        pair_open_      = true;
+    }
     void end_pair() { pair_open_ = false; }
+    int pair_kind() const noexcept { return pair_kind_; }
+    Px  pair_entry_gap() const noexcept { return pair_entry_gap_; }
+    bool pair_open() const noexcept { return pair_open_; }
 
 private:
     void evaluate();

@@ -1,8 +1,10 @@
 #pragma once
 // L2 order book with delta updates + microprice (roadmap #7).
 //
-// Fixed depth (10 levels per side) is enough for top-of-book strategies while
-// keeping the hot path allocation-free. Updates are applied as deltas
+// Fixed depth per side (default 10) is enough for top-of-book strategies while
+// keeping the hot path allocation-free. Depth is a compile-time parameter so a
+// strategy that needs a deeper view instantiates OrderBook<20> without paying
+// for it in the default hot path. Updates are applied as deltas
 // (New/Change/Delete), mirroring FIX MDUpdateAction 279; levels are sorted
 // (bids descending, asks ascending) on insert.
 #include "types.hpp"
@@ -27,19 +29,33 @@ struct DepthUpdate {
     double         size   = 0.0;
 };
 
+template <int Depth = 10>
 class OrderBook {
+    static_assert(Depth > 0, "order book depth must be positive");
+
 public:
-    static constexpr int kDepth = 10;
+    static constexpr int kDepth = Depth;
 
     void clear() {
         nbid_ = 0;
         nask_ = 0;
+        last_seq_ = 0;
+        seq_gaps_ = 0;
     }
 
     int bid_levels() const noexcept { return nbid_; }
     int ask_levels() const noexcept { return nask_; }
 
     void apply(const DepthUpdate& u); // delta update, bounded at kDepth
+
+    // Optional exchange/book sequence tracking: call with the incrementing
+    // update sequence so a missed run is counted instead of silently merged.
+    void note_sequence(std::uint64_t seq) noexcept {
+        if (seq == 0) return;
+        if (last_seq_ != 0 && seq != last_seq_ + 1) ++seq_gaps_;
+        last_seq_ = seq;
+    }
+    std::uint64_t seq_gaps() const noexcept { return seq_gaps_; }
 
     bool best_bid(Px& px, double& sz) const {
         if (nbid_ == 0) return false;
@@ -86,14 +102,17 @@ private:
     void insert_level(bool buy, const DepthLevel& lvl);
     void erase_level(bool buy, Px price);
 
-    std::array<DepthLevel, kDepth> bids_{};
-    std::array<DepthLevel, kDepth> asks_{};
+    std::array<DepthLevel, Depth> bids_{};
+    std::array<DepthLevel, Depth> asks_{};
     int nbid_ = 0;
     int nask_ = 0;
+    std::uint64_t last_seq_ = 0;
+    std::uint64_t seq_gaps_ = 0;
 };
 
-inline void OrderBook::insert_level(bool buy, const DepthLevel& lvl) {
-    std::array<DepthLevel, kDepth>& side = buy ? bids_ : asks_;
+template <int Depth>
+inline void OrderBook<Depth>::insert_level(bool buy, const DepthLevel& lvl) {
+    std::array<DepthLevel, Depth>& side = buy ? bids_ : asks_;
     int& n = buy ? nbid_ : nask_;
     if (lvl.size <= 0.0) return;
     if (n >= kDepth) {
@@ -118,8 +137,9 @@ inline void OrderBook::insert_level(bool buy, const DepthLevel& lvl) {
     ++n;
 }
 
-inline void OrderBook::erase_level(bool buy, Px price) {
-    std::array<DepthLevel, kDepth>& side = buy ? bids_ : asks_;
+template <int Depth>
+inline void OrderBook<Depth>::erase_level(bool buy, Px price) {
+    std::array<DepthLevel, Depth>& side = buy ? bids_ : asks_;
     int& n = buy ? nbid_ : nask_;
     for (int i = 0; i < n; ++i) {
         if (side[i].price == price) {
@@ -130,13 +150,14 @@ inline void OrderBook::erase_level(bool buy, Px price) {
     }
 }
 
-inline void OrderBook::apply(const DepthUpdate& u) {
+template <int Depth>
+inline void OrderBook<Depth>::apply(const DepthUpdate& u) {
     if (u.price <= 0) return;
     if (u.action == MdUpdateAction::Delete) {
         erase_level(u.side == Side::Buy, u.price);
         return;
     }
-    std::array<DepthLevel, kDepth>& side =
+    std::array<DepthLevel, Depth>& side =
         u.side == Side::Buy ? bids_ : asks_;
     const int n = u.side == Side::Buy ? nbid_ : nask_;
     for (int i = 0; i < n; ++i) {

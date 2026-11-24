@@ -19,7 +19,103 @@ bool append_line(const std::string& path, const std::string& line) {
     return static_cast<bool>(f);
 }
 
+std::vector<std::string> split_pipe(const std::string& line) {
+    std::vector<std::string> f;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t bar = line.find('|', start);
+        if (bar == std::string::npos) {
+            f.push_back(line.substr(start));
+            break;
+        }
+        f.push_back(line.substr(start, bar - start));
+        start = bar + 1;
+    }
+    return f;
+}
+
 } // namespace
+
+bool OrderJournal::append_algo_plan(const std::string& engine,
+                                    const std::string& kind, Lots total,
+                                    int slices, int interval_ms, Nanos ts) {
+    std::string line = "A|";
+    line += engine;
+    line += '|';
+    line += kind;
+    line += "|0|";
+    line += std::to_string(total);
+    line += '|';
+    line += std::to_string(slices);
+    line += '|';
+    line += std::to_string(interval_ms);
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
+bool OrderJournal::append_algo_done(const std::string& engine,
+                                    const char* reason, Nanos ts) {
+    std::string line = "D|";
+    line += engine;
+    line += '|';
+    line += reason != nullptr ? reason : "?";
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
+std::vector<std::string> OrderJournal::open_algo_plans() const {
+    std::vector<std::string> out;
+    if (path_.empty()) return out;
+    std::ifstream f(path_);
+    if (!f) return out;
+    std::map<std::string, std::string> open;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("A|", 0) == 0) {
+            const auto fld = split_pipe(line);
+            if (fld.size() >= 2) open[fld[1]] = line;
+        } else if (line.rfind("D|", 0) == 0) {
+            const auto fld = split_pipe(line);
+            if (fld.size() >= 2) open.erase(fld[1]);
+        }
+    }
+    for (const auto& [eng, rec] : open) {
+        (void)eng;
+        out.push_back(rec);
+    }
+    return out;
+}
+
+std::vector<std::uint64_t> OrderJournal::pending_order_ids() const {
+    std::vector<std::uint64_t> out;
+    if (path_.empty()) return out;
+    std::ifstream f(path_);
+    if (!f) return out;
+    std::map<std::uint64_t, bool> live;
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto fld = split_pipe(line);
+        if (fld.size() < 2) continue;
+        const auto id = std::strtoull(fld[1].c_str(), nullptr, 10);
+        if (fld[0] == "S") {
+            live[id] = true;
+        } else if (fld[0] == "X") {
+            live.erase(id);
+        } else if (fld[0] == "R" && fld.size() >= 3) {
+            const std::string& st = fld[2];
+            if (st == "FILLED" || st == "REJECTED" || st == "CANCELLED" ||
+                st == "CANCELED" || st == "EXPIRED")
+                live.erase(id);
+        }
+    }
+    for (const auto& [id, on] : live) {
+        (void)on;
+        out.push_back(id);
+    }
+    return out;
+}
 
 bool PositionJournal::append_open(const std::string& symbol,
                                   std::uint64_t ticket, Side side, Lots lots,
@@ -46,6 +142,69 @@ bool PositionJournal::append_close(const std::string& symbol,
     line += '|';
     line += std::to_string(ts);
     return append_line(path_, line);
+}
+
+bool PositionJournal::append_pair(const PairRecord& p) {
+    if (p.ticket_a == 0 || p.ticket_b == 0) return false;
+    std::string line = "P|";
+    line += std::to_string(p.pair_id);
+    line += '|';
+    line += std::to_string(p.ticket_a);
+    line += '|';
+    line += std::to_string(p.venue_a);
+    line += '|';
+    line += std::to_string(p.ticket_b);
+    line += '|';
+    line += std::to_string(p.venue_b);
+    line += '|';
+    line += std::to_string(p.entry_gap);
+    line += '|';
+    line += std::to_string(p.pair_kind);
+    line += '|';
+    line += std::to_string(p.ts_ns);
+    return append_line(path_, line);
+}
+
+bool PositionJournal::append_pair_close(std::uint64_t pair_id, Nanos ts) {
+    std::string line = "PC|";
+    line += std::to_string(pair_id);
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
+std::vector<PairRecord> PositionJournal::open_pairs() const {
+    std::vector<PairRecord> out;
+    if (path_.empty()) return out;
+    std::ifstream f(path_);
+    if (!f) return out;
+    std::map<std::uint64_t, PairRecord> open;
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto fld = split_pipe(line);
+        if (fld.size() < 2) continue;
+        if (fld[0] == "P" && fld.size() >= 9) {
+            PairRecord r{};
+            r.pair_id   = std::strtoull(fld[1].c_str(), nullptr, 10);
+            r.ticket_a  = std::strtoull(fld[2].c_str(), nullptr, 10);
+            r.venue_a   = static_cast<std::uint32_t>(
+                std::strtoul(fld[3].c_str(), nullptr, 10));
+            r.ticket_b  = std::strtoull(fld[4].c_str(), nullptr, 10);
+            r.venue_b   = static_cast<std::uint32_t>(
+                std::strtoul(fld[5].c_str(), nullptr, 10));
+            r.entry_gap = std::strtoll(fld[6].c_str(), nullptr, 10);
+            r.pair_kind = std::atoi(fld[7].c_str());
+            r.ts_ns     = std::strtoll(fld[8].c_str(), nullptr, 10);
+            open[r.pair_id] = r;
+        } else if (fld[0] == "PC") {
+            open.erase(std::strtoull(fld[1].c_str(), nullptr, 10));
+        }
+    }
+    for (const auto& [id, r] : open) {
+        (void)id;
+        out.push_back(r);
+    }
+    return out;
 }
 
 std::vector<JournalRecord> PositionJournal::load() const {
@@ -146,7 +305,8 @@ std::size_t OrderJournal::lines() const {
 
 RecoveryPlan build_recovery_plan(
     const std::map<std::uint64_t, JournalRecord>& journal_open,
-    const TerminalSnapshot& terminal) {
+    const TerminalSnapshot& terminal,
+    const std::vector<PairRecord>& pairs) {
     RecoveryPlan plan{};
     std::map<std::uint64_t, bool> seen;
     for (const auto& t : terminal.tickets) {
@@ -159,6 +319,18 @@ RecoveryPlan build_recovery_plan(
     for (const auto& [ticket, rec] : journal_open) {
         (void)rec;
         if (seen.count(ticket) == 0) plan.drop_stale.push_back(rec);
+    }
+    for (const auto& p : pairs) {
+        bool a = false;
+        bool b = false;
+        for (const auto& t : plan.adopt) {
+            if (t.ticket == p.ticket_a) a = true;
+            if (t.ticket == p.ticket_b) b = true;
+        }
+        if (a && b)
+            plan.adopt_pairs.push_back(p);
+        else
+            plan.drop_pairs.push_back(p); // split/stale: operator must flatten
     }
     return plan;
 }

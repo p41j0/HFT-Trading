@@ -224,7 +224,7 @@ tidak disimulasikan, jurnal TFWE terenkripsi tidak di-replay.
 
 ---
 
-## 6. Risiko Tersisa (belum diperbaiki, disengaja)
+## 6. Risiko Tersisa — daftar awal (basis saran perbaikan)
 
 | # | Risiko | Dampak | Mitigasi saat ini / rekomendasi |
 |---|---|---|---|
@@ -244,16 +244,42 @@ tidak disimulasikan, jurnal TFWE terenkripsi tidak di-replay.
 | R-14 | Jembatan EA & engine belum punya rate-limit eksplisit di jalur report | Banjir report bisa memperlambat hot path | EA mengirim per event; tambahkan token bucket bila perlu |
 | R-15 | Waktu exchange bergantung `CLOCK offset` dari feed; belum ada disiplin PTP | Bias timestamp lintas venue | ClockGuard median + batas `max_clock_offset_ms`; PTP di bare-metal |
 
----
+### 6.1 Status implementasi & kritik saran (2026-11-24)
+
+| # | Keputusan | Yang benar-benar diubah | Kritik / alasan |
+|---|---|---|---|
+| R-01 | **IMPLEMENTED** | `PositionJournal` P/PC record + `RecoveryPlan::adopt_pairs`/`drop_pairs`; pair hanya dipulihkan bila **kedua** tiket di-adopt; pair split dicetak untuk flatten manual | Saran "set `pair_open_`" benar arahnya, tapi field `TwoLegSpreadStrategy` privat; butuh getter/`begin_pair(kind,gap)`. Pair split tidak boleh ditebak — lebih aman operator yang menutup. |
+| R-02 | **IMPLEMENTED (minimal)** | `AccountFanout::request_audit` mengirim AUDIT ke follower; `take_audit` menelan snapshot follower, mencocokkan tiket, mencetak orphan + gauge `hft_fanout_orphans` | Auto-adopt follower (saran #3) **ditolak**: satu order primary bisa jadi beberapa tiket follower, dan pasca-restart engine tidak punya bukti mapping. Auto-adopt = risiko posisi ganda. Fallback #4 yang dipakai. |
+| R-03 | **IMPLEMENTED** | `tools/read_tfx.cpp` → target `hft_read_tfx`; CSV `receive_ns,exchange_ns,venue_id,symbol,bid,ask,bid_size,ask_size`; HMAC gagal → exit 4 | Reader memakai `load_or_create_tick_key`; key file tetap DPAPI/hex sesuai platform. |
+| R-04 | **PARTIAL — HMAC ditolak** | Perbandingan `AUTH` menjadi exact-length constant-time; report path dapat token bucket (R-14); bind loopback dipertahankan | HMAC per-line di MQL5 menambah implementasi kripto manual, tetapi **tidak** menambah keamanan nyata terhadap host yang sudah kompromi: attacker lokal bisa membaca `InpAuthToken`/secret yang sama dari EA. TLS terminator eksternal + ACL OS/firewall adalah kontrol yang benar. Residual R-04 diterima sadar. |
+| R-05 | **IMPLEMENTED (pragmatis)** | `OrderJournal::pending_order_ids()` (S tanpa R terminal/X) → sweep CANCEL sekali saat startup sebelum entry; helper menangani `X|` | Rekonstruksi resting order penuh ditolak: order id/Magic tidak cukup untuk menjamin tidak ada duplikasi. Alternatif CANCEL_ALL yang disarankan terlalu kasar (menyapu order manual/di luar Magic). |
+| R-06 | **IMPLEMENTED** | `ComplianceAnchor` ECDSA P-256/SHA-256 (mbedTLS): `A|1|<events>|<chain>|<ts>|<prev_record>|<sig>`, `--anchor-keygen`, `--verify-anchor`, `--anchor-head`, checkpoint tiap N event, fail-closed; private key path env-only | Saran #1 "bedakan file/direktori" menambah deteksi rewrite parsial, tetapi tanpa signing penyerang bisa menulis checkpoint palsu yang konsisten. Saran #2 signing yang dipakai. Saran #4 WORM/off-host tetap operasional (bukan kode). |
+| R-07 | **OUT OF SCOPE** | — | Submission ARM XML memang di luar repo; integrasi = deployment. |
+| R-08 | **IMPLEMENTED** | `fix_gap_timeout_ms` config; timeout → `books_.clear()` + re-subscribe; counter `gap_resyncs()` + gauge `hft_fix_gaps_total`/`hft_fix_gap_resyncs_total` | Wipe book + subscribe ulang lebih benar dari hanya resync seq (saran #1/#2/#3). Catatan: venue bisa rate-limit MarketDataRequest bila gap beruntun — timeout dijaga konfigurable. |
+| R-09 | **IMPLEMENTED** | `A|`/`D|` di `orders.journal`; startup mencetak plan yang terpotong; **tidak** auto-resume (gate entries sudah menahan); `D|` ditulis saat gated/stop/flatten/pause/selesai | Saran #2 "default cancelled" benar. Replay plan **ditolak** karena bisa mengeksekusi sisa volume yang tidak diinginkan setelah restart. |
+| R-10 | **IMPLEMENTED** | `save_venue_stats`/`load_venue_stats` JSON Lines; config `venue_stats_path`; simpan tiap 60 s + shutdown; load saat start | Saran #2 decay ditolak: skor berbobot counter; decay setiap restart = double-count yang membingungkan dan tidak reversible. Score mentah + RTT terbaru cukup. |
+| R-11 | **PARTIAL** | `OrderBook<Depth>` compile-time; `note_sequence()`/`seq_gaps()`; tes depth 4 | Exchange checksum (saran #3) **tidak tersedia** di vendor FIX/hftfeed — butuh field privat per venue. Sequence counter disiapkan tapi FIX hanya punya seq pesan (sudah dijaga `FixSeqTracker`), jadi belum dipakai untuk book. |
+| R-12 | **PARTIAL** | Startup warning eksplisit bila `.onnx` fallback JSON; build ONNX sudah opt-in `HFT_ENABLE_ONNX` | CI matriks ONNX **belum** ditambahkan: butuh runner/artifact onnxruntime; pencatatan risiko deployment tetap. |
+| R-13 | **PARTIAL** | Test baru: anchor (round-trip/tamper/truncation/restart), SOR health/latency/venue-stats persist, pair journal, pending orders, OrderBook<4> seq, TFX decode; gate CI tetap 30 | 95% bukan gate MVP-realistis: `hft_ui`, main loop, dan vendored mbedTLS mendominasi; menaikkan floor sebelum menghapus GUI dari denominator memicu gate tidak stabil. Ratchet bertahap tetap komitmen. |
+| R-14 | **IMPLEMENTED** | Token bucket di `EaOrderVenue::poll_report`; config `report_rate_limit_per_sec` (default 200, 0=off); report berlebih **ditahan, tidak di-drop**; counter `rate_limited_polls` | Limit per report yang dikembalikan memakai `now_ns()`; AUDIT/POS ikut tertahan max 1 detik — aman untuk recovery. |
+| R-15 | **IMPLEMENTED** | `clock_ok` di gate entry; metrik `hft_clock_offset_ms`/`hft_clock_breached`; alert compliance `kind=4 CLOCK_DRIFT` saat breach (sekali per transisi); `max_clock_offset_ms` | PTP tetap pekerjaan bare-metal/NIC; software hanya bisa fail-closed, bukan memperbaiki bias clock. |
+
+----
 
 ## 7. Catatan Keamanan
 
-- Tidak ada secret di config repo. Password FIX/TrueFX/cTrader dan `EA_AUTH_TOKEN`
+- Tidak ada secret di config repo. Password FIX/cTrader dan `EA_AUTH_TOKEN`
   hanya dari environment; profil koneksi UI disimpan terenkripsi DPAPI di luar repo.
-- Listener EA mengikat `127.0.0.1` (bukan `0.0.0.0`); baris tanpa AUTH dibuang.
+  Private key anchor juga env-only (`HFT_ANCHOR_PRIVATE_KEY`).
+- Listener EA mengikat `127.0.0.1` (bukan `0.0.0.0`); baris tanpa AUTH dibuang;
+  perbandingan token exact-length constant-time; report dibatasi token bucket
+  (`report_rate_limit_per_sec`, default 200/s).
 - `/metrics` mengikat loopback dan memerlukan bearer persis bila `METRICS_TOKEN` diset.
-- Tick archive dapat dienkripsi AES-256-CTR + HMAC-SHA256 (TFWE v2), kunci dibungkus DPAPI.
-- Risiko R-04/R-05/R-06/R-15 di atas adalah batas lingkungan, bukan bug kode yang tersembunyi.
+- Tick archive dapat dienkripsi AES-256-CTR + HMAC-SHA256 (TFWE v2), kunci dibungkus DPAPI;
+  reader `hft_read_tfx` memverifikasi HMAC per record.
+- Compliance chain punya anchor ECDSA P-256 (`hft_compliance --verify-anchor`).
+- Residual yang tetap batas lingkungan: R-04 (tanpa TLS/terminator), R-07 (ARM XML),
+  R-11 (checksum book milik venue), R-12 (CI ONNX), R-13 (target 95%).
 
 ---
 
@@ -263,6 +289,9 @@ Sistem berada pada kondisi **siap dipakai untuk MVP+ live** pada lingkup repo:
 build bersih di Windows dan Linux, seluruh test lulus, tidak ada sanitizer report,
 chaos/kehilangan REPORT tertangani, backtest dan compliance export berfungsi,
 benchmark CPU memenuhi budget. 20 temuan review telah ditutup; 0 blocker terbuka.
-Risiko tersisa terdaftar dan diterima secara sadar, dengan rencana mitigasi.
+Saran §6 sudah dikritik dan diimplementasikan: R-01/R-05/R-06/R-08/R-09/R-10/R-14/R-15
+selesai, R-02 minimal (audit+warning, tanpa auto-adopt), R-03 selesai, R-11/R-12/R-13
+sebagian sesuai batasan lingkungan. R-04 HMAC ditolak dengan alasan threat-model;
+R-07 tetap di luar repo.
 
 Review UI/UX dan penyempurnaan desktop `hft_ui` menjadi tahap berikutnya.

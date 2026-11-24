@@ -35,7 +35,6 @@
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
-#include "hft/truefx_source.hpp"
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
 
@@ -88,6 +87,7 @@ struct SymbolEngine {
     std::vector<std::pair<std::uint64_t, Lots>> open_pos;    // ticket, volume
     std::vector<std::uint64_t>                  closing_tickets; // sent, awaiting fill
     bool          pair_armed      = false; // a leg met its MaxTP/SL (latch)
+    std::uint64_t pair_id        = 0;     // R-01: journaled hedge pair id
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
     std::uint64_t closes          = 0;
@@ -114,6 +114,7 @@ struct HedgePair {
     SymbolEngine* mir_eng;                 // null when dispatch failed
     bool prim_done = false, mir_done = false;
     bool prim_filled = false, mir_filled = false;
+    std::uint64_t prim_ticket = 0, mir_ticket = 0; // R-01 position tickets
 };
 
 class MultiVenueExecutor final : public IOrderVenue {public:
@@ -224,7 +225,6 @@ int main(int argc, char** argv) {
     const auto symbol_names = split_list(cfg.symbols);
     const auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
     const auto cfix_ids     = split_list(cfg.cfix_symbol);
-    const auto truefx_pairs = split_list(cfg.truefx_pair);
     if (symbol_names.empty()) {
         std::printf("error: config 'symbols' list is empty\n");
         return 1;
@@ -302,8 +302,9 @@ int main(int argc, char** argv) {
                 OnnxStatus onnx{};
                 const MlModel model = load_model(model_path, &onnx);
                 if (onnx.fell_back)
-                    std::printf("ml: %s (%s)\n", model_path.c_str(),
-                                onnx.detail.c_str());
+                    std::printf("ml WARNING: %s fell back to JSON (%s); "
+                                "build with -DHFT_ENABLE_ONNX=ON for production\n",
+                                model_path.c_str(), onnx.detail.c_str());
                 const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
                 e->strat = std::make_unique<MlAlphaStrategy>(
@@ -493,6 +494,7 @@ int main(int argc, char** argv) {
         sc.sender_comp_id = cfg.hftfeed_sender_comp_id;
         sc.username       = cfg.hftfeed_username;
         sc.password = cfg.hftfeed_password; // Connections window (DPAPI)
+        sc.gap_timeout_ms = cfg.fix_gap_timeout_ms;
         if (sc.password.empty()) {
             if (const char* pw = std::getenv("HFTFEED_PASSWORD")) sc.password = pw;
         }
@@ -514,6 +516,7 @@ int main(int argc, char** argv) {
         sc.username        = cfg.cfix_username;
         sc.md_update_type_incremental = true;
         sc.md_chunk_size              = cfg.cfix_chunk;
+        sc.gap_timeout_ms             = cfg.fix_gap_timeout_ms;
         sc.password = cfg.cfix_password; // Connections window (DPAPI)
         if (sc.password.empty()) {
             if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) sc.password = pw;
@@ -542,6 +545,7 @@ int main(int argc, char** argv) {
         std::printf("hftfeed: %s:%u (fast, %zu symbols) + tcp :%u (slow, MT5 EA)\n",
                     cfg.hftfeed_host.c_str(), static_cast<unsigned>(cfg.hftfeed_port),
                     symbol_names.size(), static_cast<unsigned>(cfg.slow_tcp_port));
+        std::printf("hftfeed: TRIAL POSTPONED (ditunda) — mode kept for later activation\n");
     } else if (cfg.mode == "cfix" || cfg.mode == "cfix-demo") {
         if (cfg.mode == "cfix") {
             add_cfix_quote(cfg.fast_venue_id);
@@ -556,29 +560,6 @@ int main(int argc, char** argv) {
             add_cfix_quote(cfg.slow_venue_id);
             std::printf("cfix-demo mode: replay (fast) + %s:%u (slow, cFIX quote)\n",
                         cfg.cfix_host.c_str(), static_cast<unsigned>(cfg.cfix_quote_port));
-        }
-    } else if (cfg.mode == "truefx" || cfg.mode == "truefx-demo") {
-        TrueFxConfig tc;
-        tc.host        = cfg.truefx_host;
-        tc.port        = cfg.truefx_port;
-        tc.user        = cfg.truefx_user;
-        tc.poll_interval_ms = cfg.truefx_poll_ms;
-        tc.quality     = cfg.truefx_quality;
-        if (const char* pw = std::getenv("TRUEFX_PASSWORD")) tc.password = pw;
-        for (std::size_t i = 0; i < symbol_names.size(); ++i)
-            tc.pairs.emplace_back(
-                i < truefx_pairs.size() ? truefx_pairs[i] : truefx_pairs.back(),
-                symbol_names[i]);
-        sources.push_back(std::make_unique<TrueFxSource>(tc, cfg.fast_venue_id));
-        if (cfg.mode == "truefx") {
-            sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
-                                                          cfg.slow_venue_id));
-            std::printf("truefx mode: %zu pairs (fast) + tcp :%u (slow, MT5 EA)\n",
-                        symbol_names.size(), static_cast<unsigned>(cfg.slow_tcp_port));
-        } else {
-            add_cfix_quote(cfg.slow_venue_id);
-            std::printf("truefx-demo mode: TrueFX %zu pairs (fast) + cFIX quote (slow)\n",
-                        symbol_names.size());
         }
     } else if (cfg.mode == "udp") {
         sources.push_back(std::make_unique<UdpSource>(cfg.fast_udp_port, cfg.fast_venue_id,
@@ -678,6 +659,7 @@ int main(int argc, char** argv) {
                                                       : symbol_names[0],
                                                   1000000, std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
         venue    = ea_venue.get();
+        ea_venue->set_report_rate_limit(cfg.report_rate_limit_per_sec);
         multi.set_route(cfg.slow_venue_id, venue);
         std::printf("ea executor A: listening :%u (venue %u)\n",
                     static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
@@ -688,6 +670,7 @@ int main(int argc, char** argv) {
                                                             : symbol_names[0],
                                                         2000000, std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
             multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
+            ea_venue_b->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             std::printf("ea executor B: listening :%u (venue %u)\n",
                         static_cast<unsigned>(cfg.ea_port_b),
                         cfg.legb_venue_id);
@@ -707,6 +690,7 @@ int main(int argc, char** argv) {
                 3000000 + static_cast<std::uint64_t>(i) * 1000000,
                 std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             multi.set_route(vid, extra_eas.back().get());
+            extra_eas.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             if (i < ex_feeds.size()) {
                 const int fport = std::atoi(ex_feeds[i].c_str());
                 if (fport > 0)
@@ -738,6 +722,7 @@ int main(int argc, char** argv) {
                 symbol_names.empty() ? "EURUSD" : symbol_names[0],
                 4000000 + static_cast<std::uint64_t>(i) * 1000000,
                 std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
+            fanout_venues.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             const double mult = i < fmults.size() ? std::atof(fmults[i].c_str()) : 1.0;
             fw.push_back({fanout_venues.back().get(), mult > 0 ? mult : 1.0});
             std::printf("fanout account EXT%zu: port %d x%.2f\n", i + 1, port,
@@ -754,8 +739,23 @@ int main(int argc, char** argv) {
     hft::OrderJournal ojournal(rec_active ? cfg.journal_orders_path : "");
     hft::ComplianceLog clog(rec_active ? cfg.compliance_path : "");
     clog.prune_older_than(cfg.compliance_retention_days);
+    const char* anchor_priv_env = std::getenv("HFT_ANCHOR_PRIVATE_KEY");
+    hft::ComplianceAnchor anchor(
+        rec_active ? cfg.compliance_anchor_path : std::string(),
+        cfg.compliance_anchor_public_key,
+        anchor_priv_env != nullptr ? std::string(anchor_priv_env) : std::string(),
+        cfg.compliance_anchor_every > 0
+            ? static_cast<std::size_t>(cfg.compliance_anchor_every)
+            : std::size_t{1});
+    if (anchor.enabled()) {
+        if (!anchor.tail_ok())
+            std::printf("ANCHOR  disabled: corrupt tail\n");
+        else
+            clog.set_anchor(&anchor, static_cast<std::size_t>(anchor.every()));
+    }
     hft::Surveillance surv(hft::Surveillance::Config{});
     hft::ClockGuard clock_guard;
+    bool clock_alert_logged = false;
     if (rec_active) { // chain marker: order ids restart per process
         hft::ComplianceEvent ss{};
         ss.ts_ns = now_ns();
@@ -769,6 +769,8 @@ int main(int argc, char** argv) {
     const auto jstart = journal.open_tickets();
     bool rec_done = jstart.empty();
     bool rec_asked = false;
+    bool rec_cancels_sent = false;
+    const std::vector<hft::PairRecord> pending_pairs = journal.open_pairs();
     std::vector<std::string> rec_syms;
     for (const auto& e : engines) {
         bool have = false;
@@ -853,12 +855,23 @@ int main(int argc, char** argv) {
         Px price = 0;
     };
     std::vector<AlgoPending> algo_queue;
+    const auto cancel_algo_plans = [&](const char* why) {
+        for (const auto& aq : algo_queue)
+            ojournal.append_algo_done(aq.engine, why, now_ns());
+        algo_queue.clear();
+    };
     const hft::AlgoKind algo_kind = cfg.algo_execution == "vwap"
         ? hft::AlgoKind::Vwap : hft::AlgoKind::Twap;
     const bool algo_enabled = cfg.algo_execution == "twap" ||
                               cfg.algo_execution == "vwap";
+    if (ojournal.enabled()) {
+        for (const auto& p : ojournal.open_algo_plans())
+            std::printf("RECOVERY algo plan cut by restart (NOT resumed): %s\n",
+                        p.c_str());
+    }
     std::unordered_map<std::uint32_t, hft::VenueQuote> venue_quotes;
     std::map<std::uint32_t, hft::VenueStats> venue_stats;
+    hft::load_venue_stats(cfg.venue_stats_path, venue_stats);
     std::unordered_map<std::uint64_t, std::uint32_t> order_venue_of;
     std::unordered_map<std::uint64_t, std::uint32_t> ticket_venue;
     std::vector<std::uint32_t> sor_ids;
@@ -1053,6 +1066,11 @@ int main(int argc, char** argv) {
     const auto close_all_positions = [&](SymbolEngine* eng,
                                          const char* reason) -> bool {
         if (eng->open_pos.empty()) return true;
+        // R-01: pair is being unwound as a unit - close its journal record.
+        if (eng->pair_id != 0) {
+            journal.append_pair_close(eng->pair_id, now_ns());
+            eng->pair_id = 0;
+        }
         bool all_ok = true;
         std::vector<std::pair<std::uint64_t, Lots>> remaining;
         const Side        pside = eng->keeper.side();
@@ -1169,7 +1187,7 @@ int main(int argc, char** argv) {
                                     e->name.c_str());
                         ui_audit(hft::UiAudit_System, e->name,
                                  "STOP (UI) - exits continue");
-                        algo_queue.clear();
+                        cancel_algo_plans("stop");
                     }
                     break;
                 }
@@ -1179,14 +1197,14 @@ int main(int argc, char** argv) {
                     for (const auto& e : engines)
                         if (!e->open_pos.empty())
                             close_all_positions(e.get(), "flatten all (UI)");
-                    algo_queue.clear();
+                    cancel_algo_plans("flatten");
                     break;
                 }
                 case hft::UiCmdPauseEntries:
                     entries_paused = true;
                     std::printf("UI    entries PAUSED\n");
                     ui_audit(hft::UiAudit_System, "", "entries PAUSED (UI)");
-                    algo_queue.clear();
+                    cancel_algo_plans("paused");
                     break;
                 case hft::UiCmdResumeEntries:
                     entries_paused = false;
@@ -1324,9 +1342,9 @@ int main(int argc, char** argv) {
                     std::printf("ML    position closed: pnl_delta=$%.2f\n", pnl_delta);
                     trade_returns.push_back(pnl_delta);
                     if (trade_returns.size() > 512) trade_returns.erase(trade_returns.begin());
-                    metrics_snap.var99_cents.store(
-                        static_cast<std::int64_t>(std::llround(hft::historical_var99(trade_returns) * 100.0)),
-                        std::memory_order_relaxed);
+                metrics_snap.var99_cents.store(
+                    static_cast<std::int64_t>(std::llround(hft::historical_var99(trade_returns) * 100.0)),
+                    std::memory_order_relaxed);
 
                     // Update engine PnL history for auto-promoter
                     engine_pnl_history[eng->name] = close_pnl;
@@ -1422,9 +1440,11 @@ int main(int argc, char** argv) {
                         if (is_prim) {
                             pit->prim_done   = true;
                             pit->prim_filled = filled;
+                            if (filled) pit->prim_ticket = rep->position_id;
                         } else {
                             pit->mir_done    = true;
                             pit->mir_filled  = filled;
+                            if (filled) pit->mir_ticket = rep->position_id;
                         }
                         if (pit->prim_done && pit->mir_done) {
                             if (pit->prim_filled != pit->mir_filled) {
@@ -1443,13 +1463,29 @@ int main(int argc, char** argv) {
                             } else if (pit->prim_filled) {
                                 // hedge locked: freeze the entry gap on BOTH
                                 // strategy instances for the combined exit
+                                int pair_kind = 0;
+                                Px  entry_gap = 0;
                                 if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
-                                        pit->prim_eng->strat.get()))
-                                    tl->begin_pair();
+                                        pit->prim_eng->strat.get())) {
+                                    pair_kind = tl->pair_kind();
+                                    entry_gap = tl->pair_entry_gap();
+                                    tl->begin_pair(pair_kind, entry_gap);
+                                }
                                 if (pit->mir_eng != nullptr)
                                     if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
                                             pit->mir_eng->strat.get()))
-                                        tl2->begin_pair();
+                                        tl2->begin_pair(pair_kind, entry_gap);
+                                pit->prim_eng->pair_id = pit->primary_id;
+                                if (pit->mir_eng != nullptr)
+                                    pit->mir_eng->pair_id = pit->primary_id;
+                                if (pit->mir_eng != nullptr &&
+                                    pit->prim_ticket != 0 &&
+                                    pit->mir_ticket != 0)
+                                    journal.append_pair(
+                                        {pit->primary_id, pit->prim_ticket,
+                                         pit->prim_eng->trade_venue,
+                                         pit->mir_ticket, pit->mir_eng->trade_venue,
+                                         entry_gap, pair_kind, now_ns()});
                                 std::printf("PAIR   locked id=%llu/%llu\n",
                                             static_cast<unsigned long long>(pit->primary_id),
                                             static_cast<unsigned long long>(pit->mirror_id));
@@ -1537,12 +1573,47 @@ int main(int argc, char** argv) {
                     unrealized += e->keeper.unrealized_pnl(e->last_trade_px);
                 }
                 dd_guard.update(eq + unrealized);
-                if (cfg.max_clock_offset_ms > 0.0 &&
-                    clock_guard.breached(cfg.max_clock_offset_ms)) {
+                const bool clock_bad =
+                    cfg.max_clock_offset_ms > 0.0 &&
+                    clock_guard.breached(cfg.max_clock_offset_ms);
+                metrics_snap.clock_offset_us.store(
+                    static_cast<std::int64_t>(
+                        std::llround(clock_guard.median_offset_ms() * 1000.0)),
+                    std::memory_order_relaxed);
+                metrics_snap.clock_breached.store(clock_bad ? 1 : 0,
+                                                 std::memory_order_relaxed);
+                metrics_snap.fix_gaps.store(
+                    hft::FixMarketDataSession::total_gaps(),
+                    std::memory_order_relaxed);
+                metrics_snap.fix_gap_resyncs.store(
+                    hft::FixMarketDataSession::total_gap_resyncs(),
+                    std::memory_order_relaxed);
+                if (fanout != nullptr)
+                    metrics_snap.fanout_orphans.store(
+                        fanout->follower_orphans(), std::memory_order_relaxed);
+                static Nanos last_venue_save = 0;
+                if (rn - last_venue_save >= 60000000000LL) {
+                    last_venue_save = rn;
+                    hft::save_venue_stats(cfg.venue_stats_path, venue_stats);
+                }
+                if (clock_bad) {
                     static Nanos last_clock_warn = 0;
                     if (rn - last_clock_warn > 60000000000LL) {
                         last_clock_warn = rn;
                         std::printf("CLOCK  offset-ms=%.1f limit=%.1f | ", clock_guard.median_offset_ms(), cfg.max_clock_offset_ms);
+                    }
+                }
+                if (clock_bad != clock_alert_logged) {
+                    clock_alert_logged = clock_bad;
+                    if (clock_bad) {
+                        hft::ComplianceEvent ce{};
+                        ce.ts_ns = rn;
+                        ce.kind = 4;
+                        ce.engine = "CLOCK";
+                        ce.status = "CLOCK_DRIFT";
+                        ce.latency_ns = static_cast<Nanos>(
+                            clock_guard.median_offset_ms() * 1000000.0);
+                        clog.append(ce);
                     }
                 }
                 metrics_snap.unrealized_cents.store(
@@ -1576,8 +1647,11 @@ int main(int argc, char** argv) {
                         cfg.startup_cooldown_sec);
         }
         if (!sys_conn) ready_since = 0;
+        const bool clock_ok =
+            cfg.max_clock_offset_ms <= 0.0 ||
+            !clock_guard.breached(cfg.max_clock_offset_ms);
         const bool entries_enabled =
-            sys_conn && rec_done && ready_since != 0 &&
+            sys_conn && rec_done && ready_since != 0 && clock_ok &&
             now_ns() - ready_since >=
                 static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
         if (sys_conn && !ready_announced && entries_enabled) {
@@ -1590,12 +1664,13 @@ int main(int argc, char** argv) {
             (!entries_enabled || entries_paused)) {
             std::printf("ALGO  cancelled %zu pending slice(s) - entries gated\n",
                         algo_queue.size());
-            algo_queue.clear();
+            cancel_algo_plans("gated");
         }
         if (algo_enabled && !algo_queue.empty()) {
             const Nanos anow = now_ns();
             for (auto qit = algo_queue.begin(); qit != algo_queue.end();) {
                 if (qit->next >= qit->slices.size()) {
+                    ojournal.append_algo_done(qit->engine, "filled", now_ns());
                     qit = algo_queue.erase(qit);
                     continue;
                 }
@@ -1609,6 +1684,8 @@ int main(int argc, char** argv) {
                 for (const auto& e2 : engines)
                     if (e2->name == qit->engine) aeng = e2.get();
                 if (aeng == nullptr || aeng->stopped) {
+                    ojournal.append_algo_done(qit->engine, "engine_gone",
+                                              now_ns());
                     qit = algo_queue.erase(qit);
                     continue;
                 }
@@ -1698,7 +1775,7 @@ int main(int argc, char** argv) {
             }
             hft::TerminalSnapshot snap{};
             if (!rec_done && venue->take_audit(snap)) {
-                const auto plan = hft::build_recovery_plan(jstart, snap);
+                const auto plan = hft::build_recovery_plan(jstart, snap, pending_pairs);
                 SymbolEngine* rx = nullptr;
                 for (const auto& e : engines)
                     if (e->symbol == snap.symbol && e->trade_venue == snap.venue_id) rx = e.get();
@@ -1717,6 +1794,40 @@ int main(int argc, char** argv) {
                         rx->open_pos.emplace_back(tt.ticket, tt.lots);
                         std::printf("RECOVERY adopt %s t=%llu\n", rx->name.c_str(), (unsigned long long)tt.ticket);
                     }
+                    for (const auto& pr : plan.adopt_pairs) {
+                        SymbolEngine* pa = nullptr;
+                        SymbolEngine* pb = nullptr;
+                        for (const auto& e2 : engines) {
+                            for (const auto& t2 : e2->open_pos) {
+                                if (t2.first == pr.ticket_a) pa = e2.get();
+                                if (t2.first == pr.ticket_b) pb = e2.get();
+                            }
+                        }
+                        if (pa == nullptr || pb == nullptr) {
+                            std::printf("RECOVERY PAIR SPLIT id=%llu t=%llu/%llu - flatten manually\n",
+                                        (unsigned long long)pr.pair_id,
+                                        (unsigned long long)pr.ticket_a,
+                                        (unsigned long long)pr.ticket_b);
+                            continue;
+                        }
+                        if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                pa->strat.get()))
+                            tl->begin_pair(pr.pair_kind, pr.entry_gap);
+                        if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
+                                pb->strat.get()))
+                            tl2->begin_pair(pr.pair_kind, pr.entry_gap);
+                        pa->pair_id = pr.pair_id;
+                        pb->pair_id = pr.pair_id;
+                        std::printf("RECOVERY pair adopt id=%llu gap=%lld kind=%d\n",
+                                    (unsigned long long)pr.pair_id,
+                                    static_cast<long long>(pr.entry_gap),
+                                    pr.pair_kind);
+                    }
+                    for (const auto& pr : plan.drop_pairs)
+                        std::printf("RECOVERY PAIR STALE id=%llu t=%llu/%llu - not restored\n",
+                                    (unsigned long long)pr.pair_id,
+                                    (unsigned long long)pr.ticket_a,
+                                    (unsigned long long)pr.ticket_b);
                     for (const auto& tt : plan.close_unknown) {
                         OrderRequest co{};
                         co.venue_id = snap.venue_id;
@@ -1745,6 +1856,17 @@ int main(int argc, char** argv) {
                                 snap.symbol.c_str(), plan.adopt.size(),
                                 plan.close_unknown.size(), plan.drop_stale.size());
                 }
+            }
+            // R-05: S| records without a terminal R|/X| may still rest at the
+            // venue after a crash. Cancel them once, before entries unlock.
+            if (rec_active && rec_done && !rec_cancels_sent && system_ready()) {
+                const auto pend = ojournal.pending_order_ids();
+                for (const auto id : pend)
+                    venue->cancel_order(id);
+                if (!pend.empty())
+                    std::printf("RECOVERY resting sweep: %zu pending id(s)\n",
+                                pend.size());
+                rec_cancels_sent = true;
             }
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
@@ -2061,6 +2183,10 @@ int main(int argc, char** argv) {
                                     eng->name.c_str(),
                                     lots_to_string(sig->qty).c_str(),
                                     ap.slices.size());
+                        ojournal.append_algo_plan(
+                            eng->name, hft::algo_kind_name(algo_kind),
+                            sig->qty, cfg.algo_slices, cfg.algo_interval_ms,
+                            now_ns());
                         algo_queue.push_back(std::move(ap));
                         continue;
                     }
@@ -2118,6 +2244,7 @@ int main(int argc, char** argv) {
 
     stop.store(true, std::memory_order_relaxed);
     feed.join();
+    hft::save_venue_stats(cfg.venue_stats_path, venue_stats);
 
     std::printf("\n--- session stats ---\n");
     std::printf("ticks    : pushed=%llu dropped=%llu popped=%llu\n",

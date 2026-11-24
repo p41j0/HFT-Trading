@@ -18,7 +18,6 @@
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
-#include "hft/truefx_source.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -536,29 +535,6 @@ int main() {
 
         // parse precision beyond double (1.084551 exact at 1e-8)
         CHECK(parse_px("1.08455123") == 108455123);
-    }
-
-    // 16. TrueFX CSV adapter — EXACT Px from BigFigure+Pip concatenation
-    //     (line captured LIVE from webrates.truefx.com, 2026-11-20).
-    {
-        const std::string line =
-            "EUR/USD,1795126401094,1.09,674,1.09,710,1.09671,1.09720,1.09696";
-        std::string sym;
-        Px bid = 0, ask = 0;
-        Nanos ts = 0;
-        CHECK(parse_truefx_csv(line, sym, bid, ask, ts));
-        CHECK(sym == "EUR/USD");
-        CHECK(bid == 109674000); // "1.09"+"674" -> 1.09674 EXACT
-        CHECK(ask == 109710000); // "1.09"+"710" -> 1.09710 EXACT
-        CHECK(ts == 1795126401094LL); // Unix ms
-
-        // non-rates lines (auth errors, empty) are rejected
-        std::string s2;
-        Px b2 = 0, a2 = 0;
-        Nanos t2 = 0;
-        CHECK(!parse_truefx_csv("not authorized", s2, b2, a2, t2));
-        CHECK(!parse_truefx_csv("", s2, b2, a2, t2));
-        CHECK(!parse_truefx_csv("EUR/USD,1795126401094", s2, b2, a2, t2)); // short
     }
 
     // 17. StrategyScheduler: route-by-symbol + priority round-robin.
