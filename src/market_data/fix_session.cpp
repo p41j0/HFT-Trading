@@ -178,7 +178,9 @@ void FixMarketDataSession::close_socket(Nanos retry_delay_ns) {
 #endif
     sock_  = -1;
     state_ = State::Disconnected;
-    books_.clear(); // stale depth must not survive a reconnect
+    books_.clear();      // stale depth must not survive a reconnect
+    codec_.reset();      // nor stale partial-frame bytes
+    in_seq_.reset(1);    // 141=Y: the next session restarts inbound at 34=1
     gap_waiting_ = false;
     next_retry_ns_ = retry_delay_ns > 0 ? now_ns() + retry_delay_ns : 0;
 }
@@ -271,6 +273,12 @@ void FixMarketDataSession::connect_and_logon() {
     sock_ = static_cast<std::intptr_t>(s);
 #endif
     freeaddrinfo(res);
+
+    // New connection on a fresh socket: reset per-session state so leftovers
+    // from the previous session cannot corrupt this one.
+    codec_.reset();
+    in_seq_.reset(1);
+    gap_waiting_ = false;
 
     if (cfg_.password.empty())
         std::printf("fixsession: WARNING empty password for %s:%u "

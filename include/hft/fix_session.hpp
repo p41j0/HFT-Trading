@@ -70,6 +70,11 @@ public:
 
     std::size_t buffered() const noexcept { return buf_.size(); }
 
+    // Drop partial bytes from a dead connection. Must be called on every
+    // disconnect: a stale tail would prefix the next session's stream and
+    // corrupt (checksum-fail) the first frames until it resyncs away.
+    void reset() noexcept { buf_.clear(); }
+
 private:
     std::string buf_;
 };

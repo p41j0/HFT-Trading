@@ -338,6 +338,7 @@ void EaOrderVenue::accept_client() {
         authed_ = auth_token_.empty();
         auth_warned_ = false;
         need_flush_ = true;
+        acc_.clear(); // never let a previous EA's partial line prefix this one
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -350,6 +351,7 @@ void EaOrderVenue::accept_client() {
         authed_ = auth_token_.empty();
         auth_warned_ = false;
         need_flush_ = true;
+        acc_.clear(); // never let a previous EA's partial line prefix this one
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -386,6 +388,8 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
         // Peer vanished mid-send: disconnect; reject to keep books consistent.
         close_socket(client_fd_);
         client_fd_ = -1;
+        acc_.clear(); // partial line belongs to the dead peer, not the next EA
+        authed_ = auth_token_.empty();
         ExecutionReport rej{};
         rej.client_order_id = id;
         std::strncpy(rej.status, "REJECTED", sizeof(rej.status) - 1);

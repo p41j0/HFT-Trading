@@ -169,6 +169,8 @@ void FixOrderSession::close_socket(Nanos retry_delay_ns) {
 #endif
     sock_   = -1;
     state_  = State::Disconnected;
+    codec_.reset();   // stale partial-frame bytes must not prefix the next session
+    in_seq_.reset(1); // 141=Y: the next logon restarts inbound numbering at 34=1
     next_retry_ns_ = retry_delay_ns > 0 ? now_ns() + retry_delay_ns : 0;
 }
 
@@ -262,6 +264,11 @@ void FixOrderSession::connect_and_logon() {
     sock_ = static_cast<std::intptr_t>(s);
 #endif
     freeaddrinfo(res);
+
+    // Fresh socket: reset per-session parsers so leftovers from the previous
+    // session cannot corrupt this one.
+    codec_.reset();
+    in_seq_.reset(1);
 
     if (cfg_.password.empty())
         std::printf("fixorder: WARNING empty password for %s:%u "
