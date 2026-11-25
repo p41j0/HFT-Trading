@@ -8,7 +8,7 @@
   "symbols": "EURUSD",
   "point": 1e-05,
   "min_gap_points": 25.0,
-  "min_order_time_sec": 1,
+  "min_order_spacing_sec": 1,
   "max_open_positions": 1,
   "lot": 0.01,
   "tp_points": 50.0,

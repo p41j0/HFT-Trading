@@ -161,6 +161,18 @@ void handle_scrape(int client, const MetricsSnap& snap,
     gauge("hft_feed_latency_ms_max", "feed latency max",
           static_cast<double>(snap.latency_max_ns.load(std::memory_order_relaxed)) / 1e6);
 
+    // Phase 0 protective guards (own-trades mode).
+    gauge("hft_exec_guard_trips_total",
+          "entries paused by Execution Control (slow fills)",
+          static_cast<double>(snap.exec_guard_trips.load(std::memory_order_relaxed)));
+    gauge("hft_slip_guard_trips_total",
+          "entries paused by Slippage Control (excess adverse slippage)",
+          static_cast<double>(snap.slip_guard_trips.load(std::memory_order_relaxed)));
+    gauge("hft_exec_guard_blocked", "Execution Control currently blocking entries (0/1)",
+          static_cast<double>(snap.exec_guard_blocked.load(std::memory_order_relaxed)));
+    gauge("hft_slip_guard_blocked", "Slippage Control currently blocking entries (0/1)",
+          static_cast<double>(snap.slip_guard_blocked.load(std::memory_order_relaxed)));
+
     for (std::size_t i = 0; i < count && i < kMaxMetricSymbols; ++i) {
         if (snap.sym_active[i].load(std::memory_order_relaxed) == 0) continue;
         gauge_labelled("hft_orders_total", "orders submitted", names[i].c_str(),

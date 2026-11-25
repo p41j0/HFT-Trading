@@ -31,6 +31,8 @@
 #include "hft/algo_executor.hpp"
 #include "hft/ml_backend.hpp"
 #include "hft/tick_writer.hpp"
+#include "hft/trade_guards.hpp"
+#include "hft/hold_policy.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
@@ -47,6 +49,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -90,11 +93,16 @@ struct SymbolEngine {
     std::uint64_t pair_id        = 0;     // R-01: journaled hedge pair id
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
+    Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
     std::uint64_t closes          = 0;
     std::uint64_t orders_sent     = 0;
     std::int64_t  combined_target = 30;    // gap-narrowing take-profit, points
     std::int64_t  leg_tp          = 3000;  // per-leg max take-profit, points (arms exit)
     std::int64_t  leg_sl          = 3000;  // per-leg max stop-loss, points (arms exit)
+    ExecutionGuard exec_guard;             // own-trades slow-fill pause
+    SlippageGuard  slip_guard;             // own-trades excess-slip pause
+    HoldPolicy     hold_policy;            // MinOrderTime + random close delay
+    std::mt19937_64 rng{0xC0FFEEULL};       // per-engine jitter stream
     SymbolEngine(const RiskLimits& limits, double contract_size)
         : keeper(contract_size), risk(limits) {}
 };
@@ -440,13 +448,20 @@ int main(int argc, char** argv) {
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str());
             } else {
+                // WP7 cost model: SignalMode and commission are per-symbol.
+                const int sig_mode = static_cast<int>(std::llround(lookup_num(
+                    cfg.raw, pf + "signal_mode", cfg.signal_mode)));
+                const double commission_pts = lookup_num(
+                    cfg.raw, pf + "commission_points", cfg.commission_points);
                 e->strat = std::make_unique<MomentumArbitrageStrategy>(
                     cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
-                    gap_i, spread_i, lot_i);
-                std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s\n",
+                    gap_i, spread_i, lot_i, sig_mode, commission_pts);
+                std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s "
+                            "sig_mode=%d commission=%.2fpt\n",
                             e->name.c_str(), static_cast<long long>(gap_i),
                             static_cast<long long>(spread_i),
-                            lots_to_string(lot_i).c_str());
+                            lots_to_string(lot_i).c_str(), sig_mode,
+                            commission_pts);
             }
             // #7: optionally score gaps on the depth microprice
             if (cfg.use_microprice) {
@@ -459,6 +474,60 @@ int main(int argc, char** argv) {
             }
             e->hedge_mirror =
                 lookup_num(cfg.raw, pf + "hedge_mirror", 0.0) != 0.0;
+
+            // Phase 0 protective guards (own-trades mode). Per-symbol keys
+            // override the process-wide defaults in the config.
+            ExecutionGuardConfig egc{};
+            egc.enabled = lookup_num(cfg.raw, pf + "exec_guard_enabled",
+                                     cfg.exec_guard_enabled ? 1.0 : 0.0) != 0.0;
+            egc.threshold_ms = lookup_num(cfg.raw, pf + "exec_guard_threshold_ms",
+                                          cfg.exec_guard_threshold_ms);
+            egc.max_total = static_cast<int>(std::llround(lookup_num(
+                cfg.raw, pf + "exec_guard_max_total", cfg.exec_guard_max_total)));
+            egc.max_consecutive = static_cast<int>(std::llround(lookup_num(
+                cfg.raw, pf + "exec_guard_max_consecutive",
+                cfg.exec_guard_max_consecutive)));
+            e->exec_guard.configure(egc);
+
+            SlippageGuardConfig sgc{};
+            sgc.enabled = lookup_num(cfg.raw, pf + "slip_guard_enabled",
+                                     cfg.slip_guard_enabled ? 1.0 : 0.0) != 0.0;
+            sgc.max_points = lookup_num(cfg.raw, pf + "slip_guard_points",
+                                        cfg.slip_guard_points);
+            sgc.max_total = static_cast<int>(std::llround(lookup_num(
+                cfg.raw, pf + "slip_guard_max_total", cfg.slip_guard_max_total)));
+            sgc.max_consecutive = static_cast<int>(std::llround(lookup_num(
+                cfg.raw, pf + "slip_guard_max_consecutive",
+                cfg.slip_guard_max_consecutive)));
+            e->slip_guard.configure(sgc);
+
+            e->hold_policy.min_hold_ms = static_cast<std::int64_t>(std::llround(
+                lookup_num(cfg.raw, pf + "min_hold_sec", cfg.min_hold_sec) *
+                1000.0));
+            e->hold_policy.jitter_from_ms =
+                static_cast<std::int64_t>(std::llround(lookup_num(
+                    cfg.raw, pf + "random_close_from_sec",
+                    cfg.random_close_from_sec) *
+                1000.0));
+            e->hold_policy.jitter_to_ms =
+                static_cast<std::int64_t>(std::llround(lookup_num(
+                    cfg.raw, pf + "random_close_to_sec",
+                    cfg.random_close_to_sec) *
+                1000.0));
+            e->rng.seed(0xC0FFEEULL ^ static_cast<std::uint64_t>(e->slot));
+            if (egc.enabled || sgc.enabled)
+                std::printf("guard [%s] exec=%s %.0fms max %d/%d | "
+                            "slip=%s %.1fpt max %d/%d\n",
+                            e->name.c_str(), egc.enabled ? "on" : "off",
+                            egc.threshold_ms, egc.max_total, egc.max_consecutive,
+                            sgc.enabled ? "on" : "off", sgc.max_points,
+                            sgc.max_total, sgc.max_consecutive);
+            if (e->hold_policy.active())
+                std::printf("hold [%s] min=%lldms jitter=[%lld..%lld]ms\n",
+                            e->name.c_str(),
+                            static_cast<long long>(e->hold_policy.min_hold_ms),
+                            static_cast<long long>(e->hold_policy.jitter_from_ms),
+                            static_cast<long long>(e->hold_policy.jitter_to_ms));
 
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
@@ -1286,6 +1355,38 @@ int main(int argc, char** argv) {
                     metrics_snap.slip_sum_points.fetch_add(
                         static_cast<std::int64_t>(std::llround(pts)), std::memory_order_relaxed);
                     metrics_snap.slip_n.fetch_add(1, std::memory_order_relaxed);
+                    if (eng->slip_guard.observe(pts)) {
+                        metrics_snap.slip_guard_trips.fetch_add(
+                            1, std::memory_order_relaxed);
+                        metrics_snap.slip_guard_blocked.store(
+                            1, std::memory_order_relaxed);
+                        std::printf("GUARD [%s] SLIPPAGE CONTROL tripped: "
+                                    "%.1fpt adverse, total above=%d consec=%d "
+                                    "- new entries paused\n",
+                                    eng->name.c_str(), pts,
+                                    eng->slip_guard.total_above(),
+                                    eng->slip_guard.consecutive_above());
+                        ui_audit(hft::UiAudit_Reject, eng->name,
+                                 "SLIPPAGE CONTROL tripped - entries paused");
+                    }
+                }
+                // Phase 0 Execution Control: fill REPORT latency (send->fill).
+                if (std::strcmp(rep->status, "FILLED") == 0 &&
+                    rep->latency_ns > 0 && eng->exec_guard.observe(
+                        static_cast<double>(rep->latency_ns) / 1e6)) {
+                    metrics_snap.exec_guard_trips.fetch_add(
+                        1, std::memory_order_relaxed);
+                    metrics_snap.exec_guard_blocked.store(
+                        1, std::memory_order_relaxed);
+                    std::printf("GUARD [%s] EXECUTION CONTROL tripped: "
+                                "%.1fms fill, total above=%d consec=%d "
+                                "- new entries paused\n",
+                                eng->name.c_str(),
+                                static_cast<double>(rep->latency_ns) / 1e6,
+                                eng->exec_guard.total_above(),
+                                eng->exec_guard.consecutive_above());
+                    ui_audit(hft::UiAudit_Reject, eng->name,
+                             "EXECUTION CONTROL tripped - entries paused");
                 }
                 order_ref.erase(rep->client_order_id);
                 order_side.erase(rep->client_order_id);
@@ -1560,11 +1661,27 @@ int main(int argc, char** argv) {
                         journal.append_open(eng->symbol, rep->position_id,
                                             eng->keeper.side(), rep->filled_qty,
                                             rep->avg_price, now_ns());
-                        eng->entry_filled_ns = now_ns();
+                        const Nanos filled_at = now_ns();
+                        eng->entry_filled_ns = filled_at;
+                        // Phase 0: MinOrderTime + Randomized Closure deadline.
+                        const std::int64_t hold_ms =
+                            hft::sample_hold_delay_ms(eng->hold_policy, eng->rng);
+                        eng->close_allowed_ns =
+                            filled_at +
+                            static_cast<Nanos>(hold_ms) * 1000000LL;
+                        if (hold_ms > 0)
+                            std::printf("HOLD  [%s] close allowed in %lldms "
+                                        "(min=%lld jitter=%lld..%lld)\n",
+                                        eng->name.c_str(),
+                                        static_cast<long long>(hold_ms),
+                                        static_cast<long long>(eng->hold_policy.min_hold_ms),
+                                        static_cast<long long>(eng->hold_policy.jitter_from_ms),
+                                        static_cast<long long>(eng->hold_policy.jitter_to_ms));
                     }
                 }
                 if (eng->open_pos.empty()) {
                     // all pair legs closed: re-arm the strategy's entry detection
+                    eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
                     if (eng->stg_type == "twoleg")
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
@@ -1723,6 +1840,12 @@ int main(int argc, char** argv) {
                     if (e2->name == qit->engine) aeng = e2.get();
                 if (aeng == nullptr || aeng->stopped) {
                     ojournal.append_algo_done(qit->engine, "engine_gone",
+                                              now_ns());
+                    qit = algo_queue.erase(qit);
+                    continue;
+                }
+                if (aeng->exec_guard.blocked() || aeng->slip_guard.blocked()) {
+                    ojournal.append_algo_done(qit->engine, "guard_blocked",
                                               now_ns());
                     qit = algo_queue.erase(qit);
                     continue;
@@ -1964,9 +2087,26 @@ int main(int argc, char** argv) {
                                              : (pent - px) / point_px;
                 }
                 if (exit_now) {
-                    // close EVERY open ticket (stacked pairs = several
-                    // positions per engine on hedging accounts)
-                    close_all_positions(eng, eng->exit_mode.c_str());
+                    // WP7 MinOrderTime + Randomized Closure: exits (TP/SL,
+                    // reverse gap, timer, forced close) wait until the
+                    // per-position deadline. Keeps holding times non-constant.
+                    const Nanos now_exit = now_ns();
+                    if (eng->close_allowed_ns != 0 &&
+                        now_exit < eng->close_allowed_ns) {
+                        static Nanos last_hold_log = 0;
+                        if (now_exit - last_hold_log > 2000000000LL) {
+                            last_hold_log = now_exit;
+                            std::printf("HOLD  [%s] exit gated %.0fms (MinOrderTime/random)\n",
+                                        eng->name.c_str(),
+                                        static_cast<double>(eng->close_allowed_ns -
+                                                           now_exit) / 1e6);
+                        }
+                    } else {
+                        eng->close_allowed_ns = 0;
+                        // close EVERY open ticket (stacked pairs = several
+                        // positions per engine on hedging accounts)
+                        close_all_positions(eng, eng->exit_mode.c_str());
+                    }
                 }
             }
 
@@ -1977,6 +2117,20 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                // Phase 0 protective guards: latch new entries off (exits keep
+                // running above). Own-trades mode -> a restart clears them.
+                if (eng->exec_guard.blocked() || eng->slip_guard.blocked()) {
+                    static Nanos last_guard_log = 0;
+                    if (now_ns() - last_guard_log > 5000000000LL) {
+                        last_guard_log = now_ns();
+                        std::printf("GUARD [%s] entries paused (%s) - restart to resume\n",
+                                    eng->name.c_str(),
+                                    eng->exec_guard.blocked() ? "execution control"
+                                                              : "slippage control");
+                    }
+                    metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (dd_guard.breached(cfg.max_drawdown_pct)) {
                     metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
                     continue;
@@ -2053,7 +2207,7 @@ int main(int argc, char** argv) {
                 //   any leg met its MaxTP/SL  -> HOLD (combined target running)
                 //   otherwise                -> stack another hedge pair up to
                 //                               max_open_positions, with the
-                //                               min_order_time_sec cooldown
+                //                               min_order_spacing_sec cooldown
                 bool any_armed = false;
                 std::size_t open_count = 0;
                 for (const auto& e2 : engines)

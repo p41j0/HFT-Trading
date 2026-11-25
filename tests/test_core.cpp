@@ -18,6 +18,8 @@
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
+#include "hft/trade_guards.hpp"
+#include "hft/hold_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -105,12 +107,144 @@ int main() {
         }
     }
 
+    // 3b. WP7 SignalMode: mode 0 uses mid/mid; mode 1 measures the gap at the
+    //     prices actually tradable, so the fast-side spread suppresses weaker
+    //     edges even when the mids have separated by the same amount.
+    {
+        const Px slow_bid = 108450000, slow_ask = 108455000; // 5 pt spread
+        const Px fast_bid = 108479000, fast_ask = 108489000; // 10 pt spread
+
+        MomentumArbitrageStrategy mid(1, 2, "EURUSD", 1000, 24, 20, 1, 0, 0.0);
+        mid.on_tick(make_tick(2, slow_bid, slow_ask));
+        mid.on_tick(make_tick(1, fast_bid, fast_ask));
+        const auto mid_sig = mid.poll_signal();
+        CHECK(mid_sig.has_value()); // mid gap 31.5 pt >= 24 + 5
+        if (mid_sig) CHECK(mid_sig->side == Side::Buy);
+
+        MomentumArbitrageStrategy tradable(1, 2, "EURUSD", 1000, 24, 20, 1, 1, 0.0);
+        tradable.on_tick(make_tick(2, slow_bid, slow_ask));
+        tradable.on_tick(make_tick(1, fast_bid, fast_ask));
+        CHECK(!tradable.poll_signal().has_value());
+        // Buy edge = fast.bid - slow.ask = 24 pt; threshold = 24 + 5 = 29 pt.
+        CHECK(tradable.last_buy_gap_points() == 24.0);
+        CHECK(tradable.last_sell_gap_points() == 39.0);
+        CHECK(tradable.last_threshold_points() == 29.0);
+    }
+
+    // 3c. WP7 commission (points) is added on top of the slow spread.
+    {
+        const Px slow_bid = 108450000, slow_ask = 108455000; // 5 pt spread
+        const Px fast_bid = 108480000, fast_ask = 108482000; // buy edge 25 pt
+
+        MomentumArbitrageStrategy free(1, 2, "EURUSD", 1000, 15, 20, 1, 1, 0.0);
+        free.on_tick(make_tick(2, slow_bid, slow_ask));
+        free.on_tick(make_tick(1, fast_bid, fast_ask));
+        CHECK(free.poll_signal().has_value()); // 20 pt threshold < 25 edge
+
+        MomentumArbitrageStrategy charged(1, 2, "EURUSD", 1000, 15, 20, 1, 1, 10.0);
+        charged.on_tick(make_tick(2, slow_bid, slow_ask));
+        charged.on_tick(make_tick(1, fast_bid, fast_ask));
+        CHECK(!charged.poll_signal().has_value()); // 30 pt threshold > 25
+        CHECK(charged.last_threshold_points() == 30.0);
+    }
+
+    // 3d. Execution Control: total and consecutive counters latch independently.
+    {
+        ExecutionGuard g;
+        g.configure({true, 100.0, 3, 2});
+        CHECK(!g.observe(50.0));
+        CHECK(!g.observe(150.0)); // total=1 consec=1
+        CHECK(g.observe(150.0));  // consec=2 -> trip (returns true once)
+        CHECK(g.blocked());
+        CHECK(!g.observe(500.0)); // already latched: no second trip event
+        CHECK(g.total_above() == 2);
+
+        ExecutionGuard total_only;
+        total_only.configure({true, 100.0, 2, 0});
+        CHECK(!total_only.observe(150.0));
+        CHECK(!total_only.observe(20.0));  // fast fill: consec reset, total kept
+        CHECK(total_only.observe(150.0));  // total=2 -> trip
+        CHECK(total_only.blocked());
+
+        ExecutionGuard disabled;
+        disabled.configure({false, 100.0, 1, 1});
+        CHECK(!disabled.observe(999.9));
+        CHECK(!disabled.blocked());
+
+        ExecutionGuard reset;
+        reset.configure({true, 100.0, 1, 0});
+        CHECK(reset.observe(150.0));
+        reset.reset();
+        CHECK(!reset.blocked());
+        CHECK(reset.total_above() == 0);
+    }
+
+    // 3e. Slippage Control: strictly greater than the points budget.
+    {
+        SlippageGuard s;
+        s.configure({true, 30.0, 10, 3});
+        CHECK(!s.observe(30.0)); // at the limit is allowed
+        CHECK(!s.observe(20.0)); // reset the consecutive streak
+        CHECK(!s.observe(31.0)); // consec=1
+        CHECK(!s.observe(31.0)); // consec=2
+        CHECK(s.observe(31.0));  // consec=3 -> trip
+        CHECK(s.blocked());
+        CHECK(!s.observe(99.0)); // already latched
+        CHECK(s.total_above() == 3);
+
+        SlippageGuard total_only;
+        total_only.configure({true, 30.0, 2, 0});
+        CHECK(!total_only.observe(31.0));
+        CHECK(!total_only.observe(20.0)); // reset streak, keep total
+        CHECK(total_only.observe(31.0));  // total=2 -> trip
+        CHECK(total_only.blocked());
+
+        SlippageGuard disabled;
+        disabled.configure({false, 30.0, 1, 1});
+        CHECK(!disabled.observe(999.0));
+        CHECK(!disabled.blocked());
+    }
+
+    // 3f. HoldPolicy: MinOrderTime + bounded random closure.
+    {
+        HoldPolicy none{};
+        CHECK(!none.active());
+        std::mt19937_64 rng(7);
+        CHECK(sample_hold_delay_ms(none, rng) == 0);
+
+        HoldPolicy fixed{5000, 0, 0};
+        CHECK(fixed.active());
+        for (int i = 0; i < 20; ++i)
+            CHECK(sample_hold_delay_ms(fixed, rng) == 5000);
+
+        HoldPolicy jitter{5000, 1000, 3000};
+        for (int i = 0; i < 200; ++i) {
+            const auto d = sample_hold_delay_ms(jitter, rng);
+            CHECK(d >= 6000);
+            CHECK(d <= 8000);
+        }
+
+        HoldPolicy inverted{0, 9000, 1000};
+        for (int i = 0; i < 50; ++i) {
+            const auto d = sample_hold_delay_ms(inverted, rng);
+            CHECK(d >= 1000);
+            CHECK(d <= 9000);
+        }
+
+        HoldPolicy negative{-50, -10, 200};
+        for (int i = 0; i < 50; ++i) {
+            const auto d = sample_hold_delay_ms(negative, rng);
+            CHECK(d >= 0);
+            CHECK(d <= 200);
+        }
+    }
+
     // 4. Risk: spacing, position cap, rate cap, daily loss (EXACT micro-lots).
     {
         RiskLimits lim;
         lim.max_position_micro  = 10; // 0.1 lot
         lim.max_orders_per_hour = 2;
-        lim.min_order_time_sec  = 120;
+        lim.min_order_spacing_sec = 120;
         RiskManager risk(lim);
 
         const auto buy = [](Lots micro) {

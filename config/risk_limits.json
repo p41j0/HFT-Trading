@@ -2,6 +2,6 @@
   "max_daily_loss": 500.0,
   "max_position_per_symbol": 0.1,
   "max_orders_per_hour": 100,
-  "min_order_time_sec": 120,
+  "min_order_spacing_sec": 120,
   "max_spread_slow_points": 20
 }

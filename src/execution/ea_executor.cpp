@@ -339,6 +339,7 @@ void EaOrderVenue::accept_client() {
         auth_warned_ = false;
         need_flush_ = true;
         acc_.clear(); // never let a previous EA's partial line prefix this one
+        sent_ns_.clear(); // ids from the previous EA session will never report
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -352,6 +353,7 @@ void EaOrderVenue::accept_client() {
         auth_warned_ = false;
         need_flush_ = true;
         acc_.clear(); // never let a previous EA's partial line prefix this one
+        sent_ns_.clear(); // ids from the previous EA session will never report
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -399,6 +401,9 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
         ++dropped_;
         return id;
     }
+    // Phase 0 Execution Control: timestamp the successful send; poll_report()
+    // turns the first REPORT for this id into rep.latency_ns.
+    sent_ns_[id] = now_ns();
     return id;
 }
 
@@ -517,7 +522,16 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 continue;
             }
             ExecutionReport rep;
-            if (parse_ea_report(line, rep)) reports_.push_back(std::move(rep));
+            if (parse_ea_report(line, rep)) {
+                const auto sit = sent_ns_.find(rep.client_order_id);
+                if (sit != sent_ns_.end()) {
+                    rep.latency_ns = static_cast<Nanos>(now_ns() - sit->second);
+                    if (std::strcmp(rep.status, "FILLED") == 0 ||
+                        std::strcmp(rep.status, "REJECTED") == 0)
+                        sent_ns_.erase(sit);
+                }
+                reports_.push_back(std::move(rep));
+            }
         }
         acc_.erase(0, start);
         if (acc_.size() > kAccLimit) acc_.clear();

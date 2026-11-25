@@ -107,6 +107,19 @@ optional `EA_AUTH_TOKEN`).
 - Risk: `config/risk_limits.json` (daily loss, position cap, order rate,
   min order spacing, max spread) + `max_open_positions`, stale gate
   `stale_limit_sec`, readiness gate `startup_cooldown_sec`.
+- Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
+  fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
+  entry threshold together with the live slow spread.
+- Protective guards (own-trades mode, latch until engine restart):
+  `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
+  `exec_guard_max_consecutive` pause new entries on slow fills;
+  `slip_guard_enabled`, `slip_guard_points`, `slip_guard_max_total`,
+  `slip_guard_max_consecutive` pause on excess adverse slippage. Exits are
+  never blocked.
+- Holding-time masking: `min_hold_sec` (MinOrderTime) plus
+  `random_close_from_sec` / `random_close_to_sec` (Randomized
+  Closure) gate every exit of that engine. All keys accept
+  `<SYMBOL>.<key>` overrides.
 - TwoLeg: `hedge_mirror`, `exit_mode: "combined_gap"`, `combined_target_points`,
   `leg_tp_points`, `leg_sl_points`.
 - Security: secrets ONLY via env (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`,

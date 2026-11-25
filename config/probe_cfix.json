@@ -16,7 +16,7 @@
   "symbols": "F41,F43,F1",
   "point": 0.01,
   "min_gap_points": 1000000000.0,
-  "min_order_time_sec": 120,
+  "min_order_spacing_sec": 120,
   "max_open_positions": 1,
   "lot": 0.01,
   "max_runtime_sec": 40,

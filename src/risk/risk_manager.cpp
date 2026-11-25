@@ -55,7 +55,7 @@ bool RiskManager::validate(const Signal& sig, Lots net_position_micro,
 
     // 4. Minimum spacing between orders (main.xml MinOrderTimeSec).
     const Nanos min_gap =
-        static_cast<Nanos>(limits_.min_order_time_sec) * 1000000000LL;
+        static_cast<Nanos>(limits_.min_order_spacing_sec) * 1000000000LL;
     if (last_order_ns_ && now - *last_order_ns_ < min_gap) {
         set_rejection(last_rejection_, Rejection::Reason::MinOrderTime,
                       "min order spacing violated");

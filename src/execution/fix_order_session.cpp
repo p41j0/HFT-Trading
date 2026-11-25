@@ -269,6 +269,7 @@ void FixOrderSession::connect_and_logon() {
     // session cannot corrupt this one.
     codec_.reset();
     in_seq_.reset(1);
+    sent_ns_.clear(); // orders from the previous session will never report
 
     if (cfg_.password.empty())
         std::printf("fixorder: WARNING empty password for %s:%u "
@@ -356,6 +357,14 @@ void FixOrderSession::handle_frame(const std::string& frame) {
         case '8': { // ExecutionReport
             ExecutionReport rep{};
             if (parse_execution_report_44(frame, rep, cfg_.volume_in_units)) {
+                const auto sit = sent_ns_.find(rep.client_order_id);
+                if (sit != sent_ns_.end()) {
+                    // Phase 0 Execution Control: send -> report latency.
+                    rep.latency_ns = static_cast<Nanos>(now_ns() - sit->second);
+                    if (std::strcmp(rep.status, "FILLED") == 0 ||
+                        std::strcmp(rep.status, "REJECTED") == 0)
+                        sent_ns_.erase(sit);
+                }
                 reports_.push_back(rep);
                 std::printf("fixorder: exec report %s id=%llu pos=%llu\n",
                             rep.status,
@@ -470,8 +479,12 @@ std::uint64_t FixOrderSession::send_order(const OrderRequest& req) {
                                        cfg_.omit_time_in_force,
                                        cfg_.omit_handl_inst);
     f.insert(f.end(), body.begin() + 1, body.end()); // skip duplicate 35=D
+    sent_ns_[id] = now_ns(); // Phase 0: send -> fill REPORT latency
     send_frame(std::move(f));
-    if (state_ != State::LoggedOn) return 0;  // send failed mid-flight
+    if (state_ != State::LoggedOn) {
+        sent_ns_.erase(id);  // send failed mid-flight
+        return 0;
+    }
     return id;
 }
 

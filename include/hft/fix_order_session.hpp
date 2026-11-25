@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -97,6 +98,9 @@ private:
     FixCodec                    codec_;
     FixSeqTracker               in_seq_;
     std::deque<ExecutionReport> reports_;
+    // Phase 0 Execution Control: send -> first/last report latency. Keyed by
+    // engine ClOrdID; erased on terminal FILLED/REJECTED.
+    std::map<std::uint64_t, Nanos> sent_ns_;
     Nanos                       last_rx_ns_ = 0;
     Nanos                       last_tx_ns_ = 0;
     Nanos                       next_retry_ns_ = 0;

@@ -12,7 +12,7 @@
   "symbols": "BTCUSD,DOGUSD",
   "point": 0.01,
   "min_gap_points": 500.0,
-  "min_order_time_sec": 25,
+  "min_order_spacing_sec": 25,
   "max_open_positions": 6,
   "close_after_sec": 0,
   "startup_cooldown_sec": 5,

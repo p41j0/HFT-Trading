@@ -140,6 +140,31 @@ AppConfig load_app_config(const std::string& path) {
     cfg.cfix_target_comp_id = get_str(s, "cfix_target_comp_id", cfg.cfix_target_comp_id);
     cfg.cfix_username      = get_str(s, "cfix_username", cfg.cfix_username);
     cfg.cfix_symbol        = get_str(s, "cfix_symbol", cfg.cfix_symbol);
+
+    // WP7 cost model + protective guards + holding-time masking (Phase 0).
+    cfg.signal_mode       = get_int(s, "signal_mode", cfg.signal_mode);
+    cfg.commission_points = get_num(s, "commission_points", cfg.commission_points);
+    cfg.exec_guard_enabled =
+        get_int(s, "exec_guard_enabled", cfg.exec_guard_enabled ? 1 : 0) != 0;
+    cfg.exec_guard_threshold_ms =
+        get_int(s, "exec_guard_threshold_ms", cfg.exec_guard_threshold_ms);
+    cfg.exec_guard_max_total =
+        get_int(s, "exec_guard_max_total", cfg.exec_guard_max_total);
+    cfg.exec_guard_max_consecutive =
+        get_int(s, "exec_guard_max_consecutive", cfg.exec_guard_max_consecutive);
+    cfg.slip_guard_enabled =
+        get_int(s, "slip_guard_enabled", cfg.slip_guard_enabled ? 1 : 0) != 0;
+    cfg.slip_guard_points = get_num(s, "slip_guard_points", cfg.slip_guard_points);
+    cfg.slip_guard_max_total =
+        get_int(s, "slip_guard_max_total", cfg.slip_guard_max_total);
+    cfg.slip_guard_max_consecutive =
+        get_int(s, "slip_guard_max_consecutive", cfg.slip_guard_max_consecutive);
+    cfg.min_hold_sec          = get_num(s, "min_hold_sec", cfg.min_hold_sec);
+    cfg.random_close_from_sec = get_num(s, "random_close_from_sec",
+                                        cfg.random_close_from_sec);
+    cfg.random_close_to_sec   = get_num(s, "random_close_to_sec",
+                                        cfg.random_close_to_sec);
+
     cfg.entry_order_type   = get_str(s, "entry_order_type", cfg.entry_order_type);
     cfg.entry_limit_offset_points = get_num(s, "entry_limit_offset_points",
                                             cfg.entry_limit_offset_points);
@@ -226,7 +251,8 @@ RiskLimits load_risk_limits(const std::string& path) {
         get_num(s, "max_position_per_symbol", 0.1) * LOT_SCALE));
     lim.max_orders_per_hour = get_int(s, "max_orders_per_hour", lim.max_orders_per_hour);
     lim.max_open_positions  = get_int(s, "max_open_positions", lim.max_open_positions);
-    lim.min_order_time_sec  = get_int(s, "min_order_time_sec", lim.min_order_time_sec);
+    lim.min_order_spacing_sec = get_int(s, "min_order_spacing_sec",
+        get_int(s, "min_order_time_sec", lim.min_order_spacing_sec));
     lim.max_spread_points   = get_num(s, "max_spread_slow_points", lim.max_spread_points);
     return lim;
 }

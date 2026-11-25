@@ -41,11 +41,18 @@ public:
     virtual const char* symbol_name() const = 0;
 };
 
-// One-leg momentum arbitrage: when the fast (leading) venue's mid diverges
-// from the slow (lagging) venue's mid by >= min_gap points (EXACT integer
-// math in Px units), expect the slow venue to catch up and trade in the
-// direction of the fast move. Parameters mirror westernpips main.xml:
-// MinimumLevel, MaxSpread, Point, Lot.
+// One-leg momentum arbitrage: when the fast (leading) venue diverges from
+// the slow (lagging) venue by >= min_gap points (EXACT integer math in Px
+// units), expect the slow venue to catch up and trade in the direction of
+// the fast move. Parameters mirror westernpips main.xml: MinimumLevel,
+// MaxSpread, Point, Lot plus the WP7 cost model:
+//   signal_mode 0 = mid/mid divergence (legacy HFT behaviour)
+//   signal_mode 1 = tradable prices:
+//                   Buy  gap = fast.bid - slow.ask
+//                   Sell gap = fast.ask - slow.bid
+//   commission_points = round-trip commission in points; the entry threshold
+//   is min_gap + current slow spread + commission, so a signal only fires
+//   when the edge covers real execution cost.
 class MomentumArbitrageStrategy final : public IStrategy {
 public:
     MomentumArbitrageStrategy(std::uint32_t fast_venue,
@@ -54,13 +61,19 @@ public:
                               std::int64_t  point_px,           // 0.00001 -> 1000
                               std::int64_t  min_gap_points,     // MinimumLevel (25)
                               std::int64_t  max_spread_points,  // MaxSpread (20)
-                              Lots          lot_micro);         // main.xml Lot (0.01 -> 1)
+                              Lots          lot_micro,          // main.xml Lot (0.01 -> 1)
+                              int           signal_mode = 1,
+                              double        commission_points = 0.0);
 
     void on_tick(const TickData& tick) override;
     std::optional<Signal> poll_signal() override;
 
     // Exposed for tests / dashboards.
     double last_gap_points() const noexcept { return last_gap_points_; }
+    double last_buy_gap_points() const noexcept { return last_buy_gap_points_; }
+    double last_sell_gap_points() const noexcept { return last_sell_gap_points_; }
+    double last_threshold_points() const noexcept { return last_threshold_points_; }
+    int    signal_mode() const noexcept { return signal_mode_; }
     double min_gap_points() const noexcept {
         return static_cast<double>(min_gap_points_);
     }
@@ -92,7 +105,12 @@ private:
     TickData fast_{};
     TickData slow_{};
 
-    double                last_gap_points_ = 0.0; // display-only
+    double                last_gap_points_ = 0.0;      // display-only (mid)
+    double                last_buy_gap_points_ = 0.0;  // tradable buy gap
+    double                last_sell_gap_points_ = 0.0; // tradable sell gap
+    double                last_threshold_points_ = 0.0;
+    int                   signal_mode_ = 1;
+    double                commission_points_ = 0.0;
     std::uint64_t         ticks_seen_      = 0;
     std::optional<Signal> pending_;
 };

@@ -120,6 +120,24 @@ struct AppConfig {
     // within this window (seconds; 0 = disabled). Prevents trading on stale
     // feeds (plan Risk 2: market data gaps).
     double stale_limit_sec = 5.0;
+    // WP7 cost model (Phase 0): gap formula and round-trip commission.
+    // signal_mode 0 = mid/mid, 1 = tradable (fast bid - slow ask for Buy).
+    int    signal_mode       = 1;
+    double commission_points = 0.0;
+    // WP7 protective guards (own-trades mode). Disabled by default; the live
+    // configs enable them per symbol.
+    bool   exec_guard_enabled         = false;
+    int    exec_guard_threshold_ms    = 1000;
+    int    exec_guard_max_total       = 10;
+    int    exec_guard_max_consecutive = 3;
+    bool   slip_guard_enabled         = false;
+    double slip_guard_points          = 150.0;
+    int    slip_guard_max_total       = 10;
+    int    slip_guard_max_consecutive = 3;
+    // WP7 holding-time masking: MinOrderTime + Randomized Closure (seconds).
+    double min_hold_sec           = 0.0;
+    double random_close_from_sec = 0.0;
+    double random_close_to_sec   = 0.0;
     // Entry order type: market (default) | limit | stop | postonly.
     // Non-market entries use signal reference +/- entry_limit_offset_points
     // (limit: better price; stop: breakout price). Watchdog cancels resting

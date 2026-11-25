@@ -97,6 +97,9 @@ private:
     bool            need_flush_ = false;                 // flush on EA attach
     std::uint64_t next_id_  = 1;   // starts at id_base
     std::uint64_t dropped_  = 0;
+    // Phase 0 Execution Control: order send -> EA REPORT latency, keyed by
+    // engine order id; erased on terminal FILLED/REJECTED.
+    std::map<std::uint64_t, Nanos> sent_ns_;
     int           report_budget_per_sec_ = 200;
     int           report_budget_ = 0;
     Nanos         report_budget_ns_ = 0;

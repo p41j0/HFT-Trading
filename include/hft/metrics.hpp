@@ -54,6 +54,13 @@ struct MetricsSnap {
     // R-02 follower positions outside the fan-out ticket map.
     std::atomic<std::uint64_t> fanout_orphans{0};
 
+    // Phase 0 protective guards (own-trades mode). Trips latch until restart;
+    // blocked is a 0/1 gauge for Prometheus panels and alerting.
+    std::atomic<std::uint64_t> exec_guard_trips{0};
+    std::atomic<std::uint64_t> slip_guard_trips{0};
+    std::atomic<int>           exec_guard_blocked{0};
+    std::atomic<int>           slip_guard_blocked{0};
+
     // per-symbol gauges (slot index = engine index)
     std::atomic<std::uint64_t> sym_orders[kMaxMetricSymbols];
     std::atomic<std::uint64_t> sym_fills[kMaxMetricSymbols];
