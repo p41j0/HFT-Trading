@@ -1,4 +1,4 @@
-# hft_ui — Desktop UI (UI-P0)
+# hft_ui — Desktop UI (UI-P0 + UI-P1 workspace)
 
 Dear ImGui (docking branch) + Win32/DX11, C++20. CMake target `hft_ui`
 (`apps/ui/main_ui.cpp`), links `hft_core` (UiBridge reader + connections store
@@ -9,7 +9,9 @@ The UI is an operator workstation for a trading engine that keeps running
 without it. UI-P0 is the safety/correctness batch: no fake identity, no fake
 zeroes, no one-click flatten, deterministic control of which window can
 command the engine, and enough feed/guard diagnostics to understand a
-standstill without reading logs.
+standstill without reading logs. UI-P1 adds a per-processor workspace
+(Overview / Chart / Orders / Log / Debug / Settings) while every command path
+stays in Processors: one controller, arm-to-confirm, no duplicate flatten.
 
 ## Layout map
 
@@ -18,7 +20,7 @@ standstill without reading logs.
 | [DEMO] hft-platform  cfix demo.cfixapi.com acct 10139618  ( ) ENGINE LIVE   |
 |                                                  bridge 41ms  20:41:02 UTC |
 +-----------------------------------------------------------------------------+
-| Dashboard | Processors | Connections | Orders / Audit | Backtester         |
+| Dashboard | Processors | Connections | Audit | Backtester | Workspace |
 +-----------------------------------------------------------------------------+
 | ALL SYSTEMS NOMINAL                                                         |
 +-----------------------------------------------------------------------------+
@@ -30,6 +32,7 @@ standstill without reading logs.
 |  Orders / Audit: newest-first trail, engine/kind/text filters, hold, copy,  |
 |                  CSV export, clear view                                     |
 |  Backtester: live-session counters (clearly labelled) + CLI instructions      |
+|  Workspace: processor rail + Overview/Chart/Orders/Log/Debug/Settings        |
 +-----------------------------------------------------------------------------+
 | CPU 12%  MEM 8%  DISK 28%  |  DEMO cfix  |  engine XAUUSDs/A  |  PID 12345    |
 | bridge 123ms  |  FAST 80ms / SLOW 120ms  |  signals 42  |  orders 7  |  UTC |
@@ -148,6 +151,38 @@ explanatory line.
   alert strip, disables every control and Connections editing. Close the
   controlling UI, then restart the observer to take control (an already-open
   observer never auto-promotes).
+
+### Workspace (UI-P1 batch 1)
+
+Read-only diagnostic workspace for one selected processor. It **never sends an
+order**; START/STOP, pause/resume and armed flatten remain in Processors so
+there is still exactly one control path.
+
+- **Rail** — one row per engine: state dot plus text
+  (`RUNNING` / `PAUSED` / `GUARDED` / `STOPPED` / `STALE`), symbol/strategy,
+  net lots, realized P&L, open positions and signals. Click it to select;
+  selection is shared with Processors.
+- **Overview** — KPI strip (net, realized, open, signals, orders, fills,
+  closes, gap), a FAST vs SLOW comparator (source, connected, subscribed,
+  bid, ask, spread, last-tick age, TPS, feed state, slow-minus-fast mid in
+  points), guard state, and the latest seven audit lines for that engine.
+- **Chart** — fixed-point price panel (fast and slow bid) and gap panel
+  (fast minus slow, points), 30/60/120 s window. Sampling is 10 Hz into a
+  fixed 2048-sample ring per engine, in memory only; **Hold** freezes
+  sampling, **Reset** clears it. Nothing here changes engine behaviour.
+- **Orders** — audit-derived order lifecycle for the selected engine (newest
+  250 in the UI ring). Broker ticket ids are text, not columns; this is not a
+  replacement for the terminal history.
+- **Log** — engine and global system events, newest 300, with an
+  **All engines** switch and the shared text filter.
+- **Debug** — raw bridge values: namespace/role, snapshot/meta age, build,
+  PID, mode/env/account, point, engine counters and guards, both feed records,
+  symbol book. No passwords or secrets.
+- **Settings** — chart window/hold/reset, processor identity and a link back
+  to Processors. Chart preferences are session-only.
+
+If meta v1 is absent, the rail and workspace show an explanation and leave the
+commands in Processors. An observer UI is read-only here as everywhere.
 
 ### Connections
 
@@ -293,7 +328,7 @@ and similar ASCII are expected (the name is appended verbatim).
   positions/audit populate. The UI must start after the engine; it only
   attaches to an existing mapping.
 - Screenshots: `tools/cap_ui.ps1` (window) and
-  `tools/cap_ui_tab.ps1 -Tab <0..4> -Out <png>` (click nav tab, then capture).
+  `tools/cap_ui_tab.ps1 -Tab <0..5> -Out <png>` (click nav tab, then capture).
 - Isolated metadata check:
   ```
   set HFT_UI_BRIDGE=replay1
@@ -301,12 +336,15 @@ and similar ASCII are expected (the name is appended verbatim).
   hft_ui.exe
   ```
   The default (live) UI/engine remain untouched; both windows show `REPLAY`.
+- Workspace: select each engine in the rail; Overview must match that engine's
+  meta counters, Chart must collect samples within ~1 s and Hold must stop the
+  sample count increasing. No flatten button exists in Workspace.
 - Single controller: start a second `hft_ui.exe` with the same namespace; it
   must show `OBSERVER`, disable its controls and not advance its command ring.
 - UI-induced engine latency: compare latency metrics with UI open vs closed;
   the bridge is a read-only seqlock + ring write per ~100 ms, no contended lock.
 
-## Known limits (UI-P0)
+## Known limits (UI-P0 + UI-P1 batch 1)
 
 - The UI attaches to the bridge once at startup. If it is opened before the
   engine, it stays stale until restarted (by design, documented above).
@@ -318,9 +356,10 @@ and similar ASCII are expected (the name is appended verbatim).
 - A META OFF / v2-only engine has no feed/guard diagnostics and no per-engine flatten.
 - Positions, orders and P&L shown are the engine's book; the broker book is
   ground truth via the EA `AUDIT`/`POS` lines in the engine log.
-- Time-series chart is latency only; price/gap chart, orders/trades view,
-  debug per-tick, presets, scheduler, alerts and the isolated backtester are
-  UI-P1/P2 (see the WP7 gap analysis).
+- Workspace history is in-memory only (10 Hz, 2048 samples per engine, about
+  205 s) and is lost on UI restart. Orders/Log derive from the 512-entry UI
+  audit ring, not from a broker ticket archive. Persisted presets, scheduler,
+  alert rules and the isolated backtester remain UI-P1/P2.
 - `imgui.ini` (next to the exe) persists window/tab and CollapsingHeader state;
   delete it to reset the layout. `DefaultOpen` loses to a stored ini state.
 - Secrets: the UI does not touch secrets beyond the DPAPI store; MT5 passwords

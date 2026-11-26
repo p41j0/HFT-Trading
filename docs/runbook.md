@@ -144,6 +144,9 @@ un_supervisor.ps1 ^
   twoleg hedge it closes both legs of that symbol (never one leg). A targeted
   flatten for an engine that no longer exists = no-op + audit line (never
   widens into an all-engine flatten).
+- **Workspace** (UI-P1) — per-processor read-only analysis: FAST/SLOW
+  comparator, 10 Hz price/gap chart (Hold/Reset), audit-derived Orders/Log, raw
+  Debug. No order, pause or flatten control lives there.
 - Watch the audit kinds: `OPEN`, `MIRROR`, `FILL`, `CLOSE`, `PAIR`,
   `REVERT` (orphan protection), `HOLD` (leg MaxTP/SL armed), `SKIP`
   (max position/cooldown), `REJECT` (risk/venue).

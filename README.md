@@ -17,12 +17,15 @@ Live-verified on demo accounts (2026-11-21..23):
   execution on TradeQuo MT5 EA. Full cycles logged:
   OPEN SELL -> FILLED -> CLOSE (tpsl) -> FILLED -> **realized +$1.67** exact
   (fixed-point P&L), second cycle +$1.83.
-- **hft_ui**: 5 tabs (Dashboard / Processors / Connections / Orders-Audit /
-  Backtester), UI-P0 identity (DEMO/LIVE/REPLAY + account, second window
-  `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER), per-engine
-  Protection panel (execution/slippage guards), engine audit trail with filters/CSV, UI->engine command
-  ring (START/STOP, Pause/Resume entries, arm+cancel FLATTEN engine/PAIR/ALL),
-  DPAPI-encrypted connection profiles stored OUTSIDE the repo.
+- **hft_ui**: 6 tabs (Dashboard / Processors / Connections / Orders-Audit /
+  Backtester / Workspace), UI-P0 identity (DEMO/LIVE/REPLAY + account, second
+  window `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER), per-engine
+  Protection panel (execution/slippage guards), engine audit trail with
+  filters/CSV, UI-P1 per-processor workspace (rail, FAST-vs-SLOW comparator,
+  10 Hz price/gap chart, audit-derived orders/log, raw debug). Commands
+  remain one path in Processors: START/STOP, Pause/Resume entries and
+  arm+cancel FLATTEN engine/PAIR/ALL. DPAPI-encrypted connection profiles
+  stored OUTSIDE the repo.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.

@@ -695,6 +695,964 @@ const char* audit_kind_name(std::uint32_t kind) {
     }
 }
 
+ImU32 audit_kind_color(std::uint32_t kind) {
+    if (kind == hft::UiAudit_Reject || kind == hft::UiAudit_Revert)
+        return kColNegative;
+    if (kind == hft::UiAudit_Fill) return kColPositive;
+    if (kind == hft::UiAudit_Hold || kind == hft::UiAudit_Skip)
+        return kColWarnFg;
+    if (kind == hft::UiAudit_Open || kind == hft::UiAudit_Pair)
+        return kColInfo;
+    return kColMutedFg;
+}
+
+// ----------------------------------------------------------------------------
+// UI-P1 processor workspace: fixed-size history, rail and per-engine views
+// ----------------------------------------------------------------------------
+constexpr std::size_t kWsSamples = 2048; // 10 Hz -> ~205 s per engine
+
+struct WsPoint {
+    std::uint64_t ts_ns = 0;
+    std::int64_t  fast_px = 0;
+    std::int64_t  slow_px = 0;
+    std::int32_t  gap_x100 = 0;
+    std::int32_t  fast_spread_pts = 0;
+    std::int32_t  slow_spread_pts = 0;
+};
+
+struct WsHistory {
+    char         name[16] = {};
+    char         symbol[16] = {};
+    WsPoint      p[kWsSamples]{};
+    std::size_t  head = 0;  // next write slot
+    std::size_t  count = 0;
+
+    const WsPoint& at(std::size_t k) const {
+        return p[(head + kWsSamples - count + k) % kWsSamples];
+    }
+    void push(const WsPoint& v) {
+        p[head] = v;
+        head = (head + 1) % kWsSamples;
+        if (count < kWsSamples) ++count;
+    }
+    void reset() {
+        head = 0;
+        count = 0;
+        name[0] = '\0';
+        symbol[0] = '\0';
+    }
+};
+
+struct WsState {
+    int  view = 0; // 0 Overview, 1 Chart, 2 Orders, 3 Log, 4 Debug, 5 Settings
+    int  span_sec = 60;
+    bool hold = false;
+    char filter[64] = {};
+};
+
+WsHistory g_ws_hist[hft::kUiMetaMaxEngines];
+WsState   g_ws;
+
+void ws_sample(const hft::UiMetaBlob& m, bool meta_fresh) {
+    if (!meta_fresh || g_ws.hold || m.ts_ns == 0) return;
+    for (std::uint32_t i = 0;
+         i < m.engine_count && i < hft::kUiMetaMaxEngines; ++i) {
+        const hft::UiEngineMeta& e = m.engines[i];
+        if (e.name[0] == '\0') continue;
+        WsHistory& h = g_ws_hist[i];
+        if (std::strcmp(h.name, e.name) != 0 ||
+            std::strcmp(h.symbol, e.symbol) != 0) {
+            h.reset();
+            std::snprintf(h.name, sizeof(h.name), "%s", e.name);
+            std::snprintf(h.symbol, sizeof(h.symbol), "%s", e.symbol);
+        }
+        if (h.count > 0) {
+            const WsPoint& last = h.at(h.count - 1);
+            if (m.ts_ns <= last.ts_ns) continue;
+            if (m.ts_ns - last.ts_ns < 100000000ULL) continue; // 10 Hz
+        }
+        WsPoint v{};
+        v.ts_ns = m.ts_ns;
+        v.fast_px = e.fast.bid_px;
+        v.slow_px = e.slow.bid_px;
+        v.gap_x100 = e.gap_x100;
+        v.fast_spread_pts = e.fast.spread_pts;
+        v.slow_spread_pts = e.slow.spread_pts;
+        h.push(v);
+    }
+}
+
+void ws_reset_all() {
+    for (auto& h : g_ws_hist) h.reset();
+}
+
+const char* proc_kind_text(int kind) {
+    switch (kind) {
+        case 1: return "OneLeg momentum";
+        case 2: return "TwoLeg hedge";
+        case 3: return "ML alpha";
+        default: return "no processor";
+    }
+}
+
+const char* engine_state_text(const hft::UiEngineMeta& e) {
+    if (e.stopped) return "STOPPED";
+    if (e.entries_paused) return "PAUSED";
+    if (e.exec_blocked != 0 || e.slip_blocked != 0) return "GUARDED";
+    return "RUNNING";
+}
+
+ImU32 engine_state_color(const hft::UiEngineMeta& e) {
+    if (e.stopped) return kColIdle;
+    if (e.entries_paused) return kColWarnFg;
+    if (e.exec_blocked != 0 || e.slip_blocked != 0) return kColNegative;
+    return kColPositive;
+}
+
+void draw_ws_rail(const hft::UiMetaBlob& m, bool meta_fresh, int& sel,
+                  float width) {
+    ImGui::BeginChild("ws_rail", ImVec2(width, 0), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("PROCESSORS");
+    ImGui::SameLine();
+    ImGui::Text("%u", m.engine_count);
+    if (!meta_fresh)
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "metadata stale");
+    ImGui::Separator();
+
+    if (m.engine_count == 0) {
+        ImGui::TextDisabled("no processors reported");
+        ImGui::EndChild();
+        return;
+    }
+    if (sel < 0 || sel >= static_cast<int>(m.engine_count)) sel = 0;
+
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    for (std::uint32_t i = 0; i < m.engine_count; ++i) {
+        const hft::UiEngineMeta& e = m.engines[i];
+        ImGui::PushID(static_cast<int>(i));
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const bool selected = sel == static_cast<int>(i);
+        if (ImGui::Selectable("##engine", selected,
+                              ImGuiSelectableFlags_None,
+                              ImVec2(row_w, 66.0f))) {
+            sel = static_cast<int>(i);
+        }
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 state = meta_fresh ? engine_state_color(e) : kColIdle;
+        dl->AddCircleFilled(ImVec2(pos.x + 11, pos.y + 14), 4.0f, state);
+        dl->AddCircle(ImVec2(pos.x + 11, pos.y + 14), 6.0f, state);
+        char line[96];
+        std::snprintf(line, sizeof(line), "%s", e.name);
+        dl->AddText(ImVec2(pos.x + 23, pos.y + 6), kColForeground, line);
+        const char* st = meta_fresh ? engine_state_text(e) : "STALE";
+        dl->AddText(ImVec2(pos.x + row_w - ImGui::CalcTextSize(st).x - 5,
+                           pos.y + 6),
+                    state, st);
+        std::snprintf(line, sizeof(line), "%s / %s", e.symbol, e.strategy);
+        dl->AddText(ImVec2(pos.x + 23, pos.y + 25), kColMutedFg, line);
+        std::snprintf(line, sizeof(line),
+                      "%s  %s  open %d  sig %llu", fmt_lots(e.net_lots).c_str(),
+                      fmt_money_cents(e.realized_cents).c_str(),
+                      e.open_positions,
+                      static_cast<unsigned long long>(e.signals));
+        dl->AddText(ImVec2(pos.x + 23, pos.y + 44), kColMutedFg, line);
+        ImGui::PopID();
+        ImGui::Separator();
+    }
+    ImGui::TextDisabled("read-only workspace");
+    ImGui::EndChild();
+}
+
+void format_utc_short(std::uint64_t ns, char* out, std::size_t out_len) {
+    const std::time_t secs = static_cast<std::time_t>(ns / 1000000000ULL);
+    std::tm tmv{};
+    gmtime_s(&tmv, &secs);
+    std::snprintf(out, out_len, "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min,
+                  tmv.tm_sec);
+}
+
+bool draw_ws_overview(const hft::UiEngineMeta& e, std::uint64_t now_ns,
+                      std::int64_t point_px, std::int32_t stale_ms) {
+    bool open_processors = false;
+
+    if (ImGui::BeginTable("ws_kpi", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_SizingStretchSame)) {
+        const char* heads[4] = {"NET", "REALIZED", "OPEN", "SIGNALS"};
+        for (int n = 0; n < 4; ++n)
+            ImGui::TableSetupColumn(heads[n],
+                                    ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               pnl_color(e.net_lots)),
+                           "%s", fmt_lots(e.net_lots).c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               pnl_color(e.realized_cents)),
+                           "%s", fmt_money_cents(e.realized_cents).c_str());
+        ImGui::TableNextColumn();
+        ImGui::Text("%d", e.open_positions);
+        ImGui::TableNextColumn();
+        ImGui::Text("%llu", static_cast<unsigned long long>(e.signals));
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("orders %llu",
+                            static_cast<unsigned long long>(e.orders));
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("fills %llu",
+                            static_cast<unsigned long long>(e.fills));
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("closes %llu",
+                            static_cast<unsigned long long>(e.closes));
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("gap %+.2f",
+                            static_cast<double>(e.gap_x100) / 100.0);
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("order spacing remaining %d ms", e.spacing_remain_ms);
+
+    ImGui::Spacing();
+    section_label("FEED COMPARATOR - FAST VS SLOW");
+    if (ImGui::BeginTable("ws_cmp", 3,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("metric", ImGuiTableColumnFlags_WidthFixed,
+                                110.0f);
+        ImGui::TableSetupColumn("fast", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("slow", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        const auto cmp = [&](const char* label, const std::string& fast,
+                             const std::string& slow) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", label);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(fast.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(slow.c_str());
+        };
+        cmp("source", e.fast.source, e.slow.source);
+        cmp("connected", e.fast.connected ? "yes" : "no",
+            e.slow.connected ? "yes" : "no");
+        cmp("subscribed", e.fast.subscribed ? "yes" : "no",
+            e.slow.subscribed ? "yes" : "no");
+        cmp("bid", fmt_px(e.fast.bid_px, e.fast.price_digits),
+            fmt_px(e.slow.bid_px, e.slow.price_digits));
+        cmp("ask", fmt_px(e.fast.ask_px, e.fast.price_digits),
+            fmt_px(e.slow.ask_px, e.slow.price_digits));
+        cmp("spread", std::to_string(e.fast.spread_pts) + " pt",
+            std::to_string(e.slow.spread_pts) + " pt");
+        cmp("last tick", fmt_age_ms(feed_age_ms(e.fast, now_ns)),
+            fmt_age_ms(feed_age_ms(e.slow, now_ns)));
+        cmp("tps", fmt_tps(e.fast.tps_x10), fmt_tps(e.slow.tps_x10));
+
+        const int fc = feed_state_code(e.fast, now_ns, stale_ms);
+        const int sc = feed_state_code(e.slow, now_ns, stale_ms);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("state");
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               feed_state_color(fc)),
+                           "%s", feed_state_text(fc));
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               feed_state_color(sc)),
+                           "%s", feed_state_text(sc));
+        ImGui::EndTable();
+    }
+
+    if (point_px > 0 && e.fast.bid_px > 0 && e.slow.bid_px > 0) {
+        const double fast_mid =
+            (static_cast<double>(e.fast.bid_px) + e.fast.ask_px) / 2.0;
+        const double slow_mid =
+            (static_cast<double>(e.slow.bid_px) + e.slow.ask_px) / 2.0;
+        const double delta_pts =
+            (slow_mid - fast_mid) / static_cast<double>(point_px);
+        const ImU32 dc = std::fabs(delta_pts) < 0.005
+                            ? kColMutedFg
+                            : (delta_pts > 0 ? kColWarnFg : kColInfo);
+        ImGui::TextDisabled("Slow - fast mid:");
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(dc), "%+.2f pt",
+                           delta_pts);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(fast is the entry reference)");
+    }
+
+    ImGui::Spacing();
+    const bool exec_bad = e.exec_blocked != 0;
+    const bool slip_bad = e.slip_blocked != 0;
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(exec_bad ? kColNegative : kColPositive),
+        "Execution Control  %s",
+        exec_bad ? "PAUSED - RESTART REQUIRED" : "SAFE");
+    ImGui::SameLine(0.0f, 24.0f);
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(slip_bad ? kColNegative : kColPositive),
+        "Slippage Control  %s",
+        slip_bad ? "PAUSED - RESTART REQUIRED" : "SAFE");
+    ImGui::TextDisabled("exec above %d  |  slip above %d", e.exec_total,
+                        e.slip_total);
+
+    ImGui::Spacing();
+    if (ImGui::Button("Open in Processors", ImVec2(170, 26)))
+        open_processors = true;
+    ImGui::SameLine();
+    ImGui::TextDisabled("START/STOP, pause and flatten stay in one place");
+
+    ImGui::Spacing();
+    section_label("RECENT ENGINE EVENTS");
+    int shown = 0;
+    for (int n = static_cast<int>(g_audit_tail_len) - 1; n >= 0 && shown < 7;
+         --n) {
+        const auto& ev = g_audit_tail[n];
+        if (std::strcmp(ev.engine, e.name) != 0) continue;
+        char ts[16];
+        format_utc_short(ev.ts_ns, ts, sizeof(ts));
+        ImGui::TextDisabled("%s", ts);
+        ImGui::SameLine(66.0f);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               audit_kind_color(ev.kind)),
+                           "%-6s", audit_kind_name(ev.kind));
+        ImGui::SameLine();
+        ImGui::TextUnformatted(ev.text);
+        ++shown;
+    }
+    if (shown == 0)
+        ImGui::TextDisabled("no events in the UI audit ring yet");
+    return open_processors;
+}
+
+std::size_t ws_first_visible(const WsHistory& h, int span_sec) {
+    if (h.count < 2) return 0;
+    const WsPoint& last = h.at(h.count - 1);
+    const std::uint64_t span_ns =
+        static_cast<std::uint64_t>(span_sec > 0 ? span_sec : 60) *
+        1000000000ULL;
+    const std::uint64_t start =
+        last.ts_ns > span_ns ? last.ts_ns - span_ns : 0;
+    for (std::size_t k = 0; k < h.count; ++k)
+        if (h.at(k).ts_ns >= start) return k;
+    return h.count - 1;
+}
+
+void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
+                    int span_sec, float width, float height, bool hold) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImU32 grid = IM_COL32(0x33, 0x41, 0x55, 90);
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), kColCard);
+    dl->AddRect(p, ImVec2(p.x + width, p.y + height), kColBorder);
+
+    if (h.count < 2 || width < 80.0f || height < 60.0f) {
+        dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
+                    "collecting price samples - 10 Hz");
+        ImGui::Dummy(ImVec2(width, height));
+        return;
+    }
+
+    const std::size_t first = ws_first_visible(h, span_sec);
+    const std::size_t n = h.count - first;
+    if (n < 2) {
+        dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
+                    "collecting price samples - 10 Hz");
+        ImGui::Dummy(ImVec2(width, height));
+        return;
+    }
+    double lo = 1e18;
+    double hi = -1e18;
+    bool any = false;
+    for (std::size_t k = first; k < h.count; ++k) {
+        const WsPoint& v = h.at(k);
+        if (v.fast_px > 0) {
+            const double d = static_cast<double>(v.fast_px) / 1e8;
+            lo = d < lo ? d : lo;
+            hi = d > hi ? d : hi;
+            any = true;
+        }
+        if (v.slow_px > 0) {
+            const double d = static_cast<double>(v.slow_px) / 1e8;
+            lo = d < lo ? d : lo;
+            hi = d > hi ? d : hi;
+            any = true;
+        }
+    }
+    if (!any || hi <= lo) {
+        dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
+                    "no priced samples yet");
+        ImGui::Dummy(ImVec2(width, height));
+        return;
+    }
+    const double mid = (lo + hi) / 2.0;
+    double pad = (hi - lo) * 0.14;
+    if (pad <= 0.0) pad = mid * 0.0001;
+    lo -= pad;
+    hi += pad;
+    const double t0 = static_cast<double>(h.at(first).ts_ns);
+    const double t1 = static_cast<double>(h.at(h.count - 1).ts_ns);
+    const float lx = p.x + 8.0f;
+    const float rx = p.x + width - 72.0f;
+    const float ty = p.y + 26.0f;
+    const float by = p.y + height - 18.0f;
+    const auto yof = [&](double v) {
+        const double u = (v - lo) / (hi - lo);
+        return by - static_cast<float>(u) * (by - ty);
+    };
+    const auto xof = [&](std::uint64_t ts) {
+        const double u = t1 > t0
+                             ? (static_cast<double>(ts) - t0) / (t1 - t0)
+                             : 1.0;
+        return lx + static_cast<float>(u) * (rx - lx);
+    };
+    for (int g = 0; g < 4; ++g) {
+        const float gy = ty + (by - ty) * static_cast<float>(g) / 3.0f;
+        dl->AddLine(ImVec2(lx, gy), ImVec2(rx, gy), grid);
+    }
+    for (int g = 0; g < 5; ++g) {
+        const float gx = lx + (rx - lx) * static_cast<float>(g) / 4.0f;
+        dl->AddLine(ImVec2(gx, ty), ImVec2(gx, by), grid);
+    }
+
+    const auto series = [&](bool fast) {
+        bool have = false;
+        ImVec2 prev{};
+        for (std::size_t k = first; k < h.count; ++k) {
+            const WsPoint& v = h.at(k);
+            const std::int64_t px = fast ? v.fast_px : v.slow_px;
+            if (px <= 0) {
+                have = false;
+                continue;
+            }
+            const ImVec2 cur(xof(v.ts_ns),
+                             yof(static_cast<double>(px) / 1e8));
+            if (have)
+                dl->AddLine(prev, cur,
+                            fast ? kColInfo : kColWarnFg, 1.6f);
+            prev = cur;
+            have = true;
+        }
+    };
+    series(true);
+    series(false);
+
+    char top[64];
+    char bot[64];
+    std::snprintf(top, sizeof(top), "%.5f", hi);
+    std::snprintf(bot, sizeof(bot), "%.5f", lo);
+    dl->AddText(ImVec2(rx + 8, ty - 6), kColMutedFg, top);
+    dl->AddText(ImVec2(rx + 8, by - 6), kColMutedFg, bot);
+    const char* edge = hold ? "held" : "now";
+    dl->AddText(ImVec2(rx - ImGui::CalcTextSize(edge).x, by + 2),
+                kColMutedFg, edge);
+
+    char leg[128];
+    std::snprintf(leg, sizeof(leg), "FAST %s   SLOW %s",
+                  fmt_px(e.fast.bid_px, e.fast.price_digits).c_str(),
+                  fmt_px(e.slow.bid_px, e.slow.price_digits).c_str());
+    dl->AddText(ImVec2(p.x + 10, p.y + 6), kColForeground, leg);
+    ImGui::Dummy(ImVec2(width, height));
+}
+
+void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
+                  bool hold) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImU32 grid = IM_COL32(0x33, 0x41, 0x55, 90);
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), kColCard);
+    dl->AddRect(p, ImVec2(p.x + width, p.y + height), kColBorder);
+
+    if (h.count < 2 || width < 80.0f || height < 60.0f) {
+        dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
+                    "collecting gap samples - 10 Hz");
+        ImGui::Dummy(ImVec2(width, height));
+        return;
+    }
+    const std::size_t first = ws_first_visible(h, span_sec);
+    const std::size_t n = h.count - first;
+    if (n < 2) {
+        dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
+                    "collecting gap samples - 10 Hz");
+        ImGui::Dummy(ImVec2(width, height));
+        return;
+    }
+    double mx = 0.0;
+    for (std::size_t k = first; k < h.count; ++k) {
+        const double g = h.at(k).gap_x100 / 100.0;
+        const double a = std::fabs(g);
+        mx = a > mx ? a : mx;
+    }
+    if (mx < 0.01) mx = 0.01;
+    mx *= 1.15;
+    const double t0 = static_cast<double>(h.at(first).ts_ns);
+    const double t1 = static_cast<double>(h.at(h.count - 1).ts_ns);
+    const float lx = p.x + 8.0f;
+    const float rx = p.x + width - 72.0f;
+    const float ty = p.y + 26.0f;
+    const float by = p.y + height - 18.0f;
+    const float mid_y = (ty + by) / 2.0f;
+    const auto xof = [&](std::uint64_t ts) {
+        const double u = t1 > t0
+                             ? (static_cast<double>(ts) - t0) / (t1 - t0)
+                             : 1.0;
+        return lx + static_cast<float>(u) * (rx - lx);
+    };
+    const auto yof = [&](double v) {
+        const double u = v / mx; // -1..+1
+        return mid_y - static_cast<float>(u) * ((by - ty) / 2.0f);
+    };
+    for (int g = 0; g < 4; ++g) {
+        const float gy = ty + (by - ty) * static_cast<float>(g) / 3.0f;
+        dl->AddLine(ImVec2(lx, gy), ImVec2(rx, gy), grid);
+    }
+    dl->AddLine(ImVec2(lx, mid_y), ImVec2(rx, mid_y), kColBorder);
+
+    bool have = false;
+    ImVec2 prev{};
+    for (std::size_t k = first; k < h.count; ++k) {
+        const WsPoint& v = h.at(k);
+        const ImVec2 cur(xof(v.ts_ns), yof(v.gap_x100 / 100.0));
+        if (have) dl->AddLine(prev, cur, kColWarnFg, 1.6f);
+        prev = cur;
+        have = true;
+    }
+    char top[32];
+    char bot[32];
+    std::snprintf(top, sizeof(top), "%+.2f", mx);
+    std::snprintf(bot, sizeof(bot), "%+.2f", -mx);
+    dl->AddText(ImVec2(rx + 8, ty - 6), kColMutedFg, top);
+    dl->AddText(ImVec2(rx + 8, by - 6), kColMutedFg, bot);
+    const char* edge = hold ? "held" : "now";
+    dl->AddText(ImVec2(rx - ImGui::CalcTextSize(edge).x, by + 2),
+                kColMutedFg, edge);
+
+    const double gap = h.at(h.count - 1).gap_x100 / 100.0;
+    char leg[64];
+    std::snprintf(leg, sizeof(leg), "GAP %+.2f pt", gap);
+    dl->AddText(ImVec2(p.x + 10, p.y + 6), kColForeground, leg);
+    ImGui::Dummy(ImVec2(width, height));
+}
+
+void draw_ws_orders(const hft::UiEngineMeta& e) {
+    ImGui::TextDisabled("Audit-derived order lifecycle for %s", e.name);
+    ImGui::SameLine();
+    ImGui::TextDisabled("- broker ticket ids are in the text");
+    ImGui::SetNextItemWidth(240.0f);
+    ImGui::InputTextWithHint("##ws_order_filter", "filter text", g_ws.filter,
+                            IM_ARRAYSIZE(g_ws.filter));
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(70, 24))) g_ws.filter[0] = '\0';
+
+    if (ImGui::BeginTable("ws_orders", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY |
+                              ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("kind", ImGuiTableColumnFlags_WidthFixed,
+                                72.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthFixed,
+                                60.0f);
+        ImGui::TableSetupColumn("text", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        int shown = 0;
+        for (int n = static_cast<int>(g_audit_tail_len) - 1;
+             n >= 0 && shown < 250; --n) {
+            const auto& ev = g_audit_tail[n];
+            if (ev.kind == hft::UiAudit_System) continue;
+            if (std::strcmp(ev.engine, e.name) != 0) continue;
+            if (!contains_ci(ev.text, g_ws.filter)) continue;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            char ts[16];
+            format_utc_short(ev.ts_ns, ts, sizeof(ts));
+            ImGui::TextDisabled("%s", ts);
+            ImGui::TableNextColumn();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                                   audit_kind_color(ev.kind)),
+                               "%s", audit_kind_name(ev.kind));
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%u", ev.value);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(ev.text);
+            ++shown;
+        }
+        if (shown == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("No lifecycle events for this processor.");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void draw_ws_log(const hft::UiEngineMeta& e) {
+    static bool all_engines = false;
+    ImGui::Checkbox("All engines", &all_engines);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f);
+    ImGui::InputTextWithHint("##ws_log_filter", "filter text", g_ws.filter,
+                            IM_ARRAYSIZE(g_ws.filter));
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(70, 24))) g_ws.filter[0] = '\0';
+
+    if (ImGui::BeginTable("ws_log", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY |
+                              ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("engine", ImGuiTableColumnFlags_WidthFixed,
+                                120.0f);
+        ImGui::TableSetupColumn("kind", ImGuiTableColumnFlags_WidthFixed,
+                                72.0f);
+        ImGui::TableSetupColumn("text", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        int shown = 0;
+        for (int n = static_cast<int>(g_audit_tail_len) - 1;
+             n >= 0 && shown < 300; --n) {
+            const auto& ev = g_audit_tail[n];
+            if (!all_engines && ev.engine[0] != '\0' &&
+                std::strcmp(ev.engine, e.name) != 0)
+                continue;
+            if (!contains_ci(ev.text, g_ws.filter)) continue;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            char ts[64];
+            format_utc(ev.ts_ns, ts, sizeof(ts));
+            ImGui::TextDisabled("%s", ts);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(ev.engine[0] ? ev.engine : "system");
+            ImGui::TableNextColumn();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                                   audit_kind_color(ev.kind)),
+                               "%s", audit_kind_name(ev.kind));
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(ev.text);
+            ++shown;
+        }
+        if (shown == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("No log events match the filter.");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void draw_ws_debug(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
+                   const hft::UiEngineMeta& e, bool meta_fresh, bool live,
+                   const char* ns, bool observer, bool can_control,
+                   std::uint64_t ui_now) {
+    const hft::UiSnapshot::Sym* sym = nullptr;
+    for (std::size_t k = 0; k < hft::kUiSymSlots; ++k) {
+        if (s.sym[k].active && std::strcmp(s.sym[k].name, e.symbol) == 0) {
+            sym = &s.sym[k];
+            break;
+        }
+    }
+    if (ImGui::BeginTable("ws_debug", 2,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed,
+                                190.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* key, const std::string& value) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", key);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(value.c_str());
+        };
+        char buf[96];
+
+        row("namespace", ns != nullptr && ns[0] ? std::string(ns)
+                                               : std::string("(default)"));
+        row("role", observer ? "OBSERVER (read-only)" : "CONTROL");
+        row("command ring", can_control ? "writable" : "unavailable");
+        row("snapshot live", live ? "yes" : "no");
+        std::snprintf(buf, sizeof(buf), "%.1f ms",
+                      static_cast<double>(ui_now - s.ts_ns) / 1e6);
+        row("snapshot age", buf);
+        std::snprintf(buf, sizeof(buf), "%.1f ms",
+                      static_cast<double>(ui_now - m.ts_ns) / 1e6);
+        row("meta age", meta_fresh ? buf : "stale / absent");
+        row("engine build", m.build);
+        std::snprintf(buf, sizeof(buf), "%u", m.pid);
+        row("engine pid", buf);
+        row("mode / env", std::string(m.mode) + " / " + m.env);
+        row("account", m.account);
+        row("host", m.host);
+        std::snprintf(buf, sizeof(buf), "%.5f",
+                      static_cast<double>(m.point_px) / 1e8);
+        row("point", buf);
+        std::snprintf(buf, sizeof(buf), "%d ms", m.stale_ms);
+        row("feed stale limit", buf);
+
+        row("engine", e.name);
+        row("symbol / strategy", std::string(e.symbol) + " / " + e.strategy);
+        row("kind", proc_kind_text(e.kind));
+        row("state", engine_state_text(e));
+        row("stopped / paused",
+            std::string(e.stopped ? "yes" : "no") + " / " +
+                (e.entries_paused ? "yes" : "no"));
+        std::snprintf(buf, sizeof(buf), "%d", e.open_positions);
+        row("open positions", buf);
+        row("net / realized",
+            fmt_lots(e.net_lots) + " / " + fmt_money_cents(e.realized_cents));
+        std::snprintf(buf, sizeof(buf), "%llu / %llu / %llu / %llu",
+                      static_cast<unsigned long long>(e.orders),
+                      static_cast<unsigned long long>(e.fills),
+                      static_cast<unsigned long long>(e.closes),
+                      static_cast<unsigned long long>(e.signals));
+        row("orders / fills / closes / signals", buf);
+        std::snprintf(buf, sizeof(buf), "%+.2f pt / %d ms",
+                      static_cast<double>(e.gap_x100) / 100.0,
+                      e.spacing_remain_ms);
+        row("gap / spacing remain", buf);
+        std::snprintf(buf, sizeof(buf), "%s %d above / %d consec",
+                      e.exec_blocked ? "BLOCKED" : "SAFE", e.exec_total,
+                      e.exec_consec);
+        row("execution guard", buf);
+        std::snprintf(buf, sizeof(buf), "%s %d above / %d consec",
+                      e.slip_blocked ? "BLOCKED" : "SAFE", e.slip_total,
+                      e.slip_consec);
+        row("slippage guard", buf);
+
+        const auto feed_rows = [&](const char* side,
+                                   const hft::UiFeedMeta& f) {
+            row((std::string(side) + " source").c_str(), f.source);
+            row((std::string(side) + " state").c_str(),
+                std::string(feed_state_text(feed_state_code(
+                    f, ui_now, m.stale_ms))) +
+                    (f.connected ? " / connected" : " / down") +
+                    (f.subscribed ? " / subscribed" : " / not subscribed"));
+            row((std::string(side) + " bid/ask").c_str(),
+                fmt_px(f.bid_px, f.price_digits) + " / " +
+                    fmt_px(f.ask_px, f.price_digits));
+            std::snprintf(buf, sizeof(buf), "%d pt / tps %s / age %s",
+                          f.spread_pts,
+                          fmt_tps(f.tps_x10).c_str(),
+                          fmt_age_ms(feed_age_ms(f, ui_now)).c_str());
+            row((std::string(side) + " spread").c_str(), buf);
+        };
+        feed_rows("fast", e.fast);
+        feed_rows("slow", e.slow);
+
+        std::snprintf(buf, sizeof(buf), "%llu / %llu",
+                      static_cast<unsigned long long>(s.ticks_popped),
+                      static_cast<unsigned long long>(s.ticks_pushed));
+        row("ticks popped / pushed", buf);
+        std::snprintf(buf, sizeof(buf),
+                      "%llu / %llu / %llu / risk %llu / stale %llu",
+                      static_cast<unsigned long long>(s.orders_sent),
+                      static_cast<unsigned long long>(s.fills),
+                      static_cast<unsigned long long>(s.rejects),
+                      static_cast<unsigned long long>(s.risk_rejected),
+                      static_cast<unsigned long long>(s.stale_gated));
+        row("orders / fills / rejects", buf);
+        const double avg_lat =
+            s.latency_n ? static_cast<double>(s.latency_sum_ns) /
+                              static_cast<double>(s.latency_n) / 1e6
+                        : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.3f / %.3f ms",
+                      avg_lat,
+                      static_cast<double>(s.latency_max_ns) / 1e6);
+        row("latency avg / max", buf);
+        row("uptime", fmt_uptime_ns(s.uptime_ns));
+        row("snapshot processor",
+            std::string(proc_kind_text(s.proc_kind)) + " " + s.proc_name +
+                " / " + s.proc_symbol);
+        if (sym != nullptr) {
+            row("symbol book net", fmt_lots(sym->net_lots));
+            std::snprintf(buf, sizeof(buf), "%llu / %llu / %llu / %llu",
+                          static_cast<unsigned long long>(sym->orders),
+                          static_cast<unsigned long long>(sym->fills),
+                          static_cast<unsigned long long>(sym->rejects),
+                          static_cast<unsigned long long>(sym->closes));
+            row("symbol orders/fills/rej/cls", buf);
+            row("symbol realized", fmt_money_cents(sym->realized_cents));
+        } else {
+            row("symbol book", "not present in snapshot");
+        }
+        ImGui::EndTable();
+    }
+}
+
+bool draw_ws_settings(const hft::UiMetaBlob& m, const hft::UiEngineMeta& e,
+                      int sel, const char* ns, bool observer) {
+    bool open_processors = false;
+
+    section_label("CHART");
+    ImGui::TextDisabled("Window");
+    ImGui::SameLine();
+    ImGui::RadioButton("30 s", &g_ws.span_sec, 30);
+    ImGui::SameLine();
+    ImGui::RadioButton("60 s", &g_ws.span_sec, 60);
+    ImGui::SameLine();
+    ImGui::RadioButton("120 s", &g_ws.span_sec, 120);
+    ImGui::Checkbox("Hold chart (stop sampling)", &g_ws.hold);
+    ImGui::SameLine();
+    if (ImGui::Button("Reset history", ImVec2(120, 24))) ws_reset_all();
+    if (sel >= 0 && sel < static_cast<int>(hft::kUiMetaMaxEngines))
+        ImGui::TextDisabled("samples %zu / %zu (10 Hz, fixed ring)",
+                            g_ws_hist[sel].count, kWsSamples);
+    ImGui::TextDisabled("Hold freezes the chart; it does not pause the engine.");
+
+    ImGui::Spacing();
+    section_label("PROCESSOR");
+    if (ImGui::BeginTable("ws_set_id", 2, ImGuiTableFlags_Borders |
+                                               ImGuiTableFlags_RowBg |
+                                               ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed,
+                                150.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* key, const std::string& value) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", key);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(value.c_str());
+        };
+        char buf[96];
+        row("name", e.name);
+        row("symbol", e.symbol);
+        row("strategy", e.strategy);
+        row("kind", proc_kind_text(e.kind));
+        row("state", engine_state_text(e));
+        row("net", fmt_lots(e.net_lots));
+        row("realized", fmt_money_cents(e.realized_cents));
+        std::snprintf(buf, sizeof(buf), "%d", e.open_positions);
+        row("open positions", buf);
+        std::snprintf(buf, sizeof(buf), "%d ms", e.spacing_remain_ms);
+        row("order spacing", buf);
+        std::snprintf(buf, sizeof(buf), "%.5f",
+                      static_cast<double>(m.point_px) / 1e8);
+        row("point", buf);
+        row("host", m.host);
+        row("account", m.account);
+        row("namespace", ns != nullptr && ns[0] ? std::string(ns)
+                                                : std::string("(default)"));
+        row("role", observer ? "OBSERVER (read-only)" : "CONTROLLER");
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    section_label("CONTROL LOCATION");
+    ImGui::TextWrapped(
+        "START/STOP processor, pause/resume entries and the armed flatten "
+        "buttons live in Processors. This workspace never sends an order on "
+        "its own; it is a read-only diagnostic surface.");
+    if (ImGui::Button("Open in Processors", ImVec2(170, 26)))
+        open_processors = true;
+    return open_processors;
+}
+
+bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
+                    bool meta_fresh, bool has_meta, bool live, bool observer,
+                    bool can_control, int& sel, const char* ns,
+                    std::uint64_t ui_now) {
+    const float rail_w = 224.0f;
+    draw_ws_rail(m, meta_fresh, sel, rail_w);
+    ImGui::SameLine();
+    ImGui::BeginChild("ws_body", ImVec2(0, 0));
+
+    if (!has_meta || m.engine_count == 0) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "Processor workspace needs engine metadata.");
+        ImGui::TextDisabled("Relaunch hft_mvp with this build and keep the "
+                            "engine running.");
+        ImGui::Spacing();
+        ImGui::TextDisabled("v2 snapshot counters remain visible in "
+                            "Dashboard, Processors and Orders / Audit.");
+        ImGui::EndChild();
+        return false;
+    }
+    if (sel < 0 || sel >= static_cast<int>(m.engine_count)) sel = 0;
+
+    const hft::UiEngineMeta& e = m.engines[sel];
+    ImGui::TextUnformatted(e.name);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s / %s / %s", e.symbol, e.strategy,
+                        proc_kind_text(e.kind));
+    ImGui::SameLine();
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(engine_state_color(e)), "%s",
+        engine_state_text(e));
+    if (!meta_fresh) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "META STALE");
+    }
+
+    bool open_processors = false;
+    if (ImGui::BeginTabBar("ws_views")) {
+        if (ImGui::BeginTabItem("Overview")) {
+            open_processors |=
+                draw_ws_overview(e, ui_now, m.point_px, m.stale_ms);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Chart")) {
+            ImGui::RadioButton("30 s", &g_ws.span_sec, 30);
+            ImGui::SameLine();
+            ImGui::RadioButton("60 s", &g_ws.span_sec, 60);
+            ImGui::SameLine();
+            ImGui::RadioButton("120 s", &g_ws.span_sec, 120);
+            ImGui::SameLine(0.0f, 18.0f);
+            ImGui::Checkbox("Hold", &g_ws.hold);
+            ImGui::SameLine();
+            if (ImGui::Button("Reset", ImVec2(80, 24))) ws_reset_all();
+            const WsHistory& h = g_ws_hist[sel];
+            ImGui::TextDisabled("samples %zu  |  %.1f s window  |  "
+                                "fast/slow bid fixed-point",
+                                h.count, static_cast<double>(g_ws.span_sec));
+            section_label("PRICE - FAST VS SLOW BID");
+            ws_price_chart(h, e, g_ws.span_sec,
+                           ImGui::GetContentRegionAvail().x, 300.0f,
+                           g_ws.hold);
+            section_label("GAP - FAST MINUS SLOW");
+            ws_gap_chart(h, g_ws.span_sec, ImGui::GetContentRegionAvail().x,
+                         210.0f, g_ws.hold);
+            ImGui::TextDisabled("Gap history is sampled from meta v1; "
+                                "it stops when the UI holds.");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Orders")) {
+            draw_ws_orders(e);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Log")) {
+            draw_ws_log(e);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Debug")) {
+            draw_ws_debug(s, m, e, meta_fresh, live, ns, observer,
+                          can_control, ui_now);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Settings")) {
+            open_processors |= draw_ws_settings(m, e, sel, ns, observer);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::EndChild();
+    return open_processors;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
@@ -779,7 +1737,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     bool done = false;
     auto last_frame = std::chrono::steady_clock::now();
-    int current_tab = 0; // 0 Dashboard, 1 Processors, 2 Connections, 3 Audit, 4 Backtester
+    // 0 Dashboard, 1 Processors, 2 Connections, 3 Audit,
+    // 4 Backtester, 5 Processor workspace
+    int current_tab = 0;
 
     while (!done) {
         MSG msg;
@@ -817,6 +1777,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ui_now - static_cast<hft::Nanos>(meta_last.ts_ns) < 2000000000LL;
         const bool has_meta = meta_seen;
         const hft::UiMetaBlob& M = meta_last;
+        ws_sample(M, meta_fresh);
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -931,8 +1892,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
         ImGui::BeginChild("nav", ImVec2(0, 38), ImGuiChildFlags_Borders);
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
-                              "Orders / Audit", "Backtester"};
-        for (int i = 0; i < 5; ++i) {
+                              "Orders / Audit", "Backtester", "Workspace"};
+
+        for (int i = 0; i < 6; ++i) {
             if (i) ImGui::SameLine();
             ImGui::SetCursorPosY(6);
             const bool sel = current_tab == i;
@@ -1882,6 +2844,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 }
                 ImGui::EndTable();
             }
+            ImGui::EndChild();
+        } else if (current_tab == 5) {
+            ImGui::BeginChild("workspace", content_sz);
+            if (draw_workspace(s, M, meta_fresh, has_meta, live, observer,
+                               can_control, sel_engine, ui_bridge_ns, ui_now))
+                current_tab = 1;
             ImGui::EndChild();
         }
         // ---- Status bar ----------------------------------------------------

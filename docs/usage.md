@@ -239,6 +239,12 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 | Connections | profil MT5 (port EA), cFIX (host/port/password/CompIDs), hftfeed (trial postponed); label di atas field, password DPAPI termask, indikator "stored/empty", dirty state, Save / Reload from disk, banner **RESTART REQUIRED**; field inert (SSL port, SenderSubID) ditandai eksplisit |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | **hanya** counter snapshot engine live (diberi label jelas), tombol RUN dihapus pada UI-P0; backtest lewat CLI `hft_backtest <config.json> <file.tfx> ...` |
+| Workspace (UI-P1) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
+
+**Workspace** tidak pernah mengirim order. Chart menyimpan sampel 10 Hz di memori UI
+(2048 per engine, sekitar 205 s) dan hilang saat UI ditutup; Orders/Log dibaca dari
+audit ring 512 event, jadi bukan arsip tiket broker. Semua kontrol destruktif tetap di
+tab **Processors** dengan arm 5 dtk.
 
 **Identitas**: title bar native & judul in-app menampilkan env (`DEMO`/`LIVE`/`REPLAY`/`CUSTOM`),
 mode, host, akun cFIX, dan role (`[OBSERVER]`). `LIVE` merah (uang riil), bukan indikasi sehat.

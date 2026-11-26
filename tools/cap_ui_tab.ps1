@@ -1,10 +1,20 @@
-# Capture hft_ui after clicking nav tab N (0..4).
-# Usage: powershell -File tools\cap_ui_tab.ps1 <tab_index> <out_png>
+# Capture hft_ui after clicking nav tab N (0..5).
+# Usage: powershell -File tools\cap_ui_tab.ps1 <tab_index> <out_png> [process_id]
 # Nav geometry: window padding 12, buttons 160x26 @ y=42 (client), 8 spacing.
+# ClickX/ClickY (>0) add a second click relative to the window top-left, for
+# capturing a sub-tab inside the selected tab.
 param(
   [int]$Tab = 2,
-  [string]$Out = 'C:\workspace\hft-platform\ui_tab.png'
+  [string]$Out = 'C:\workspace\hft-platform\ui_tab.png',
+  [int]$ProcessId = 0,
+  [int]$ClickX = 0,
+  [int]$ClickY = 0
 )
+
+if ($Tab -lt 0 -or $Tab -gt 5) {
+  Write-Output 'TAB OUT OF RANGE (0..5)'
+  exit 1
+}
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @"
@@ -22,7 +32,11 @@ public class CapTabUI {
 }
 "@
 
-$p = Get-Process hft_ui -ErrorAction SilentlyContinue
+if ($ProcessId -gt 0) {
+  $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+} else {
+  $p = Get-Process hft_ui -ErrorAction SilentlyContinue
+}
 if ($p -eq $null) { Write-Output 'PROCESS NOT RUNNING'; exit 1 }
 $h = $p.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Write-Output 'NO MAIN WINDOW'; exit 1 }
@@ -48,6 +62,18 @@ for ($i = 0; $i -lt 2; $i++) {
   Start-Sleep -Milliseconds 400
 }
 Start-Sleep -Milliseconds 700
+
+if ($ClickX -gt 0 -and $ClickY -gt 0) {
+  [CapTabUI]::SetCursorPos($r.L + $ClickX, $r.T + $ClickY) | Out-Null
+  Start-Sleep -Milliseconds 150
+  for ($i = 0; $i -lt 2; $i++) {
+    [CapTabUI]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [CapTabUI]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+  }
+  Start-Sleep -Milliseconds 1000
+}
 
 $w = $r.R - $r.L
 $hh = $r.B - $r.T
