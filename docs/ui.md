@@ -79,17 +79,18 @@ The native window title and the in-app title carry the environment:
 - `LIVE` — red; a non-demo cFIX/hftfeed host. Red for "real money", not for
   "healthy", so it cannot be confused with ENGINE LIVE (green).
 - `REPLAY` — blue; replay fixtures.
-- `CUSTOM` / `LEGACY` / `STALE` — muted; unknown mode, old engine (no meta
-  mapping), or meta present but older than 2 s.
+- `CUSTOM` / `META OFF` / `STALE` — muted; unknown mode, engine publishing
+  bridge v2 only (no meta v1 mapping), or meta present but older than 2 s.
 
 The title also shows `mode`, `host`, `acct <cfix_username>` and the role:
 `hft_ui - DEMO - 10139618 [OBSERVER]` window title, plus the in-app line
 `DEMO hft-platform cfix demo.cfixapi.com acct 10139618`. Hover `hft-platform`
 for the UI build date/time, engine build date/time, mode/host/account.
 
-LEGACY is not an error: it means the engine process is older than the UI and
-only publishes bridge v2. In that state the UI **does not invent zeros** for
-feeds or guards; it hides those panels and shows a single explanatory line.
+META OFF is not an error: it means the engine publishes bridge v2 only and no
+meta v1 mapping is available to this UI. In that state the UI **does not invent
+zeros** for feeds or guards; it hides those panels and shows a single
+explanatory line.
 
 ## Tabs
 
@@ -139,7 +140,7 @@ feeds or guards; it hides those panels and shows a single explanatory line.
   - Arming: the first click arms for 5 s, the label becomes
     `CONFIRM ...` with a countdown, **Esc** cancels, leaving the tab cancels,
     and a click within 0.5 s of arming is ignored (double-click protection).
-  - On a legacy engine (no metadata) the per-engine flatten is disabled
+  - On a v2-only engine (no metadata) the per-engine flatten is disabled
     (FLATTEN ALL remains the only actionable control), because v2 cannot
     identify which engine a targeted command would hit.
 - **Observer mode**: only one hft_ui per namespace may send commands. A second
@@ -242,7 +243,7 @@ it to 0 (otherwise every new generation would be rejected as torn). The UI
 clamps `engine_count` to the array size and forces every char field to
 terminate before rendering — shared memory is untrusted input.
 
-If the mapping is absent, the UI is in **legacy** mode: v2 still works, the
+If the mapping is absent, the UI is in **META OFF** mode: v2 still works, the
 Datafeed/Protection panels are replaced by an explanation, never by zeros.
 
 ### Namespacing (`HFT_UI_BRIDGE`)
@@ -314,7 +315,7 @@ and similar ASCII are expected (the name is appended verbatim).
   the mapping) — use `HFT_UI_BRIDGE` for the second engine.
 - Engine meta lists at most 8 engines; the v2 snapshot still covers 32 symbol
   slots.
-- A legacy engine has no feed/guard diagnostics and no per-engine flatten.
+- A META OFF / v2-only engine has no feed/guard diagnostics and no per-engine flatten.
 - Positions, orders and P&L shown are the engine's book; the broker book is
   ground truth via the EA `AUDIT`/`POS` lines in the engine log.
 - Time-series chart is latency only; price/gap chart, orders/trades view,

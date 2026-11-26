@@ -6,9 +6,9 @@
 // account, per-engine feed freshness, guard state, remaining risk spacing)
 // live here instead.
 //
-// A new engine publishes this mapping next to v2. A new UI opens it
-// optionally: if it is absent (old engine) the UI keeps working with v2 and
-// labels the missing diagnostics as "legacy engine", never as zeros.
+// An engine that publishes meta v1 does so next to v2. A UI opens it
+// optionally: if it is absent the UI keeps working with v2 and labels the
+// missing diagnostics as "META OFF", never as zeros.
 //
 // Seqlock discipline is the same as v2: odd seq = writer mid-update; the
 // reader retries a torn read. Single writer (engine), multiple readers.

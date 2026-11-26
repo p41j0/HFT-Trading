@@ -176,7 +176,7 @@ FixMarketDataParser::Result FixMarketDataParser::parse(const char* data, std::si
     }
 
     flush_entry();
-    if (r.depth_count == 0) { // legacy flat quotes: synthesize L1 book deltas
+    if (r.depth_count == 0) { // flat quotes: synthesize L1 book deltas
         if (has_bid) {
             DepthUpdate u{};
             u.side = Side::Buy;

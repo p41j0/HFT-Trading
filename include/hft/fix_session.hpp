@@ -101,7 +101,7 @@ struct FixSessionConfig {
     // levels and rebuilding the book from a fresh subscribe (ms).
     int           gap_timeout_ms = 2000;
     // Multi-symbol subscription: (wire key on 55=, TickData.symbol name).
-    // Empty -> fall back to the legacy single-symbol ctor arguments.
+    // Empty -> use the single-symbol constructor arguments below.
     std::vector<std::pair<std::string, std::string>> symbols;
 };
 
@@ -113,7 +113,7 @@ class FixMarketDataSession final : public IMarketDataSource {
 public:
     // venue_id: TickData.venue_id; symbol key ("1013") gets mapped to
     // symbol_name ("EURUSD") in TickData.symbol so strategies match. The
-    // legacy single-symbol args default to "" when cfg.symbols (multi) is set.
+    // single-symbol args default to "" when cfg.symbols (multi) is set.
     FixMarketDataSession(FixSessionConfig cfg, std::uint32_t venue_id,
                          std::string symbol_key = "", std::string symbol_name = "");
     ~FixMarketDataSession() override;
@@ -146,7 +146,7 @@ private:
 
     FixSessionConfig    cfg_;
     std::uint32_t       venue_id_;
-    std::string         symbol_key_;             // legacy single symbol
+    std::string         symbol_key_;             // single-symbol fallback
     std::string         symbol_name_;
     std::unordered_map<std::string, std::string> name_by_key_; // multi-symbol
     std::unordered_map<std::string, OrderBook<>>  books_;        // wire key -> L2

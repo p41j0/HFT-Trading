@@ -2493,8 +2493,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 // TwoLeg: both engines share the same spread strategy; each
-                // executes only the side for its own venue (legacy strategies
-                // always signal their own venue, so this is a no-op for them).
+                // executes only the side for its own venue (single-leg
+                // strategies always signal their own venue, so this is a no-op).
                 if (sig->venue_id != eng->trade_venue) continue;
                 if (eng->keeper.busy(now_ns())) continue; // own order in flight
 

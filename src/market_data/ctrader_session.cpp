@@ -291,7 +291,7 @@ bool parse_error_res(const char* d, std::size_t n, std::string& error_code) {
 
 CTraderSpotSession::CTraderSpotSession(CTraderConfig cfg, std::uint32_t venue_id)
     : cfg_(std::move(cfg)), venue_id_(venue_id), tls_(new TlsSocket) {
-    // multi-symbol maps (legacy single symbol as fallback)
+    // multi-symbol maps (single-symbol fallback)
     for (const auto& sn : cfg_.symbols) {
         name_by_id_[sn.first]  = sn.second;
         id_by_name_[sn.second] = sn.first;

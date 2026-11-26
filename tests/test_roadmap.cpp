@@ -922,7 +922,7 @@ int main() {
         mo.on_tick(ts);
         CHECK(mo.last_gap_points() > 5.0); // gap reflects microprice 108470 vs 108455
 
-        // legacy flat message still yields an L1 book
+        // flat message still yields an L1 book
         FixMarketDataParser p2;
         std::string f = "35=W";
         f += SOH; f += "55=EURUSD";

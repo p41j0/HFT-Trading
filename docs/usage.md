@@ -100,7 +100,7 @@ Kunci penting: `point`, `lot`, `min_gap_points`, `max_spread_points`,
 `tp_points`/`sl_points`, `combined_target_points`, `leg_tp_points`/
 `leg_sl_points`, `hedge_mirror`.
 
-Model biaya (parity WP7, Fase 0): `signal_mode` = 0 (mid/mid, legacy) atau 1
+Model biaya (parity WP7, Fase 0): `signal_mode` = 0 (mid/mid) atau 1
 (tradable: Buy = fast.bid - slow.ask, Sell = fast.ask - slow.bid);
 `commission_points` ditambahkan ke threshold entry bersama spread slow saat ini.
 Threshold efektif = `min_gap_points + slow_spread + commission_points`.
@@ -214,7 +214,8 @@ hft_ui.exe
 ```
 
 UI **harus dimulai setelah engine** (ia attach ke shared memory `hft_ui_bridge_v2`
-dan, bila engine baru, mapping diagnostik `hft_ui_meta_v1`). Engine juga aman
+dan, bila engine mempublish meta v1, mapping diagnostik `hft_ui_meta_v1`).
+Engine juga aman
 berjalan tanpa UI.
 
 Tanda hidup:
@@ -241,8 +242,8 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 
 **Identitas**: title bar native & judul in-app menampilkan env (`DEMO`/`LIVE`/`REPLAY`/`CUSTOM`),
 mode, host, akun cFIX, dan role (`[OBSERVER]`). `LIVE` merah (uang riil), bukan indikasi sehat.
-Hover `hft-platform` = build UI + build engine + mode/host/account. Engine lama tanpa metadata
-ditampilkan **LEGACY** — UI tidak mengarang angka nol untuk feed/guard.
+Hover `hft-platform` = build UI + build engine + mode/host/account. Engine tanpa metadata
+ditampilkan **META OFF** — UI tidak mengarang angka nol untuk feed/guard.
 
 **Tombol**:
 - **STOP/START processor** = entry engine terpilih saja; exit tetap dikelola engine.
@@ -251,7 +252,7 @@ ditampilkan **LEGACY** — UI tidak mengarang angka nol untuk feed/guard.
   ke sibling leg; jangan pernah menutup satu kaki hedge.
 - **FLATTEN <engine>** = tutup tiket engine itu; **FLATTEN ALL** = semua tiket semua engine.
 - Arm: klik pertama meng-arm 5 dtk, label `CONFIRM ...` + countdown, **Esc**/pindah tab membatalkan,
-  klik kedua dalam <0,5 dtk diabaikan (anti double-click). Pada engine **legacy** flatten per-engine
+  klik kedua dalam <0,5 dtk diabaikan (anti double-click). Pada engine **META OFF** flatten per-engine
   dinonaktifkan (hanya FLATTEN ALL).
 - Command dengan target basi = no-op + audit `FLATTEN ignored`; **tidak** melebar jadi flatten-all.
 
@@ -262,7 +263,7 @@ Tutup instance pertama untuk mengambil alih.
 **Namespace uji/backtest**: set `HFT_UI_BRIDGE=<nama>` di **kedua** proses (engine dan UI) supaya
 mapping snapshot/meta dan mutex kontrol memakai suffix `_<nama>`. Default kosong = bridge produksi.
 UI **harus start setelah engine** (attach ke mapping yang sudah ada); bila UI dibuka lebih dulu,
-ia menampilkan STALE sampai di-restart. Engine lama (tanpa meta v1) tetap kompatibel — hanya panel
+ia menampilkan STALE sampai di-restart. Engine tanpa meta v1 tetap kompatibel — hanya panel
 datafeed/guard yang diganti penjelasan.
 
 ---
@@ -431,7 +432,7 @@ dengan corpus `fuzz/corpus/`.
 | Gejala | Sebab / Solusi |
 |---|---|
 | `ENGINE STALE` di UI | UI dijalankan sebelum engine, atau engine mati; restart UI (engine tetap jalan) |
-| `LEGACY ENGINE` di UI | engine lama tanpa mapping `hft_ui_meta_v1`; v2 tetap jalan. Relaunch `hft_mvp` dari build baru (UI tidak perlu restart bila engine hidup lagi dengan nama mapping sama) |
+| `META OFF` di UI | engine mempublish bridge v2 tetapi mapping `hft_ui_meta_v1` tidak tersedia; v2 tetap jalan. Relaunch `hft_mvp` dari build ini (UI tidak perlu restart bila engine hidup lagi dengan nama mapping sama) |
 | EA log `err 4014` | `127.0.0.1` belum di whitelist terminal |
 | EA `5272` | tidak ada listener di `20003`/`21003`. Cek log engine untuk `FATAL config` atau `config: … missing or empty — using defaults` (path `--config` salah untuk CWD ini), jalankan `--check-config`, lalu `netstat -ano \| findstr ":20003 :21003"`; pastikan hanya satu engine yang berjalan |
 | `EA AUTH FAILED - disconnecting` | `InpAuthToken` EA ≠ env `EA_AUTH_TOKEN` engine |
@@ -439,7 +440,7 @@ dengan corpus `fuzz/corpus/`.
 | `STALE venue data` | salah satu feeder belum tick dalam `stale_limit_sec`; cek EA feeder & simbol chart |
 | `route MISS symbol=…` | nama simbol chart ≠ entri `"symbols"`; gunakan nama persis broker (mis. `XAUUSDs`) |
 | `SKIP max_open_positions` | stack penuh; tunggu exit atau FLATTEN ALL |
-| `REJECT min order spacing` | `risk_limits.json` min_order_spacing_sec (alias lama min_order_time_sec; atau per-simbol) |
+| `REJECT min order spacing` | `risk_limits.json` min_order_spacing_sec (alias kompatibilitas min_order_time_sec; atau per-simbol) |
 | `/metrics` 401 | `METRICS_TOKEN` diset; kirim `Authorization: Bearer <token>` dengan nilai persis |
 | `RECOVERY … stay gated` | snapshot datang dari venue/simbol yang tidak punya engine; perbaiki port/simbol; engine akan mencoba AUDIT lagi |
 | order limit tidak terisi | `entry_order_type` non-market memakai `limit_price`; watchdog membatalkannya di ~5 s bila belum ada REPORT |

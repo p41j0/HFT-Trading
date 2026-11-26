@@ -138,11 +138,11 @@ struct CTraderConfig {
     std::int64_t  account_id        = 0;         // ctidTraderAccountId
     std::string   client_secret;                 // env CTRADER_CLIENT_SECRET
     std::string   access_token;                  // env CTRADER_ACCESS_TOKEN
-    std::int64_t  symbol_id         = 1;         // legacy single symbol
+    std::int64_t  symbol_id         = 1;         // single-symbol default
     std::string   symbol_name       = "EURUSD";
     int           ping_interval_sec = 10;
-    // Multi-symbol: (symbolId, TickData.symbol name); overrides the legacy
-    // single symbol when non-empty. Repeated field in SubscribeSpotsReq.
+    // Multi-symbol: (symbolId, TickData.symbol name); overrides symbol_id
+    // when non-empty. Repeated field in SubscribeSpotsReq.
     std::vector<std::pair<std::int64_t, std::string>> symbols;
 };
 

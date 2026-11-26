@@ -55,7 +55,7 @@ public:
         TickData tick{};
         bool     ok = false;
         // Depth deltas extracted from the message (repeating 269 groups /
-        // 279 actions, plus legacy 132/133 best quotes). Apply in order.
+        // 279 actions, plus 132/133 best quotes). Apply in order.
         DepthUpdate depth[24];
         std::size_t depth_count = 0;
     };

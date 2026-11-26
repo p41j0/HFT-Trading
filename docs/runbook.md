@@ -192,7 +192,7 @@ Log lines and actions:
 | `STALE venue data — entries gated` | a required venue has no ticks within `stale_limit_sec`; check feeder/EAs |
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
 | `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
-| `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, legacy alias `min_order_time_sec` / risk_limits) |
+| `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
 | AUDIT count != engine book | run recovery: restart the engine (journal + AUDIT reconcile) |
 
 ## 8. Metrics & logs

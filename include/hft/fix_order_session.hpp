@@ -35,7 +35,7 @@ struct FixOrderVenueConfig {
     std::string   target_sub_id;
     std::string   username;      // 553
     std::string   password;      // 554 — env FIXORDER_PASSWORD, never config
-    std::string   symbol;        // legacy wire symbol on NewOrderSingle
+    std::string   symbol;        // single-symbol value on NewOrderSingle
     int           heart_bt_int   = 30;
     // Multi-symbol: (TickData.symbol name, wire symbol on 55=)
     std::vector<std::pair<std::string, std::string>> symbols;

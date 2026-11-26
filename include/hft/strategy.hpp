@@ -46,7 +46,7 @@ public:
 // units), expect the slow venue to catch up and trade in the direction of
 // the fast move. Parameters mirror westernpips main.xml: MinimumLevel,
 // MaxSpread, Point, Lot plus the WP7 cost model:
-//   signal_mode 0 = mid/mid divergence (legacy HFT behaviour)
+//   signal_mode 0 = mid/mid divergence
 //   signal_mode 1 = tradable prices:
 //                   Buy  gap = fast.bid - slow.ask
 //                   Sell gap = fast.ask - slow.bid

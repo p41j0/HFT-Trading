@@ -138,7 +138,7 @@ FixMarketDataSession::FixMarketDataSession(FixSessionConfig cfg, std::uint32_t v
 #endif
     if (cfg_.heart_bt_int < 5) cfg_.heart_bt_int = 5;  // hftfeed clamp
     if (cfg_.heart_bt_int > 60) cfg_.heart_bt_int = 60;
-    // multi-symbol map (falls back to the legacy single symbol when empty)
+    // multi-symbol map (falls back to the single symbol when empty)
     for (const auto& kn : cfg_.symbols)
         name_by_key_[kn.first] = kn.second;
     if (name_by_key_.empty())

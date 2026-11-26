@@ -189,18 +189,18 @@ bool parse_ea_position(const std::string& line, TerminalTicket& out,
 }
 
 // AUDITEND|<symbol>|<count>|<net>
-// Legacy EA builds (pre ticket-list protocol) answer the AUDIT request with a
-// single AUDIT|<symbol>|<count>|<net> line instead of POS|... + AUDITEND|...
+// Count-only EA builds (pre ticket-list protocol) answer the AUDIT request with
+// a single AUDIT|<symbol>|<count>|<net> line instead of POS|... + AUDITEND|...
 // Same fields, so it is accepted as a terminator — but only when count==0:
-// the flat case needs no ticket ids, while a non-flat legacy line cannot be
+// the flat case needs no ticket ids, while a non-flat count-only line cannot be
 // matched to terminal tickets and must not masquerade as a complete snapshot.
 bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out) {
-    const bool modern = line.rfind("AUDITEND|", 0) == 0;
-    const bool legacy = !modern && line.rfind("AUDIT|", 0) == 0;
-    if (!modern && !legacy) return false;
+    const bool audit_end  = line.rfind("AUDITEND|", 0) == 0;
+    const bool count_only = !audit_end && line.rfind("AUDIT|", 0) == 0;
+    if (!audit_end && !count_only) return false;
     const auto f = split_bar(line);
     if (f.size() < 4 || f[1].empty() || !all_digits(f[2])) return false;
-    if (legacy && f[2] != "0") return false;
+    if (count_only && f[2] != "0") return false;
     out.symbol   = f[1];
     out.complete = true;
     out.ts_ns    = now_ns();
@@ -499,9 +499,9 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 // settles any engine-books vs MT5 discrepancy immediately
                 std::printf("ea audit :%u %s\n",
                             static_cast<unsigned>(port_), line.c_str() + 6);
-                TerminalSnapshot legacy_snap{};
-                if (parse_ea_audit_end(line, legacy_snap)) {
-                    snapshots_[legacy_snap.symbol] = std::move(legacy_snap);
+                TerminalSnapshot count_only_snap{};
+                if (parse_ea_audit_end(line, count_only_snap)) {
+                    snapshots_[count_only_snap.symbol] = std::move(count_only_snap);
                 }
                 continue;
             }

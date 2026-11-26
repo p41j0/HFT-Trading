@@ -507,7 +507,7 @@ void draw_alert_bar(const hft::UiMetaBlob& m, bool meta_ok, bool has_meta,
                   bridge_age_ms);
     else if (!has_meta)
         alert_add(a, n, 3, kColMutedFg,
-                  "LEGACY ENGINE: relaunch hft_mvp for diagnostics");
+                  "META OFF: relaunch hft_mvp for diagnostics");
     else if (!meta_ok)
         alert_add(a, n, 3, kColWarnFg, "UI META STALE: engine metadata stopped");
     else {
@@ -730,7 +730,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ui_mutex = nullptr;
     }
 
-    bool entries_pause_ui = false; // legacy fallback only
+    bool entries_pause_ui = false; // local fallback when meta is absent
     hft::Nanos flatten_arm_until = 0;
     hft::Nanos flatten_arm_at = 0;
     hft::Nanos flatten_one_until = 0;
@@ -803,7 +803,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         const bool live = ui_reader.valid() && ui_reader.read_latest(snap);
         hft::UiSnapshot& s = snap;
 
-        // Optional diagnostics mapping (new engine). Absent = legacy engine.
+        // Optional diagnostics mapping. Absent = v2-only bridge.
         const bool meta_ok = meta_reader.valid() && meta_reader.read_latest(meta);
         if (meta_ok) {
             sanitize_meta(meta);
@@ -844,7 +844,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             last_title_ns = ui_now;
             const char* env_txt =
                 meta_fresh ? (M.env[0] ? M.env : "?")
-                           : (has_meta ? "STALE" : "LEGACY");
+                           : (has_meta ? "STALE" : "META OFF");
             const char* acct_txt =
                 meta_fresh && M.account[0] ? M.account : "-";
             char title[160];
@@ -881,7 +881,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             live ? (ui_now - static_cast<hft::Nanos>(s.ts_ns)) / 1000000LL : -1;
         const char* env_txt =
             meta_fresh ? (M.env[0] ? M.env : "?")
-                       : (has_meta ? "STALE" : "LEGACY");
+                       : (has_meta ? "STALE" : "META OFF");
         if (g_font_label != nullptr) ImGui::PushFont(g_font_label);
         ImGui::SetCursorPosX(12);
         ImGui::SetCursorPosY(8);
@@ -894,7 +894,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 "UI build   %s\nENGINE     %s\nmode %s | host %s | account %s",
                 kUiBuild,
                 meta_fresh ? (M.build[0] ? M.build : "-")
-                           : (has_meta ? "metadata stale" : "legacy bridge"),
+                           : (has_meta ? "metadata stale" : "meta off (v2 bridge)"),
                 meta_fresh ? M.mode : "-", meta_fresh ? M.host : "-",
                 meta_fresh && M.account[0] ? M.account : "-");
         }
@@ -995,7 +995,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             }
 
             // Datafeed Analyse: one row per provider, age/TPS/status alongside
-            // the selected (or first) engine. Missing on legacy engines.
+            // the selected (or first) engine. Missing without meta v1.
             ImGui::Spacing();
             if (meta_fresh && M.engine_count > 0) {
                 int pick = 0;
@@ -1011,7 +1011,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::Spacing();
                 ImGui::TextDisabled("Datafeed diagnostics need engine "
                                     "metadata - relaunch hft_mvp with this "
-                                    "build (legacy bridge still works).");
+                                    "build (v2 bridge still works).");
             }
 
             // Per-symbol positions, fixed height: the latency chart below
@@ -1072,7 +1072,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 if (!any_active) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    ImGui::TextDisabled("No active symbol slots (legacy "
+                    ImGui::TextDisabled("No active symbol slots (v2 "
                                         "bridge looked empty - see status "
                                         "above).");
                 }
@@ -1104,18 +1104,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::SameLine();
             ImGui::TextDisabled("- state from engine snapshot");
 
-            int legacy_net_syms = 0;
+            int v2_net_syms = 0;
             for (std::size_t i = 0; i < hft::kUiSymSlots; ++i)
                 if (s.sym[i].active && s.sym[i].net_lots != 0)
-                    ++legacy_net_syms;
+                    ++v2_net_syms;
             int open_all = 0;
             if (meta_fresh) {
                 for (std::uint32_t i = 0; i < M.engine_count; ++i)
                     open_all += M.engines[i].open_positions;
             } else {
-                open_all = s.proc_open_tickets > legacy_net_syms
+                open_all = s.proc_open_tickets > v2_net_syms
                                ? s.proc_open_tickets
-                               : legacy_net_syms;
+                               : v2_net_syms;
             }
 
             const hft::UiEngineMeta* sel = nullptr;
@@ -1250,13 +1250,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                     "process stopped responding. Showing the "
                                     "last v2 snapshot below.");
             } else {
-                ImGui::TextDisabled("Legacy engine bridge (v2): no feed, guard "
-                                    "or per-processor diagnostics. Relaunch "
-                                    "hft_mvp with this build for the full view.");
+                ImGui::TextDisabled("V2-only bridge: no engine metadata for "
+                                    "feed, guard or per-processor diagnostics. "
+                                    "Relaunch hft_mvp with this build for the "
+                                    "full view.");
             }
 
             if (sel == nullptr) {
-                // Legacy single-processor snapshot fallback.
+                // V2 single-processor snapshot fallback.
                 const char* kind_lbl =
                     s.proc_kind == 1 ? "OneLeg momentum"
                     : (s.proc_kind == 2 ? "TwoLeg hedge"
@@ -1317,11 +1318,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 }
             } else if (!meta_fresh) {
                 open_tgt = s.proc_open_tickets > 0 ? s.proc_open_tickets
-                                                  : legacy_net_syms;
+                                                  : v2_net_syms;
             }
 
             // Pause is engine truth when metadata is present; the local flag
-            // is only the legacy (v2 bridge) fallback xor an optimistic toggle.
+            // is only the v2-only bridge fallback xor an optimistic toggle.
             const bool paused_now =
                 meta_fresh ? (M.entries_paused != 0) : entries_pause_ui;
 
@@ -1919,7 +1920,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 static_cast<unsigned long long>(s.orders_sent), utc);
         } else {
             std::snprintf(status, sizeof(status),
-                          "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  legacy "
+                          "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  v2 "
                           "bridge  |  ticks %llu  |  orders %llu  |  %s",
                           g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
                           static_cast<unsigned long long>(s.ticks_popped),
