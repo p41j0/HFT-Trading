@@ -56,6 +56,7 @@
 #include <optional>
 #include <vector>
 #include "hft/ui_bridge.hpp"
+#include "hft/ui_meta.hpp"
 #include "hft/connections.hpp"
 
 using namespace hft;
@@ -96,6 +97,7 @@ struct SymbolEngine {
     Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
     std::uint64_t closes          = 0;
     std::uint64_t orders_sent     = 0;
+    std::uint64_t signals         = 0;     // strategy signals since start (UI)
     std::int64_t  combined_target = 30;    // gap-narrowing take-profit, points
     std::int64_t  leg_tp          = 3000;  // per-leg max take-profit, points (arms exit)
     std::int64_t  leg_sl          = 3000;  // per-leg max stop-loss, points (arms exit)
@@ -999,6 +1001,22 @@ int main(int argc, char** argv) {
             sor_ids.push_back(static_cast<std::uint32_t>(std::strtoul(s.c_str(), nullptr, 10)));
     }
     std::unordered_map<std::uint32_t, Nanos> last_tick_ns;
+    // Per-venue ticks/second meter for the desktop Datafeed panel (x10).
+    struct VenueTps {
+        Nanos         win_ns = 0;
+        std::uint32_t n = 0;
+        std::int32_t  x10 = 0;
+        void on_tick(Nanos now) {
+            if (win_ns == 0) win_ns = now;
+            ++n;
+            if (now - win_ns >= 1000000000LL) {
+                x10 = static_cast<std::int32_t>(n * 10);
+                n = 0;
+                win_ns = now;
+            }
+        }
+    };
+    std::unordered_map<std::uint32_t, VenueTps> venue_tps;
     const Nanos   stale_limit_ns = static_cast<Nanos>(cfg.stale_limit_sec * 1e9);
     Nanos         lat_sum = 0;
     Nanos         lat_max = 0;
@@ -1016,9 +1034,68 @@ int main(int argc, char** argv) {
 
     // UI bridge: snapshot publisher (~100 ms seqlock write) + audit trail —
     // read-only consumers (hft_ui process); engine never blocks on the UI
-    hft::UiPublisher ui_publisher;
+    const char* ui_bridge_ns = std::getenv("HFT_UI_BRIDGE");
+    hft::UiPublisher ui_publisher(ui_bridge_ns);
+    hft::UiMetaPublisher ui_meta_publisher(ui_bridge_ns); // optional diagnostics
     Nanos last_ui_publish = 0;
     const Nanos t_start_ns = now_ns();
+
+#ifdef _WIN32
+    const std::uint32_t meta_pid = static_cast<std::uint32_t>(GetCurrentProcessId());
+#else
+    const std::uint32_t meta_pid = 0;
+#endif
+    int meta_price_digits = 0;
+    {
+        double step = cfg.point;
+        while (step < 0.999 && meta_price_digits < 8) {
+            step *= 10.0;
+            ++meta_price_digits;
+        }
+    }
+    std::string meta_env = "CUSTOM";
+    if (cfg.mode == "replay" || cfg.mode == "cfix-demo") {
+        meta_env = "DEMO";
+    } else if (cfg.mode.find("cfix") != std::string::npos) {
+        meta_env = cfg.cfix_host.find("demo") != std::string::npos ? "DEMO"
+                                                                 : "LIVE";
+    } else if (cfg.mode == "hftfeed") {
+        meta_env = cfg.hftfeed_host.find("demo") != std::string::npos ? "DEMO"
+                                                                    : "LIVE";
+    }
+    const bool meta_cfix = cfg.mode == "cfix" || cfg.mode == "cfix-demo" ||
+                           cfg.order_venue == "cfixapi";
+    std::string meta_host = "local";
+    std::string meta_account = "-";
+    if (meta_cfix) {
+        meta_host = cfg.cfix_host;
+        meta_account = cfg.cfix_username;
+    } else if (cfg.mode == "hftfeed") {
+        meta_host = cfg.hftfeed_host;
+        meta_account = cfg.hftfeed_username;
+    } else if (cfg.mode == "replay") {
+        meta_host = "fixtures";
+    } else if (cfg.mode == "twoleg") {
+        meta_host = "MT5 brokers A/B";
+    } else if (cfg.mode == "udp" || cfg.mode == "dpdk") {
+        meta_host = cfg.mode + " feed";
+    }
+    std::string meta_fast_src = cfg.fast_venue_name;
+    std::string meta_slow_src =
+        cfg.order_venue == "ea" ? "MT5 EA" : cfg.slow_venue_name;
+    if (cfg.mode == "cfix" || cfg.mode == "cfix-demo") {
+        meta_fast_src = "cFIX quotes";
+        meta_slow_src = cfg.order_venue == "ea" ? "MT5 EA" : "cFIX trade";
+    } else if (cfg.mode == "replay") {
+        meta_fast_src = "replay fast";
+        meta_slow_src = "replay slow";
+    } else if (cfg.mode == "twoleg") {
+        meta_fast_src = "MT5 EA broker A";
+        meta_slow_src = "MT5 EA broker B";
+    } else if (cfg.mode == "hftfeed") {
+        meta_fast_src = "hftfeed FIX";
+        meta_slow_src = "MT5 EA";
+    }
     const auto ui_publish = [&]() {
         const Nanos nowp = now_ns();
         if (nowp - last_ui_publish < 100000000LL) return;
@@ -1115,6 +1192,103 @@ int main(int argc, char** argv) {
             }
         }
         ui_publisher.publish(s);
+        // Phase UI-P0: optional diagnostics mapping for the new desktop UI.
+        // Old engines simply do not create it; old UIs ignore it.
+        if (!ui_meta_publisher.valid()) return;
+        hft::UiMetaBlob meta{};
+        meta.ts_ns = static_cast<std::uint64_t>(nowp);
+        meta.pid = meta_pid;
+        meta.ready = s.ready;
+        meta.entries_enabled = s.entries_enabled;
+        meta.entries_paused = entries_paused ? 1 : 0;
+        meta.clock_offset_ms = static_cast<std::int32_t>(
+            std::llround(clock_guard.median_offset_ms()));
+        meta.clock_breached =
+            (cfg.max_clock_offset_ms > 0.0 &&
+             clock_guard.breached(cfg.max_clock_offset_ms)) ? 1 : 0;
+        meta.stale_ms = static_cast<std::int32_t>(
+            std::llround(cfg.stale_limit_sec * 1000.0));
+        meta.point_px = point_px;
+        std::snprintf(meta.build, sizeof(meta.build), "%s %s", __DATE__, __TIME__);
+        std::snprintf(meta.mode, sizeof(meta.mode), "%s", cfg.mode.c_str());
+        std::snprintf(meta.env, sizeof(meta.env), "%s", meta_env.c_str());
+        std::snprintf(meta.account, sizeof(meta.account), "%s",
+                      meta_account.c_str());
+        std::snprintf(meta.host, sizeof(meta.host), "%s", meta_host.c_str());
+
+        const auto fill_feed = [&](hft::UiFeedMeta& f, std::uint32_t vid,
+                                   const char* src, std::int32_t role) {
+            std::snprintf(f.source, sizeof(f.source), "%s", src);
+            f.role = role;
+            f.price_digits = meta_price_digits;
+            const auto qit = venue_quotes.find(vid);
+            if (qit != venue_quotes.end()) {
+                f.connected = 1;
+                f.bid_px = qit->second.bid;
+                f.ask_px = qit->second.ask;
+                if (point_px > 0 && f.ask_px > 0 && f.bid_px > 0)
+                    f.spread_pts = static_cast<std::int32_t>(
+                        (f.ask_px - f.bid_px) / point_px);
+                f.subscribed = qit->second.fresh ? 1 : 0;
+            }
+            const auto tit = last_tick_ns.find(vid);
+            if (tit != last_tick_ns.end())
+                f.last_tick_ns = static_cast<std::int64_t>(tit->second);
+            const auto xit = venue_tps.find(vid);
+            if (xit != venue_tps.end()) f.tps_x10 = xit->second.x10;
+        };
+
+        for (std::size_t i = 0;
+             i < engines.size() && i < hft::kUiMetaMaxEngines; ++i) {
+            const auto& e = *engines[i];
+            auto& d = meta.engines[meta.engine_count];
+            std::snprintf(d.name, sizeof(d.name), "%s", e.name.c_str());
+            std::snprintf(d.symbol, sizeof(d.symbol), "%s", e.symbol.c_str());
+            std::snprintf(d.strategy, sizeof(d.strategy), "%s",
+                          e.stg_type.c_str());
+            if (dynamic_cast<const TwoLegSpreadStrategy*>(e.strat.get()) != nullptr)
+                d.kind = 2;
+            else if (dynamic_cast<const MomentumArbitrageStrategy*>(
+                         e.strat.get()) != nullptr)
+                d.kind = 1;
+            else if (dynamic_cast<const MlAlphaStrategy*>(e.strat.get()) != nullptr)
+                d.kind = 3;
+            else
+                d.kind = 4;
+            d.stopped = e.stopped ? 1 : 0;
+            d.entries_paused = entries_paused ? 1 : 0;
+            d.open_positions = static_cast<std::int32_t>(e.open_pos.size());
+            d.exec_blocked = e.exec_guard.blocked() ? 1 : 0;
+            d.slip_blocked = e.slip_guard.blocked() ? 1 : 0;
+            d.exec_total = e.exec_guard.total_above();
+            d.exec_consec = e.exec_guard.consecutive_above();
+            d.slip_total = e.slip_guard.total_above();
+            d.slip_consec = e.slip_guard.consecutive_above();
+            d.net_lots = static_cast<std::int64_t>(e.keeper.net_lots());
+            d.realized_cents = static_cast<std::int64_t>(
+                std::llround(e.keeper.realized_pnl() * 100.0));
+            d.orders = e.orders_sent;
+            d.fills = e.keeper.fills();
+            d.closes = e.closes;
+            d.signals = e.signals;
+            d.gap_x100 = static_cast<std::int32_t>(std::llround(
+                e.strat != nullptr ? e.strat->dev_metric() * 100.0 : 0.0));
+            d.spacing_remain_ms = static_cast<std::int32_t>(
+                e.risk.spacing_remaining_ns(nowp) / 1000000LL);
+            if (d.kind == 2) {
+                fill_feed(d.fast, cfg.slow_venue_id, "MT5 EA broker A",
+                          hft::UiFeed_Fast);
+                fill_feed(d.slow, cfg.legb_venue_id, "MT5 EA broker B",
+                          hft::UiFeed_Slow);
+            } else {
+                fill_feed(d.fast, cfg.fast_venue_id, meta_fast_src.c_str(),
+                          hft::UiFeed_Fast);
+                fill_feed(d.slow, cfg.slow_venue_id, meta_slow_src.c_str(),
+                          hft::UiFeed_Slow);
+            }
+            ++meta.engine_count;
+        }
+        ui_meta_publisher.publish(meta);
     };
     const auto ui_audit = [&](std::uint32_t kind, const std::string& eng_name,
                               const std::string& text) {
@@ -1299,11 +1473,39 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case hft::UiCmdFlattenAll: {
-                    std::printf("UI    FLATTEN ALL\n");
-                    ui_audit(hft::UiAudit_System, "", "FLATTEN ALL (UI)");
-                    for (const auto& e : engines)
-                        if (!e->open_pos.empty())
-                            close_all_positions(e.get(), "flatten all (UI)");
+                    SymbolEngine* target = find_engine(c.engine);
+                    if (c.engine[0] != '\0' && target == nullptr) {
+                        // Never widen a targeted flatten into "everything":
+                        // a mistyped/stale target must be a visible no-op.
+                        std::printf("UI    FLATTEN ignored: unknown engine '%s'\n",
+                                    c.engine);
+                        ui_audit(hft::UiAudit_System, c.engine,
+                                 "FLATTEN ignored - unknown engine");
+                        break;
+                    }
+                    if (target == nullptr) {
+                        std::printf("UI    FLATTEN ALL\n");
+                        ui_audit(hft::UiAudit_System, "", "FLATTEN ALL (UI)");
+                    } else {
+                        std::printf("UI    FLATTEN %s\n", target->name.c_str());
+                        ui_audit(hft::UiAudit_System, target->name,
+                                 "FLATTEN (UI)");
+                    }
+                    for (const auto& e : engines) {
+                        if (e->open_pos.empty()) continue;
+                        // A twoleg hedge is one position: flattening a single
+                        // leg would leave the book naked. Target = symbol.
+                        const bool selected =
+                            target == nullptr || e.get() == target ||
+                            (cfg.mode == "twoleg" &&
+                             e->symbol == target->symbol);
+                        if (!selected) continue;
+                        close_all_positions(e.get(), target == nullptr
+                                                       ? "flatten all (UI)"
+                                                       : (e.get() == target
+                                                              ? "flatten (UI)"
+                                                              : "flatten pair (UI)"));
+                    }
                     cancel_algo_plans("flatten");
                     break;
                 }
@@ -1780,6 +1982,7 @@ int main(int argc, char** argv) {
         metrics_snap.ticks_pushed.store(buffer.pushed(), std::memory_order_relaxed);
 
         last_tick_ns[tick.venue_id] = now_ns();
+        venue_tps[tick.venue_id].on_tick(last_tick_ns[tick.venue_id]);
         if (tick.exchange_ts_ns != 0) {
             clock_guard.sample(tick.exchange_ts_ns, tick.receive_ts_ns);
             const Nanos age = tick.receive_ts_ns - tick.exchange_ts_ns;
@@ -2113,6 +2316,7 @@ int main(int argc, char** argv) {
             eng->strat->on_tick(tick);
 
             if (auto sig = eng->strat->poll_signal()) {
+                ++eng->signals; // count even when a gate below blocks it
                 // startup readiness gate — no entries until everything wired
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control

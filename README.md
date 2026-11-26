@@ -18,8 +18,10 @@ Live-verified on demo accounts (2026-11-21..23):
   OPEN SELL -> FILLED -> CLOSE (tpsl) -> FILLED -> **realized +$1.67** exact
   (fixed-point P&L), second cycle +$1.83.
 - **hft_ui**: 5 tabs (Dashboard / Processors / Connections / Orders-Audit /
-  Backtester), live processor cards, engine audit trail, UI->engine command
-  ring (START/STOP, Pause/Resume entries, double-confirm FLATTEN ALL),
+  Backtester), UI-P0 identity (DEMO/LIVE/REPLAY + account, second window
+  `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER), per-engine
+  Protection panel (execution/slippage guards), engine audit trail with filters/CSV, UI->engine command
+  ring (START/STOP, Pause/Resume entries, arm+cancel FLATTEN engine/PAIR/ALL),
   DPAPI-encrypted connection profiles stored OUTSIDE the repo.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
@@ -33,7 +35,8 @@ Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
   execution venues, recovery design, security posture.
 - `docs/runbook.md` — build, startup order, EA attach, tokens, incident
   playbooks, recovery procedures.
-- `docs/ui.md` — desktop UI layout, tokens, bridge v2, screens.
+- `docs/ui.md` — desktop UI (UI-P0): layout, tokens, identity/observer,
+  feed & guard panels, flatten safety, bridge v2 + meta v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 - `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
@@ -138,11 +141,16 @@ optional `EA_AUTH_TOKEN`).
 
 ## Desktop UI (`hft_ui`)
 
-Dashboard (metrics, per-symbol book, latency chart), Processors (live cards:
-TwoLegHedge quotes/armed/stack, OneLeg fast-slow gap, MLAlpha weights/score;
-START/STOP, Pause/Resume, FLATTEN ALL double-confirm), Connections (MT5,
-cTrader FIX, hftfeed profiles saved via DPAPI), Orders/Audit (engine audit
-ring incl. recovery/watchdog/REVERT lines), Backtester (launch + results).
+UI-P0 safety batch: window/app title carry DEMO/LIVE/REPLAY + host + account
+(+ `[OBSERVER]` for a second read-only UI); alert strip for stale engine, gated
+entries, guard trips, stale feeds and clock drift; Datafeed Analyse per leg
+(source, bid/ask, spread, last-tick age, TPS, FRESH/STALE/NEVER); per-engine
+Processors table with Protection (execution/slippage counters, spacing and open
+positions); Pause/Resume entries, START/STOP, FLATTEN engine / PAIR (twoleg expands
+to the sibling leg) / ALL with a 5 s arm, countdown and Esc cancel; Connections with
+dirty state, DPAPI store, explicit restart banner and inert fields marked; Orders/Audit
+newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
+Backtester shows live counters only (the in-window RUN button is removed — use the CLI).
 The engine never blocks on the UI; a UI crash has zero trading impact.
 
 ## Roadmap status (27-item plan)

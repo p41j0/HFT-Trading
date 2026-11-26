@@ -116,8 +116,13 @@ un_supervisor.ps1 ^
 - **STOP <engine>** — stop new entries for that engine; exits continue.
   **START** resumes. Every command is echoed in the Audit tab.
 - **Pause entries / Resume entries** — global entry gate.
-- **FLATTEN ALL** — red button, double-confirm (first click arms, second
-  sends); closes EVERY open ticket at both brokers via close-by-position.
+- **FLATTEN ALL** — red button; first click arms for 5 s, the label becomes
+  `CONFIRM FLATTEN ALL (n)` with countdown, second click sends, **Esc** (or
+  leaving Processors) cancels. Closes EVERY open ticket at both brokers via
+  close-by-position. **FLATTEN PAIR <symbol>** is the targeted form: in a
+  twoleg hedge it closes both legs of that symbol (never one leg). A targeted
+  flatten for an engine that no longer exists = no-op + audit line (never
+  widens into an all-engine flatten).
 - Watch the audit kinds: `OPEN`, `MIRROR`, `FILL`, `CLOSE`, `PAIR`,
   `REVERT` (orphan protection), `HOLD` (leg MaxTP/SL armed), `SKIP`
   (max position/cooldown), `REJECT` (risk/venue).

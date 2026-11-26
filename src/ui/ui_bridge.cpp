@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -20,14 +21,27 @@ constexpr std::uint64_t kTotalBytes = sizeof(UiBridgeHeader) + kSnapBytes +
                                       kAuditBytes + sizeof(UiCommandHeader) +
                                       kCmdBytes;
 constexpr std::uint64_t kCmdHdrOffset = sizeof(UiBridgeHeader) + kSnapBytes + kAuditBytes;
+
+// Optional namespace keeps two engines (live + replay/backtest) and their
+// UIs from sharing one bridge. nullptr/"" = the default production name.
+std::wstring bridge_name(const char* ns) {
+    std::wstring n = kUiBridgeName;
+    if (ns != nullptr && ns[0] != '\0') {
+        n += L"_";
+        for (const char* p = ns; *p != '\0'; ++p)
+            n.push_back(static_cast<wchar_t>(
+                static_cast<unsigned char>(*p)));
+    }
+    return n;
+}
 } // namespace
 
 #ifdef _WIN32
 
-UiPublisher::UiPublisher() {
+UiPublisher::UiPublisher(const char* ns) {
     HANDLE map = CreateFileMappingW(
         INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-        static_cast<DWORD>(kTotalBytes), kUiBridgeName);
+        static_cast<DWORD>(kTotalBytes), bridge_name(ns).c_str());
     if (map == nullptr) return;
     void* base = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (base == nullptr) { CloseHandle(map); return; }
@@ -83,8 +97,8 @@ void UiPublisher::push_audit(std::uint32_t kind, const char* engine,
     hdr_->audit_write_idx = idx + 1;
 }
 
-UiControls::UiControls() {
-    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kUiBridgeName);
+UiControls::UiControls(const char* ns) {
+    HANDLE map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, bridge_name(ns).c_str());
     if (map == nullptr) return;
     void* base = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (base == nullptr) { CloseHandle(map); return; }
@@ -122,8 +136,8 @@ void UiControls::push_command(std::uint32_t kind, const char* engine) {
     cmd_hdr_->cmd_write_idx = idx + 1;
 }
 
-UiReader::UiReader() {
-    HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, kUiBridgeName);
+UiReader::UiReader(const char* ns) {
+    HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, bridge_name(ns).c_str());
     if (map == nullptr) return;
     void* base = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
     if (base == nullptr) { CloseHandle(map); return; }
@@ -185,16 +199,16 @@ std::size_t UiReader::drain_audit(UiAuditEvent* out, std::size_t max_events,
 
 #else // non-Windows: no bridge (headless Linux runs without a UI)
 
-UiPublisher::UiPublisher() {}
+UiPublisher::UiPublisher(const char* ns) {}
 UiPublisher::~UiPublisher() {}
 void UiPublisher::publish(const UiSnapshot&) {}
 void UiPublisher::push_audit(std::uint32_t, const char*, const char*,
                              std::uint32_t) {}
-UiControls::UiControls() {}
+UiControls::UiControls(const char* ns) {}
 UiControls::~UiControls() {}
 bool UiControls::valid() const noexcept { return false; }
 void UiControls::push_command(std::uint32_t, const char*) {}
-UiReader::UiReader() {}
+UiReader::UiReader(const char* ns) {}
 UiReader::~UiReader() {}
 bool UiReader::read_latest(UiSnapshot&) const { return false; }
 std::size_t UiReader::drain_audit(UiAuditEvent*, std::size_t,

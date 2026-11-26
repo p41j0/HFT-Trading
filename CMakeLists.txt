@@ -89,6 +89,7 @@ add_library(hft_core
     src/compliance/anchor.cpp
     src/config/config.cpp
     src/ui/ui_bridge.cpp
+    src/ui/ui_meta.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
 )
@@ -119,6 +120,12 @@ if(WIN32)
     add_executable(hft_ui WIN32 apps/ui/main_ui.cpp)
     target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi)
+    # The UI loads bundled fonts relative to its working directory.
+    add_custom_command(TARGET hft_ui POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+            "$<TARGET_FILE_DIR:hft_ui>/assets"
+        COMMENT "hft_ui: copy assets (JetBrains Mono) next to the executable")
 endif()
 
 if(WIN32)

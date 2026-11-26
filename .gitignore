@@ -51,3 +51,6 @@ build_cov/
 # Test scratch dirs
 test_tmp_*/
 test_tmp_*.json
+
+# UI audit exports (local)
+audit_export_*.csv

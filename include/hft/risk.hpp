@@ -38,6 +38,15 @@ public:
     std::uint64_t accepted() const noexcept { return accepted_; }
     std::uint64_t rejected() const noexcept { return rejected_; }
 
+    // Remaining cooldown of the order-spacing gate (0 = ready now). Used by the
+    // desktop UI to show "spacing 14s" without duplicating risk state.
+    Nanos spacing_remaining_ns(Nanos now) const noexcept {
+        if (limits_.min_order_spacing_sec <= 0 || !last_order_ns_) return 0;
+        const Nanos next = *last_order_ns_ +
+            static_cast<Nanos>(limits_.min_order_spacing_sec) * 1000000000LL;
+        return now < next ? next - now : 0;
+    }
+
 private:
     RiskLimits               limits_;
     std::optional<Rejection> last_rejection_;

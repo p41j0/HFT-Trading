@@ -149,7 +149,7 @@ struct UiCommandHeader {
 
 class UiPublisher {
 public:
-    UiPublisher();                       // creates the named file mapping
+    explicit UiPublisher(const char* ns = nullptr); // named mapping (+ns)
     ~UiPublisher();
     UiPublisher(const UiPublisher&) = delete;
     UiPublisher& operator=(const UiPublisher&) = delete;
@@ -183,7 +183,7 @@ private:
 
 class UiControls {
 public:
-    UiControls();                        // UI side: open mapping read-write
+    explicit UiControls(const char* ns = nullptr);  // UI: open mapping read-write
     ~UiControls();
     UiControls(const UiControls&) = delete;
     UiControls& operator=(const UiControls&) = delete;
@@ -200,7 +200,7 @@ private:
 
 class UiReader {
 public:
-    UiReader();                          // opens the existing mapping (or fails)
+    explicit UiReader(const char* ns = nullptr);    // opens existing mapping
     ~UiReader();
     UiReader(const UiReader&) = delete;
     UiReader& operator=(const UiReader&) = delete;

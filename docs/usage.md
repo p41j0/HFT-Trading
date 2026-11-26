@@ -197,8 +197,9 @@ lalu (setelah engine hidup):
 hft_ui.exe
 ```
 
-UI **harus dimulai setelah engine** (ia attach ke shared memory `hft_ui_bridge_v2`).
-Engine juga aman berjalan tanpa UI.
+UI **harus dimulai setelah engine** (ia attach ke shared memory `hft_ui_bridge_v2`
+dan, bila engine baru, mapping diagnostik `hft_ui_meta_v1`). Engine juga aman
+berjalan tanpa UI.
 
 Tanda hidup:
 - log engine: `SYSTEM ready — cooldown Ns` lalu `SYSTEM entries ENABLED`;
@@ -212,19 +213,41 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 
 ---
 
-## 7. Desktop UI (`hft_ui`)
+## 7. Desktop UI (`hft_ui`) — UI-P0
 
 | Tab | Isi |
 |---|---|
-| Dashboard | metrik, buku per simbol, grafik latency (pause/resume, wheel zoom, reset zoom) |
-| Processors | kartu TwoLegHedge (quote A/B, entry gap, combined/target, armed, stack), OneLeg (fast/slow, gap, min), MLAlpha (w0..w3, b, score/threshold, updates); **START/STOP** per engine, **Pause/Resume entries**, **FLATTEN ALL** merah (dua klik konfirmasi, selalu kanan-atas) |
-| Connections | editor MT5 (TradeQuo), cTrader FIX (ICMarkets), hftfeed (FIX 4.4); **Save** → DPAPI store di `%LOCALAPPDATA%` |
-| Orders / Audit | audit trail engine (OPEN/MIRROR/EXEC/CLOSE/REVERT/PAIR train/HOLD/SKIP/REJECT/WATCHDOG/RECOVERY), newest first; replay backlog saat attach |
-| Backtester | tombol RUN BACKTEST (menjalankan `hft_mvp` dengan `config\backtest_replay.json`) + metrik sesi replay |
+| Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
+| Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, FLATTEN PAIR / FLATTEN engine, FLATTEN ALL |
+| Connections | profil MT5 (port EA), cFIX (host/port/password/CompIDs), hftfeed (trial postponed); label di atas field, password DPAPI termask, indikator "stored/empty", dirty state, Save / Reload from disk, banner **RESTART REQUIRED**; field inert (SSL port, SenderSubID) ditandai eksplisit |
+| Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
+| Backtester | **hanya** counter snapshot engine live (diberi label jelas), tombol RUN dihapus pada UI-P0; backtest lewat CLI `hft_backtest <config.json> <file.tfx> ...` |
 
-Arti tombol: **STOP** = hentikan entry engine itu, exit tetap dikelola;
-**Pause entries** = gate global entry (pending slice TWAP/VWAP dibatalkan);
-**FLATTEN ALL** = tutup SEMUA tiket via close-by-position (dua kali klik).
+**Identitas**: title bar native & judul in-app menampilkan env (`DEMO`/`LIVE`/`REPLAY`/`CUSTOM`),
+mode, host, akun cFIX, dan role (`[OBSERVER]`). `LIVE` merah (uang riil), bukan indikasi sehat.
+Hover `hft-platform` = build UI + build engine + mode/host/account. Engine lama tanpa metadata
+ditampilkan **LEGACY** — UI tidak mengarang angka nol untuk feed/guard.
+
+**Tombol**:
+- **STOP/START processor** = entry engine terpilih saja; exit tetap dikelola engine.
+- **Pause/Resume entries** = gate entry **global**; exit tetap jalan, child TWAP/VWAP dibatalkan.
+- **FLATTEN PAIR** (engine twoleg) = tutup **kedua kaki** simbol yang sama — engine memperluas target
+  ke sibling leg; jangan pernah menutup satu kaki hedge.
+- **FLATTEN <engine>** = tutup tiket engine itu; **FLATTEN ALL** = semua tiket semua engine.
+- Arm: klik pertama meng-arm 5 dtk, label `CONFIRM ...` + countdown, **Esc**/pindah tab membatalkan,
+  klik kedua dalam <0,5 dtk diabaikan (anti double-click). Pada engine **legacy** flatten per-engine
+  dinonaktifkan (hanya FLATTEN ALL).
+- Command dengan target basi = no-op + audit `FLATTEN ignored`; **tidak** melebar jadi flatten-all.
+
+**Satu pengendali**: hanya satu `hft_ui` per namespace yang boleh mengirim command. Instance kedua
+masuk **OBSERVER** read-only (badge di title + alert strip, tombol & editor Connections nonaktif).
+Tutup instance pertama untuk mengambil alih.
+
+**Namespace uji/backtest**: set `HFT_UI_BRIDGE=<nama>` di **kedua** proses (engine dan UI) supaya
+mapping snapshot/meta dan mutex kontrol memakai suffix `_<nama>`. Default kosong = bridge produksi.
+UI **harus start setelah engine** (attach ke mapping yang sudah ada); bila UI dibuka lebih dulu,
+ia menampilkan STALE sampai di-restart. Engine lama (tanpa meta v1) tetap kompatibel — hanya panel
+datafeed/guard yang diganti penjelasan.
 
 ---
 
@@ -392,6 +415,7 @@ dengan corpus `fuzz/corpus/`.
 | Gejala | Sebab / Solusi |
 |---|---|
 | `ENGINE STALE` di UI | UI dijalankan sebelum engine, atau engine mati; restart UI (engine tetap jalan) |
+| `LEGACY ENGINE` di UI | engine lama tanpa mapping `hft_ui_meta_v1`; v2 tetap jalan. Relaunch `hft_mvp` dari build baru (UI tidak perlu restart bila engine hidup lagi dengan nama mapping sama) |
 | EA log `err 4014` | `127.0.0.1` belum di whitelist terminal |
 | EA `5272` | engine tidak listen di port itu / proses lain memegang port; cek `netstat -ano` |
 | `EA AUTH FAILED - disconnecting` | `InpAuthToken` EA ≠ env `EA_AUTH_TOKEN` engine |
