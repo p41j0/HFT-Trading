@@ -271,9 +271,10 @@ and similar ASCII are expected (the name is appended verbatim).
    trading impact. Control is one-way through the bounded command ring.
 2. The UI render loop is capped at ~60 fps (vsync + frame gate). It samples
    the bridge once per frame (30 Hz worst case — well below the tick rate).
-3. No heap allocations in the steady-state frame: the audit trail uses a
+3. No per-frame container growth in steady state: the audit trail uses a
    fixed 512-entry ring, the latency chart a fixed 600-sample ring, strings
-   render from fixed buffers. Audit CSV export is click-only.
+   render from fixed buffers (small helpers stay in SSO). Audit CSV export is
+   click-only.
 4. Latency chart is min/max-decimated per pixel column before drawing.
 5. CPU/MEM sampled at >=1 s cadence on the render thread (cheap OS counters);
    DISK is C: used space; UTC clock derives from the engine snapshot timestamp.

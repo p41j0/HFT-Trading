@@ -400,13 +400,16 @@ void section_label(const char* text) {
 bool contains_ci(const char* hay, const char* needle) {
     if (needle == nullptr || needle[0] == '\0') return true;
     if (hay == nullptr) return false;
-    std::string h(hay);
-    std::string n(needle);
-    for (char& c : h)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    for (char& c : n)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return h.find(n) != std::string::npos;
+    const std::size_t n = std::strlen(needle);
+    for (const char* p = hay; p[0] != '\0'; ++p) {
+        std::size_t i = 0;
+        while (i < n && p[i] != '\0' &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i])))
+            ++i;
+        if (i == n) return true;
+    }
+    return false;
 }
 
 std::string fmt_lots(std::int64_t micro) {
