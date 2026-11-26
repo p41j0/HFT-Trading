@@ -199,6 +199,17 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.max_clock_offset_ms = get_num(s, "max_clock_offset_ms", cfg.max_clock_offset_ms);
     cfg.account_leverage = get_num(s, "account_leverage", cfg.account_leverage);
     cfg.max_margin = get_num(s, "max_margin", cfg.max_margin);
+    const std::string sched_enabled =
+        get_str(s, "schedule_enabled", "0");
+    cfg.schedule = schedule_from_strings(
+        sched_enabled == "1" || sched_enabled == "true" ||
+            sched_enabled == "yes",
+        get_str(s, "schedule_start_utc", ""),
+        get_str(s, "schedule_end_utc", ""),
+        get_str(s, "schedule_days", "Mon,Tue,Wed,Thu,Fri"),
+        get_str(s, "schedule_news_blackouts", ""));
+    if (cfg.schedule.enabled && !cfg.schedule.valid)
+        std::printf("config: INVALID schedule settings in %s\n", path.c_str());
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
     cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);

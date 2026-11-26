@@ -17,20 +17,23 @@ Live-verified on demo accounts (2026-11-21..23):
   execution on TradeQuo MT5 EA. Full cycles logged:
   OPEN SELL -> FILLED -> CLOSE (tpsl) -> FILLED -> **realized +$1.67** exact
   (fixed-point P&L), second cycle +$1.83.
-- **hft_ui**: 6 tabs (Dashboard / Processors / Connections / Orders-Audit /
-  Backtester / Workspace), UI-P0 identity (DEMO/LIVE/REPLAY + account, second
-  window `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER), per-engine
-  Protection panel (execution/slippage guards), engine audit trail with
-  filters/CSV, UI-P1 per-processor workspace (rail, FAST-vs-SLOW comparator,
-  10 Hz price/gap chart, audit-derived orders/log, raw debug). Commands
-  remain one path in Processors: START/STOP, Pause/Resume entries and
-  arm+cancel FLATTEN engine/PAIR/ALL. DPAPI-encrypted connection profiles
-  stored OUTSIDE the repo.
+- **hft_ui**: 7 tabs (Dashboard / Processors / Connections / Orders-Audit /
+  Backtester / Workspace / Options), UI-P0 identity (DEMO/LIVE/REPLAY + account,
+  second window `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER),
+  per-engine Protection panel (execution/slippage guards), engine audit trail
+  with filters/CSV, UI-P1/P2 per-processor workspace (rail, FAST-vs-SLOW
+  comparator, 10 Hz price/gap chart, audit-derived orders/log, raw debug,
+  read-only UTC Schedule), persistent layout presets/options outside the repo,
+  and an isolated `hft_backtest` runner (separate process, captured output; no
+  second `hft_mvp`). Commands remain one path in Processors: START/STOP,
+  Pause/Resume entries and arm+cancel FLATTEN engine/PAIR/ALL. S17 Copier,
+  S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-encrypted
+  connection profiles are stored OUTSIDE the repo.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
 
-Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
+Tests: **39 core suites (388 checks) + roadmap recovery suite** pass.
 
 ## Run (Windows)
 
@@ -55,8 +58,9 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
   execution venues, recovery design, security posture.
 - `docs/runbook.md` — build, startup order, EA attach, tokens, incident
   playbooks, recovery procedures.
-- `docs/ui.md` — desktop UI (UI-P0): layout, tokens, identity/observer,
-  feed & guard panels, flatten safety, bridge v2 + meta v1, verification.
+- `docs/ui.md` — desktop UI (UI-P0 + UI-P1/P2): layout, tokens,
+  identity/observer, feed & guard panels, flatten safety, workspace/Schedule,
+  Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 - `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
@@ -83,7 +87,9 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       risk.hpp                     RiskLimits, RiskManager (4 ordered checks)
       position.hpp                 PositionKeeper (report-driven, exact P&L)
       scheduler.hpp                per-symbol routing + priority round-robin
+      trading_schedule.hpp          UTC working hours + news blackout gate
       ui_bridge.hpp                shared-memory snapshot/audit/command rings
+      ui_schedule.hpp              optional S20 schedule diagnostics mapping
       connections.hpp              DPAPI connection profiles (MT5/cFIX/...)
       metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
@@ -91,7 +97,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
     connectors/ctrader/README.md   cTrader connector notes
     config/                        run configs + risk_limits.json
-    tests/test_core.cpp            core suite (38)
+    tests/test_core.cpp            core suite (39)
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
@@ -130,6 +136,11 @@ optional `EA_AUTH_TOKEN`).
 - Risk: `config/risk_limits.json` (daily loss, position cap, order rate,
   min order spacing, max spread) + `max_open_positions`, stale gate
   `stale_limit_sec`, readiness gate `startup_cooldown_sec`.
+- Entry hours (S20, UTC, off by default): `schedule_enabled`,
+  `schedule_start_utc`/`schedule_end_utc` (`HH:MM`), `schedule_days` and
+  `schedule_news_blackouts`. Gates **new entries only** (exits always run);
+  an enabled malformed block is fatal exit `2`. The UI Schedule view is
+  read-only and the optional mapping is absent-safe.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.
@@ -170,7 +181,13 @@ positions); Pause/Resume entries, START/STOP, FLATTEN engine / PAIR (twoleg expa
 to the sibling leg) / ALL with a 5 s arm, countdown and Esc cancel; Connections with
 dirty state, DPAPI store, explicit restart banner and inert fields marked; Orders/Audit
 newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
-Backtester shows live counters only (the in-window RUN button is removed — use the CLI).
+Backtester is isolated: RUN spawns `hft_backtest.exe` (never a second `hft_mvp`)
+with stdout/stderr captured under `%LOCALAPPDATA%\hft-platform`, shows PID/
+exit status and a read-only output pane, and has STOP for that child only.
+Workspace adds a read-only UTC Schedule view plus Options presets persisted in
+`ui_prefs.ini`. S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not
+included. The CLI `hft_backtest <config.json> <file.tfx> ...` remains
+equivalent.
 The engine never blocks on the UI; a UI crash has zero trading impact.
 
 ## Roadmap status (27-item plan)

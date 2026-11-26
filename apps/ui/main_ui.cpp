@@ -21,6 +21,7 @@
 
 #include "hft/ui_bridge.hpp"
 #include "hft/ui_meta.hpp"
+#include "hft/ui_schedule.hpp"
 #include "hft/connections.hpp"
 #include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 
@@ -32,6 +33,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -743,15 +746,403 @@ struct WsHistory {
     }
 };
 
+enum WsView : int {
+    WsView_Overview = 0,
+    WsView_Chart    = 1,
+    WsView_Orders   = 2,
+    WsView_Log      = 3,
+    WsView_Debug    = 4,
+    WsView_Settings = 5,
+    WsView_Schedule = 6, // S20
+};
+
 struct WsState {
-    int  view = 0; // 0 Overview, 1 Chart, 2 Orders, 3 Log, 4 Debug, 5 Settings
+    int  view = WsView_Overview;
     int  span_sec = 60;
     bool hold = false;
     char filter[64] = {};
 };
 
+// S21: UI-only preferences. Persisted outside the repo (LOCALAPPDATA) so
+// layout choices never become trading config or secrets.
+struct UiOptions {
+    int  preset = 0; // 0 Trade, 1 Analyse, 2 Debug, 3 Custom
+    int  start_tab = 0;
+    int  span_sec = 60;
+    int  ws_view = WsView_Overview;
+    char bt_config[512] = "config/oneleg_xauusd.json";
+    char bt_ticks[512] = "ticks";
+};
+
+struct BacktestRun {
+    HANDLE        process = nullptr;
+    std::uint32_t pid = 0;
+    bool          running = false;
+    DWORD        exit_code = 0;
+    hft::Nanos    started_ns = 0;
+    std::uint64_t read_bytes = 0;
+    std::string   log_path;
+    std::string   log;
+    std::string   status;
+};
+
 WsHistory g_ws_hist[hft::kUiMetaMaxEngines];
 WsState   g_ws;
+UiOptions g_opts;
+BacktestRun g_bt;
+bool      g_bt_follow = true;
+int       g_ws_pending_view = -1;
+std::string g_prefs_status;
+
+ImGuiTabItemFlags ws_view_flags(int view) {
+    return g_ws_pending_view == view ? ImGuiTabItemFlags_SetSelected : 0;
+}
+
+std::string ui_state_dir() {
+    const char* base = std::getenv("LOCALAPPDATA");
+    if (base == nullptr || base[0] == '\0') base = std::getenv("APPDATA");
+    std::string dir = base != nullptr && base[0] != '\0' ? base : ".";
+    dir += "\\hft-platform";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+std::string ui_prefs_path() { return ui_state_dir() + "\\ui_prefs.ini"; }
+std::string bt_log_path() { return ui_state_dir() + "\\backtest_last.log"; }
+std::string bt_work_dir() {
+    static const std::string dir = []() {
+        std::string d = ui_state_dir() + "\\backtest";
+        std::error_code ec;
+        std::filesystem::create_directories(d, ec);
+        return d;
+    }();
+    return dir;
+}
+
+std::string trim_cr(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    return s;
+}
+
+int clamp_int(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+void load_ui_options() {
+    std::ifstream in(ui_prefs_path());
+    if (!in) {
+        g_prefs_status = "defaults (no preferences file yet)";
+        return;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = trim_cr(line.substr(0, eq));
+        const std::string val = trim_cr(line.substr(eq + 1));
+        if (key == "preset") g_opts.preset = clamp_int(std::atoi(val.c_str()), 0, 3);
+        else if (key == "start_tab")
+            g_opts.start_tab = clamp_int(std::atoi(val.c_str()), 0, 6);
+        else if (key == "span_sec") {
+            const int span = std::atoi(val.c_str());
+            g_opts.span_sec =
+                (span == 30 || span == 60 || span == 120) ? span : 60;
+        } else if (key == "ws_view")
+            g_opts.ws_view = clamp_int(std::atoi(val.c_str()), 0, 6);
+        else if (key == "bt_config") std::snprintf(g_opts.bt_config,
+                              sizeof(g_opts.bt_config), "%s", val.c_str());
+        else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
+                                                  "%s", val.c_str());
+    }
+    g_ws.span_sec = g_opts.span_sec;
+    g_ws.view = g_opts.ws_view;
+    g_prefs_status = "loaded " + ui_prefs_path();
+}
+
+bool save_ui_options() {
+    g_opts.span_sec = g_ws.span_sec;
+    std::ofstream out(ui_prefs_path(), std::ios::trunc);
+    if (!out) {
+        g_prefs_status = "save failed: " + ui_prefs_path();
+        return false;
+    }
+    out << "preset=" << g_opts.preset << "\n";
+    out << "start_tab=" << g_opts.start_tab << "\n";
+    out << "span_sec=" << g_opts.span_sec << "\n";
+    out << "ws_view=" << g_opts.ws_view << "\n";
+    out << "bt_config=" << g_opts.bt_config << "\n";
+    out << "bt_ticks=" << g_opts.bt_ticks << "\n";
+    g_prefs_status = "saved " + ui_prefs_path();
+    return true;
+}
+
+void apply_ui_preset(int preset, int& nav_tab) {
+    g_opts.preset = preset;
+    if (preset == 0) { // Trade: orders/processors at a glance
+        g_opts.start_tab = 1;
+        g_opts.ws_view = WsView_Overview;
+        g_ws.span_sec = 30;
+        g_ws_pending_view = WsView_Overview;
+        nav_tab = 1;
+    } else if (preset == 1) { // Analyse: price + gap history
+        g_opts.start_tab = 5;
+        g_opts.ws_view = WsView_Chart;
+        g_ws.span_sec = 120;
+        g_ws_pending_view = WsView_Chart;
+        nav_tab = 5;
+    } else if (preset == 2) { // Debug: feeds, guards, identity
+        g_opts.start_tab = 5;
+        g_opts.ws_view = WsView_Debug;
+        g_ws.span_sec = 60;
+        g_ws_pending_view = WsView_Debug;
+        nav_tab = 5;
+    }
+    save_ui_options();
+}
+
+void bt_append_log() {
+    if (g_bt.log_path.empty()) return;
+    std::ifstream in(g_bt.log_path, std::ios::binary);
+    if (!in) return;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0) return;
+    if (static_cast<std::uint64_t>(size) < g_bt.read_bytes)
+        g_bt.read_bytes = 0; // truncated/rotated: re-read from start
+    in.seekg(static_cast<std::streamoff>(g_bt.read_bytes));
+    char buf[8192];
+    std::uint64_t got = 0;
+    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+        const std::streamsize n = in.gcount();
+        if (n <= 0) break;
+        g_bt.log.append(buf, static_cast<std::size_t>(n));
+        got += static_cast<std::uint64_t>(n);
+        if (n < static_cast<std::streamsize>(sizeof(buf))) break;
+    }
+    g_bt.read_bytes += got;
+    constexpr std::size_t kMaxLog = 192 * 1024;
+    if (g_bt.log.size() > kMaxLog) {
+        const std::size_t cut = g_bt.log.size() - kMaxLog;
+        g_bt.log.erase(0, cut);
+        g_bt.log.insert(0, "[... earlier output trimmed ...]\n");
+    }
+}
+
+void bt_poll() {
+    if (g_bt.process == nullptr) return;
+    bt_append_log();
+    const DWORD wr = WaitForSingleObject(g_bt.process, 0);
+    if (wr == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess(g_bt.process, &code);
+        g_bt.exit_code = code;
+        CloseHandle(g_bt.process);
+        g_bt.process = nullptr;
+        g_bt.running = false;
+        g_bt.status = code == 0 ? "completed (exit 0)"
+                                : "failed (exit " + std::to_string(code) + ")";
+        bt_append_log();
+    }
+}
+
+std::string quote_arg(const std::string& v) {
+    std::string out = "\"";
+    for (char c : v) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += '"';
+    return out;
+}
+
+void bt_stop() {
+    if (g_bt.process == nullptr) return;
+    if (g_bt.running) {
+        TerminateProcess(g_bt.process, 1);
+        WaitForSingleObject(g_bt.process, 2000);
+        g_bt.running = false;
+        g_bt.status = "stopped by operator";
+        bt_append_log();
+        g_bt.log += "\n[UI] backtest process terminated by operator\n";
+    }
+    CloseHandle(g_bt.process);
+    g_bt.process = nullptr;
+}
+
+bool bt_paths_ok(const std::string& cfg, const std::string& ticks,
+                 std::string& err) {
+    std::error_code ec;
+    if (cfg.empty() || !std::filesystem::is_regular_file(cfg, ec)) {
+        err = "config file not found: " + cfg;
+        return false;
+    }
+    if (ticks.empty()) {
+        err = "tick file list is empty";
+        return false;
+    }
+    bool any = false;
+    std::size_t start = 0;
+    while (start <= ticks.size()) {
+        const std::size_t semi = ticks.find(';', start);
+        std::string item = trim_cr(ticks.substr(start,
+            semi == std::string::npos ? std::string::npos : semi - start));
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t'))
+            item.erase(item.begin());
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
+            item.pop_back();
+        if (!item.empty()) {
+            if (!std::filesystem::is_regular_file(item, ec)) {
+                err = "tick file not found: " + item;
+                return false;
+            }
+            any = true;
+        }
+        if (semi == std::string::npos) break;
+        start = semi + 1;
+    }
+    if (!any) {
+        err = "no .tfx file in the list";
+        return false;
+    }
+    return true;
+}
+
+std::string trim_ws(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                          s.front() == '\r' || s.front() == '\n'))
+        s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                         s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    return s;
+}
+
+const char* schedule_state_label(std::int32_t state) {
+    switch (state) {
+        case 0: return "DISABLED";
+        case 1: return "OPEN";
+        case 2: return "CLOSED";
+        case 3: return "NEWS BLACKOUT";
+        case 4: return "INVALID";
+        default: return "UNKNOWN";
+    }
+}
+
+ImU32 schedule_state_color(std::int32_t state) {
+    switch (state) {
+        case 1: return kColPositive;
+        case 3: return kColWarnFg;
+        case 4: return kColNegative;
+        default: return kColMutedFg;
+    }
+}
+
+// S22: launch hft_backtest as a separate, hidden process with stdout/stderr
+// redirected to a file. No UI bridge namespace, no second hft_mvp.
+void bt_start() {
+    if (g_bt.process != nullptr) {
+        g_bt.status = "a backtest process is already active";
+        return;
+    }
+    char exe_path[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exe_path, MAX_PATH) == 0) {
+        g_bt.status = "cannot resolve hft_ui.exe path";
+        return;
+    }
+    const std::filesystem::path ui_dir =
+        std::filesystem::path(exe_path).parent_path();
+    const std::filesystem::path bt_exe = ui_dir / "hft_backtest.exe";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(bt_exe, ec)) {
+        g_bt.status = "hft_backtest.exe not found next to this UI build";
+        return;
+    }
+    const std::string cfg = trim_ws(g_opts.bt_config);
+    const std::string ticks = trim_ws(g_opts.bt_ticks);
+    std::string err;
+    if (!bt_paths_ok(cfg, ticks, err)) {
+        g_bt.status = err;
+        return;
+    }
+
+    std::string cmd = quote_arg(bt_exe.string());
+    std::error_code ae;
+    const auto cfg_abs = std::filesystem::absolute(cfg, ae);
+    cmd += " " + quote_arg(ae ? cfg : cfg_abs.string());
+    std::size_t start = 0;
+    while (start <= ticks.size()) {
+        const std::size_t semi = ticks.find(';', start);
+        const std::string item = trim_ws(ticks.substr(
+            start, semi == std::string::npos ? std::string::npos
+                                             : semi - start));
+        if (!item.empty()) {
+            std::error_code ie;
+            const auto item_abs = std::filesystem::absolute(item, ie);
+            cmd += " " + quote_arg(ie ? item : item_abs.string());
+        }
+        if (semi == std::string::npos) break;
+        start = semi + 1;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    const std::string lp = bt_log_path();
+    HANDLE logh = CreateFileA(lp.c_str(), GENERIC_WRITE | GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (logh == INVALID_HANDLE_VALUE) {
+        g_bt.status = "cannot create backtest log file";
+        return;
+    }
+    HANDLE nulh = CreateFileA("NUL", GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, 0, nullptr);
+    if (nulh == INVALID_HANDLE_VALUE) {
+        CloseHandle(logh);
+        g_bt.status = "cannot open NUL input device";
+        return;
+    }
+
+    const std::string header =
+        "hft_ui isolated backtester\r\ncommand: " + cmd + "\r\n\r\n";
+    DWORD written = 0;
+    WriteFile(logh, header.data(), static_cast<DWORD>(header.size()), &written,
+              nullptr);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nulh;
+    si.hStdOutput = logh;
+    si.hStdError = logh;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back('\0');
+    const std::string work = bt_work_dir();
+    const BOOL ok = CreateProcessA(bt_exe.string().c_str(), mutable_cmd.data(),
+                                   nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                   nullptr, work.c_str(), &si, &pi);
+    CloseHandle(logh);
+    CloseHandle(nulh);
+    if (ok == FALSE) {
+        const DWORD err_code = GetLastError();
+        g_bt.status = "launch failed (error " + std::to_string(err_code) + ")";
+        return;
+    }
+    CloseHandle(pi.hThread);
+    g_bt.process = pi.hProcess;
+    g_bt.pid = pi.dwProcessId;
+    g_bt.running = true;
+    g_bt.exit_code = 0;
+    g_bt.started_ns = hft::now_ns();
+    g_bt.read_bytes = 0;
+    g_bt.log.clear();
+    g_bt.log_path = lp;
+    g_bt.status = "running (isolated)";
+}
 
 void ws_sample(const hft::UiMetaBlob& m, bool meta_fresh) {
     if (!meta_fresh || g_ws.hold || m.ts_ns == 0) return;
@@ -1561,10 +1952,345 @@ bool draw_ws_settings(const hft::UiMetaBlob& m, const hft::UiEngineMeta& e,
     return open_processors;
 }
 
+void format_minute_of_day(int minute, char* out, std::size_t out_len) {
+    if (minute < 0 || minute > 1439) {
+        std::snprintf(out, out_len, "--:--");
+        return;
+    }
+    std::snprintf(out, out_len, "%02d:%02d", minute / 60, minute % 60);
+}
+
+void draw_ws_schedule(const hft::UiScheduleBlob& b, bool ok, bool fresh,
+                      hft::Nanos now) {
+    section_label("ENTRY SCHEDULE - UTC");
+    if (!ok) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "SCHEDULE MAPPING OFF");
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                               ImGui::GetContentRegionAvail().x);
+        ImGui::TextDisabled(
+            "The running engine does not publish hft_ui_schedule_v1. The "
+            "entry gate is UNKNOWN here; this view never assumes entries are "
+            "open. Relaunch the engine with a build that includes the S20 "
+            "scheduler. Exits still run in the engine.");
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    const ImU32 col = schedule_state_color(b.state);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col), "%s",
+                       schedule_state_label(b.state));
+    ImGui::SameLine();
+    ImGui::TextDisabled("engine-wide | new entries only");
+    if (!fresh) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg), "STALE");
+    }
+    ImGui::Spacing();
+
+    if (ImGui::BeginTable("ws_sched", 2, ImGuiTableFlags_Borders |
+                                                    ImGuiTableFlags_RowBg |
+                                                    ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed, 160.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* key, const std::string& value) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", key);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(value.c_str());
+        };
+        char buf[128];
+        char t0[8];
+        char t1[8];
+        if (b.start_min == b.end_min) {
+            row("working hours", "all day on selected days");
+        } else {
+            format_minute_of_day(b.start_min, t0, sizeof(t0));
+            format_minute_of_day(b.end_min, t1, sizeof(t1));
+            std::snprintf(buf, sizeof(buf), "%s - %s UTC", t0, t1);
+            row("working hours", buf);
+            row("inclusive", "start minute");
+            row("exclusive", "end minute (overnight ok)");
+        }
+        std::string days;
+        static const char* kDayNames[7] = {"Mon", "Tue", "Wed", "Thu", "Fri",
+                                          "Sat", "Sun"};
+        for (int i = 0; i < 7; ++i) {
+            if (((b.days_mask >> i) & 1u) != 0) {
+                if (!days.empty()) days += ", ";
+                days += kDayNames[i];
+            }
+        }
+        row("days", days.empty() ? std::string("(none)") : days);
+        row("news blackouts", std::to_string(b.news_count));
+        if (b.next_change_ns > 0) {
+            char utc[64];
+            format_utc(static_cast<std::uint64_t>(b.next_change_ns), utc,
+                       sizeof(utc));
+            std::uint64_t delta_s = 0;
+            if (static_cast<std::uint64_t>(b.next_change_ns) >
+                static_cast<std::uint64_t>(now))
+                delta_s =
+                    (static_cast<std::uint64_t>(b.next_change_ns) -
+                     static_cast<std::uint64_t>(now)) /
+                    1000000000ULL;
+            char eta[40];
+            if (delta_s >= 3600)
+                std::snprintf(eta, sizeof(eta), "%lluh %02llum",
+                              static_cast<unsigned long long>(delta_s / 3600),
+                              static_cast<unsigned long long>(
+                                  (delta_s % 3600) / 60));
+            else if (delta_s >= 60)
+                std::snprintf(eta, sizeof(eta), "%llum %02llus",
+                              static_cast<unsigned long long>(delta_s / 60),
+                              static_cast<unsigned long long>(delta_s % 60));
+            else
+                std::snprintf(eta, sizeof(eta), "%llus",
+                              static_cast<unsigned long long>(delta_s));
+            std::snprintf(buf, sizeof(buf), "%s (in %s)", utc, eta);
+            row("next change", buf);
+        } else {
+            row("next change", "none within 8 days / disabled");
+        }
+        ImGui::EndTable();
+    }
+
+    if (b.news_count > 0) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("NEWS / EVENT BLACKOUTS (absolute UTC)");
+        if (ImGui::BeginTable("ws_sched_news", 3,
+                              ImGuiTableFlags_Borders |
+                                  ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("start");
+            ImGui::TableSetupColumn("end");
+            ImGui::TableSetupColumn("status");
+            ImGui::TableHeadersRow();
+            const std::uint32_t n =
+                b.news_count < hft::ScheduleConfig::kMaxNews
+                    ? b.news_count
+                    : hft::ScheduleConfig::kMaxNews;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                char s0[64];
+                char s1[64];
+                format_utc(static_cast<std::uint64_t>(b.news[i].start_ns), s0,
+                           sizeof(s0));
+                format_utc(static_cast<std::uint64_t>(b.news[i].end_ns), s1,
+                           sizeof(s1));
+                const char* st = "PASSED";
+                ImU32 sc = kColMutedFg;
+                if (static_cast<std::uint64_t>(now) <
+                    static_cast<std::uint64_t>(b.news[i].start_ns)) {
+                    st = "UPCOMING";
+                    sc = kColAccent;
+                } else if (static_cast<std::uint64_t>(now) <
+                           static_cast<std::uint64_t>(b.news[i].end_ns)) {
+                    st = "ACTIVE";
+                    sc = kColWarnFg;
+                }
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(s0);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(s1);
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(sc), "%s",
+                                   st);
+            }
+            ImGui::EndTable();
+        }
+    } else {
+        ImGui::TextDisabled("No news/event blackouts configured.");
+    }
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "CLOSED and NEWS BLACKOUT block NEW entries only. Exits, TP/SL, "
+        "holding-time policies and the watchdog keep running. This view is "
+        "read-only; edit the schedule_* keys in the engine config and restart.");
+}
+
+void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
+                     bool observer, bool can_control, int& nav_tab) {
+    section_label("LAYOUT PRESETS");
+    if (ImGui::Button("Trade", ImVec2(96, 28))) apply_ui_preset(0, nav_tab);
+    ImGui::SameLine();
+    if (ImGui::Button("Analyse", ImVec2(96, 28))) apply_ui_preset(1, nav_tab);
+    ImGui::SameLine();
+    if (ImGui::Button("Debug", ImVec2(96, 28))) apply_ui_preset(2, nav_tab);
+    ImGui::SameLine();
+    ImGui::TextDisabled("Trade: Processors | Analyse: 120 s chart | Debug: "
+                        "workspace debug");
+    ImGui::TextDisabled("Presets persist outside the repo; they never touch "
+                        "engine config or orders.");
+
+    ImGui::Spacing();
+    section_label("STARTUP / CHART");
+    const char* tab_names[] = {"Dashboard", "Processors", "Connections",
+                               "Orders / Audit", "Backtester", "Workspace",
+                               "Options"};
+    ImGui::SetNextItemWidth(240);
+    ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 7);
+    ImGui::SetNextItemWidth(240);
+    ImGui::Combo("Workspace view", &g_opts.ws_view,
+                 "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0", 7);
+    ImGui::RadioButton("30 s", &g_ws.span_sec, 30);
+    ImGui::SameLine();
+    ImGui::RadioButton("60 s", &g_ws.span_sec, 60);
+    ImGui::SameLine();
+    ImGui::RadioButton("120 s", &g_ws.span_sec, 120);
+    ImGui::Checkbox("Hold chart", &g_ws.hold);
+    if (ImGui::Button("Save preferences", ImVec2(170, 26)))
+        save_ui_options();
+    ImGui::SameLine();
+    if (ImGui::Button("Reload", ImVec2(90, 26))) {
+        load_ui_options();
+        nav_tab = g_opts.start_tab;
+        g_ws_pending_view = g_opts.ws_view;
+    }
+    ImGui::TextDisabled("%s", g_prefs_status.c_str());
+    ImGui::TextDisabled("file: %s", ui_prefs_path().c_str());
+    ImGui::TextDisabled("No passwords or credentials are ever written here.");
+
+    ImGui::Spacing();
+    section_label("BACKTESTER DEFAULTS");
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Config", g_opts.bt_config, sizeof(g_opts.bt_config));
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Tick files", g_opts.bt_ticks,
+                     sizeof(g_opts.bt_ticks));
+    ImGui::TextDisabled("Separate multiple .tfx files with ';'. Paths resolve "
+                        "from the hft_ui working directory.");
+    ImGui::TextDisabled("The isolated runner keeps its own log and never "
+                        "writes the live UI bridge.");
+    ImGui::TextDisabled("Reports: %s\\state\\reports", bt_work_dir().c_str());
+
+    ImGui::Spacing();
+    section_label("ENGINE IDENTITY - READ ONLY");
+    if (!has_meta) {
+        ImGui::TextDisabled("META OFF - identity diagnostics unavailable.");
+    } else if (ImGui::BeginTable("ws_opts_eng", 2,
+                                 ImGuiTableFlags_Borders |
+                                     ImGuiTableFlags_RowBg |
+                                     ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed,
+                                150.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* key, const std::string& value) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", key);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(value.c_str());
+        };
+        char buf[96];
+        row("namespace", ns != nullptr && ns[0] ? std::string(ns)
+                                                : std::string("(default)"));
+        row("role", observer ? "OBSERVER (read-only)"
+                             : (can_control ? "CONTROLLER" : "CONTROL OFF"));
+        row("engine pid", std::to_string(m.pid));
+        row("build", m.build);
+        row("mode", m.mode);
+        row("env", m.env);
+        row("host", m.host);
+        row("account", m.account);
+        row("ready", m.ready ? "yes" : "no");
+        row("entries enabled", m.entries_enabled ? "yes" : "no");
+        row("entries paused", m.entries_paused ? "yes" : "no");
+        std::snprintf(buf, sizeof(buf), "%.5f",
+                      static_cast<double>(m.point_px) / 1e8);
+        row("point", buf);
+        std::snprintf(buf, sizeof(buf), "%d ms", m.stale_ms);
+        row("stale limit", buf);
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Included: S20 schedule, S21 options, S22 isolated "
+                        "backtester.");
+    ImGui::TextDisabled("Not included: S17 Copier, S18 Remote, S19 Clicker, "
+                        "S23 Alerts.");
+}
+
+void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
+    (void)s;
+    ImGui::TextUnformatted("Backtester");
+    ImGui::SameLine();
+    ImGui::TextDisabled("- isolated hft_backtest process, not this window");
+    ImGui::Spacing();
+
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+        "RUN starts a separate research process. It never opens the live UI "
+        "bridge and never sends an order.");
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                           ImGui::GetContentRegionAvail().x);
+    ImGui::TextDisabled(
+        "stdout/stderr are captured to a log file under LOCALAPPDATA; the "
+        "live engine, the live bridge and this window stay untouched. "
+        "Simulation uses config keys backtest_latency_ms, "
+        "backtest_slippage_points, backtest_fee_per_lot and "
+        "backtest_max_ticks.");
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+
+    section_label("INPUTS");
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Config", g_opts.bt_config, sizeof(g_opts.bt_config));
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Tick files", g_opts.bt_ticks,
+                     sizeof(g_opts.bt_ticks));
+    ImGui::TextDisabled("One or more TFW1 .tfx files, separated by ';'.");
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(g_bt.running);
+    if (ImGui::Button("RUN ISOLATED BACKTEST", ImVec2(210, 32)))
+        bt_start();
+    ImGui::EndDisabled();
+    if (g_bt.running) {
+        ImGui::SameLine();
+        if (ImGui::Button("STOP", ImVec2(90, 32))) bt_stop();
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", g_bt.status.empty() ? "idle"
+                                                  : g_bt.status.c_str());
+
+    if (g_bt.process != nullptr) {
+        const hft::Nanos elapsed =
+            ui_now > g_bt.started_ns ? ui_now - g_bt.started_ns : 0;
+        ImGui::TextDisabled("pid %u | elapsed %.1f s | log %s",
+                            static_cast<unsigned>(g_bt.pid),
+                            static_cast<double>(elapsed) / 1e9,
+                            g_bt.log_path.c_str());
+    } else if (!g_bt.log_path.empty()) {
+        ImGui::TextDisabled("last log: %s", g_bt.log_path.c_str());
+    } else {
+        ImGui::TextDisabled("log: %s", bt_log_path().c_str());
+    }
+
+    ImGui::Spacing();
+    section_label("CAPTURED OUTPUT - READ ONLY");
+    ImGui::SameLine();
+    ImGui::Checkbox("Follow", &g_bt_follow);
+    ImGui::BeginChild("bt_log", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (g_bt.log.empty()) {
+        ImGui::TextDisabled(
+            g_bt.running
+                ? "starting..."
+                : "No output yet. Press RUN ISOLATED BACKTEST.");
+    } else {
+        ImGui::TextUnformatted(g_bt.log.data(), g_bt.log.data() + g_bt.log.size());
+        if (g_bt_follow) ImGui::SetScrollHereY(1.0f);
+    }
+    ImGui::EndChild();
+}
+
 bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                     bool meta_fresh, bool has_meta, bool live, bool observer,
                     bool can_control, int& sel, const char* ns,
-                    std::uint64_t ui_now) {
+                    std::uint64_t ui_now, const hft::UiScheduleBlob& sched,
+                    bool sched_ok, bool sched_fresh) {
     const float rail_w = 224.0f;
     draw_ws_rail(m, meta_fresh, sel, rail_w);
     ImGui::SameLine();
@@ -1578,6 +2304,18 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
         ImGui::Spacing();
         ImGui::TextDisabled("v2 snapshot counters remain visible in "
                             "Dashboard, Processors and Orders / Audit.");
+        ImGui::Spacing();
+        // Schedule is engine-wide and independent of per-processor meta.
+        if (ImGui::BeginTabBar("ws_views_no_meta")) {
+            if (ImGui::BeginTabItem("Schedule", nullptr,
+                                    ws_view_flags(WsView_Schedule))) {
+                g_ws.view = g_opts.ws_view = WsView_Schedule;
+                draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now);
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+            g_ws_pending_view = -1;
+        }
         ImGui::EndChild();
         return false;
     }
@@ -1600,12 +2338,16 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
 
     bool open_processors = false;
     if (ImGui::BeginTabBar("ws_views")) {
-        if (ImGui::BeginTabItem("Overview")) {
+        if (ImGui::BeginTabItem("Overview", nullptr,
+                               ws_view_flags(WsView_Overview))) {
+            g_ws.view = g_opts.ws_view = WsView_Overview;
             open_processors |=
                 draw_ws_overview(e, ui_now, m.point_px, m.stale_ms);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Chart")) {
+        if (ImGui::BeginTabItem("Chart", nullptr,
+                               ws_view_flags(WsView_Chart))) {
+            g_ws.view = g_opts.ws_view = WsView_Chart;
             ImGui::RadioButton("30 s", &g_ws.span_sec, 30);
             ImGui::SameLine();
             ImGui::RadioButton("60 s", &g_ws.span_sec, 60);
@@ -1630,24 +2372,39 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                                 "it stops when the UI holds.");
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Orders")) {
+        if (ImGui::BeginTabItem("Orders", nullptr,
+                                ws_view_flags(WsView_Orders))) {
+            g_ws.view = g_opts.ws_view = WsView_Orders;
             draw_ws_orders(e);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Log")) {
+        if (ImGui::BeginTabItem("Log", nullptr,
+                                ws_view_flags(WsView_Log))) {
+            g_ws.view = g_opts.ws_view = WsView_Log;
             draw_ws_log(e);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Debug")) {
+        if (ImGui::BeginTabItem("Debug", nullptr,
+                                ws_view_flags(WsView_Debug))) {
+            g_ws.view = g_opts.ws_view = WsView_Debug;
             draw_ws_debug(s, m, e, meta_fresh, live, ns, observer,
                           can_control, ui_now);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Settings")) {
+        if (ImGui::BeginTabItem("Settings", nullptr,
+                                ws_view_flags(WsView_Settings))) {
+            g_ws.view = g_opts.ws_view = WsView_Settings;
             open_processors |= draw_ws_settings(m, e, sel, ns, observer);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Schedule", nullptr,
+                                ws_view_flags(WsView_Schedule))) {
+            g_ws.view = g_opts.ws_view = WsView_Schedule;
+            draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
+        g_ws_pending_view = -1;
     }
     ImGui::EndChild();
     return open_processors;
@@ -1659,11 +2416,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     const char* ui_bridge_ns = std::getenv("HFT_UI_BRIDGE");
     hft::UiReader ui_reader(ui_bridge_ns);
     hft::UiMetaReader meta_reader(ui_bridge_ns);
+    hft::UiScheduleReader sched_reader(ui_bridge_ns);
     hft::UiControls ui_controls(ui_bridge_ns); // UI -> engine command push
     hft::Connections conns = hft::load_connections(); // editors (saved via Save)
     hft::UiSnapshot snap{};
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
+    hft::UiScheduleBlob sched{};
     bool meta_seen = false;
 
     // One controlling UI per machine. A second instance is read-only so two
@@ -1737,9 +2496,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     bool done = false;
     auto last_frame = std::chrono::steady_clock::now();
-    // 0 Dashboard, 1 Processors, 2 Connections, 3 Audit,
-    // 4 Backtester, 5 Processor workspace
-    int current_tab = 0;
+    // 0 Dashboard, 1 Processors, 2 Connections, 3 Orders / Audit,
+    // 4 Backtester, 5 Processor workspace, 6 Options
+    load_ui_options();
+    g_ws_pending_view = g_opts.ws_view;
+    int current_tab = clamp_int(g_opts.start_tab, 0, 6);
 
     while (!done) {
         MSG msg;
@@ -1778,6 +2539,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         const bool has_meta = meta_seen;
         const hft::UiMetaBlob& M = meta_last;
         ws_sample(M, meta_fresh);
+
+        // S20 schedule diagnostics (optional mapping, separate from meta v1).
+        const bool sched_ok =
+            sched_reader.valid() && sched_reader.read_latest(sched);
+        const bool sched_fresh =
+            sched_ok && sched.ts_ns > 0 &&
+            ui_now >= static_cast<hft::Nanos>(sched.ts_ns) &&
+            ui_now - static_cast<hft::Nanos>(sched.ts_ns) < 2000000000LL;
+
+        // S22: poll the isolated backtest process/log at frame cadence.
+        bt_poll();
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -1892,9 +2664,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
         ImGui::BeginChild("nav", ImVec2(0, 38), ImGuiChildFlags_Borders);
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
-                              "Orders / Audit", "Backtester", "Workspace"};
+                              "Orders / Audit", "Backtester", "Workspace",
+                              "Options"};
 
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             if (i) ImGui::SameLine();
             ImGui::SetCursorPosY(6);
             const bool sel = current_tab == i;
@@ -2543,71 +3316,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::EndChild();
         } else if (current_tab == 4) {
             ImGui::BeginChild("bt", content_sz);
-            ImGui::TextUnformatted("Backtester");
-            ImGui::SameLine();
-            ImGui::TextDisabled("- standalone replay engine, not this window");
-            ImGui::Spacing();
-
-            ImGui::TextColored(
-                ImGui::ColorConvertU32ToFloat4(kColWarnFg),
-                "The counters below are the LIVE engine snapshot, not a "
-                "backtest result.");
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
-                                   ImGui::GetContentRegionAvail().x);
-            ImGui::TextDisabled(
-                "UI-P0 removed the in-window RUN button: it spawned a second "
-                "hft_mvp on the same UI bridge without capturing its output, "
-                "so a run could silently overwrite the live snapshot.");
-            ImGui::PopTextWrapPos();
-            ImGui::Spacing();
-
-            if (ImGui::BeginTable("bt_live", 2,
-                           ImGuiTableFlags_Borders |
-                               ImGuiTableFlags_SizingStretchProp |
-                               ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupColumn("live session");
-                ImGui::TableSetupColumn("value");
-                ImGui::TableHeadersRow();
-                const auto row = [&](const char* k, const char* v) {
-                    ImGui::TableNextRow(ImGuiTableRowFlags_None, kRowHeight);
-                    ImGui::TableNextColumn();
-                    ImGui::TextDisabled("%s", k);
-                    ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(v);
-                };
-                char b[64];
-                std::snprintf(b, sizeof(b), "%llu",
-                              static_cast<unsigned long long>(s.ticks_popped));
-                row("ticks consumed", b);
-                std::snprintf(b, sizeof(b), "%llu",
-                              static_cast<unsigned long long>(s.ticks_pushed));
-                row("ticks pushed", b);
-                std::snprintf(b, sizeof(b), "%llu",
-                              static_cast<unsigned long long>(s.orders_sent));
-                row("orders", b);
-                std::snprintf(b, sizeof(b), "%llu",
-                              static_cast<unsigned long long>(s.fills));
-                row("fills", b);
-                std::snprintf(b, sizeof(b), "%llu",
-                              static_cast<unsigned long long>(s.rejects));
-                row("rejects", b);
-                ImGui::EndTable();
-            }
-
-            ImGui::Spacing();
-            ImGui::BeginDisabled(true);
-            ImGui::Button("RUN BACKTEST IN THIS WINDOW", ImVec2(300, 30));
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled(
-                "UI-P1: isolated bridge + recorded .ticks + measured latency/"
-                "slippage model, per WP7 BackTester.");
-            ImGui::Spacing();
-            ImGui::TextDisabled(
-                "Until then use the CLI: hft_backtest <config.json> <file.tfx> "
-                "[file2.tfx ...]");
-            ImGui::TextDisabled("UI build %s | bridge v2 + engine meta v1",
-                                kUiBuild);
+            draw_backtester_tab(s, ui_now);
             ImGui::EndChild();
         } else if (current_tab == 3) {
             ImGui::BeginChild("audit", content_sz);
@@ -2848,8 +3557,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         } else if (current_tab == 5) {
             ImGui::BeginChild("workspace", content_sz);
             if (draw_workspace(s, M, meta_fresh, has_meta, live, observer,
-                               can_control, sel_engine, ui_bridge_ns, ui_now))
+                               can_control, sel_engine, ui_bridge_ns, ui_now,
+                               sched, sched_ok, sched_fresh))
                 current_tab = 1;
+            ImGui::EndChild();
+        } else if (current_tab == 6) {
+            ImGui::BeginChild("options", content_sz);
+            draw_ws_options(M, has_meta, ui_bridge_ns, observer, can_control,
+                            current_tab);
             ImGui::EndChild();
         }
         // ---- Status bar ----------------------------------------------------
@@ -2910,6 +3625,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_pSwapChain->Present(1, 0); // vsync ≈ 60 fps
     }
+
+    save_ui_options(); // persist layout choices (UI-only, outside the repo)
+    bt_stop();         // never leave an isolated backtest process behind
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();

@@ -2,6 +2,7 @@
 // Flat-JSON config loader (zero external dependencies).
 // Supports one flat object: "key": value with string / number values.
 // Arrays and nesting are intentionally out of scope for the MVP.
+#include "hft/trading_schedule.hpp"
 #include "risk.hpp" // RiskLimits
 
 #include <cstdint>
@@ -175,6 +176,9 @@ struct AppConfig {
     double      max_clock_offset_ms = 0.0;     // 0 = clock guard off
     double      account_leverage = 0.0;        // 0 = margin check off
     double      max_margin = 0.0;              // account-ccy margin cap (0 = off)
+    // S20: UTC entry schedule (working hours + manual news blackouts).
+    // Exits are never gated. Disabled by default; invalid + enabled is fatal.
+    ScheduleConfig schedule;
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
     // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)

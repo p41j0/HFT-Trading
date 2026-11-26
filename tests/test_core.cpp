@@ -20,6 +20,7 @@
 #include "hft/strategy.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/trading_schedule.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1324,6 +1325,86 @@ int main() {
 
         tl.end_pair();                                  // pair closed
         CHECK(tl.dev_metric() == 0.0);                  // re-armed, no stale exit
+    }
+
+    // 39. Trading schedule: UTC working hours, weekdays, overnight and news.
+    {
+        int minute = 0;
+        CHECK(schedule_parse_hhmm("07:30", minute));
+        CHECK(minute == 450);
+        CHECK(!schedule_parse_hhmm("24:00", minute));
+        CHECK(!schedule_parse_hhmm("7:30", minute));
+
+        bool ok = false;
+        CHECK(schedule_parse_days("Mon,Tue,Wed,Thu,Fri", ok) ==
+              kScheduleWeekdays);
+        CHECK(ok);
+        CHECK(schedule_parse_days("*", ok) == kScheduleAllDays);
+        CHECK(schedule_parse_days("1-5", ok) == kScheduleWeekdays);
+        CHECK(schedule_parse_days("Sat,Sun", ok) == 0x60u);
+        CHECK(ok);
+        (void)schedule_parse_days("Funday", ok);
+        CHECK(!ok);
+
+        Nanos ts = 0;
+        CHECK(schedule_parse_utc_ns("2026-11-26T13:30:00Z", ts));
+        const std::time_t tt = static_cast<std::time_t>(ts / 1000000000LL);
+        const std::tm tm = schedule_gmtime(tt);
+        CHECK(tm.tm_year == 126 && tm.tm_mon == 10 && tm.tm_mday == 26);
+        CHECK(tm.tm_hour == 13 && tm.tm_min == 30);
+        CHECK(!schedule_parse_utc_ns("2026-02-30T00:00:00Z", ts));
+        CHECK(!schedule_parse_utc_ns("2026-11-26T25:00:00Z", ts));
+
+        Nanos wed_open = 0;
+        Nanos wed_closed = 0;
+        Nanos sat = 0;
+        CHECK(schedule_parse_utc_ns("2026-11-25T10:00:00Z", wed_open));
+        CHECK(schedule_parse_utc_ns("2026-11-25T21:00:00Z", wed_closed));
+        CHECK(schedule_parse_utc_ns("2026-11-28T10:00:00Z", sat));
+        const ScheduleConfig c = schedule_from_strings(
+            true, "07:00", "20:00", "Mon,Tue,Wed,Thu,Fri", "");
+        CHECK(c.valid);
+        CHECK(schedule_state_at(c, wed_open) == ScheduleState::Open);
+        CHECK(schedule_state_at(c, wed_closed) == ScheduleState::Closed);
+        CHECK(schedule_state_at(c, sat) == ScheduleState::Closed);
+        CHECK(schedule_entries_open(c, wed_open));
+        CHECK(!schedule_entries_open(c, wed_closed));
+        CHECK(schedule_next_change_ns(c, wed_closed) > wed_closed);
+
+        Nanos fri_late = 0;
+        Nanos sat_early = 0;
+        Nanos sat_late = 0;
+        Nanos mon_early = 0;
+        CHECK(schedule_parse_utc_ns("2026-11-27T23:00:00Z", fri_late));
+        CHECK(schedule_parse_utc_ns("2026-11-28T01:00:00Z", sat_early));
+        CHECK(schedule_parse_utc_ns("2026-11-28T03:00:00Z", sat_late));
+        CHECK(schedule_parse_utc_ns("2026-11-30T01:00:00Z", mon_early));
+        const ScheduleConfig night = schedule_from_strings(
+            true, "22:00", "02:00", "Mon,Tue,Wed,Thu,Fri", "");
+        CHECK(night.valid);
+        CHECK(schedule_state_at(night, fri_late) == ScheduleState::Open);
+        CHECK(schedule_state_at(night, sat_early) == ScheduleState::Open);
+        CHECK(schedule_state_at(night, sat_late) == ScheduleState::Closed);
+        CHECK(schedule_state_at(night, mon_early) == ScheduleState::Closed);
+
+        const ScheduleConfig news = schedule_from_strings(
+            true, "00:00", "00:00", "*",
+            "2026-11-25T09:30:00Z/2026-11-25T10:30:00Z");
+        CHECK(news.valid && news.news_count == 1);
+        Nanos n_before = 0;
+        Nanos n_in = 0;
+        Nanos n_after = 0;
+        CHECK(schedule_parse_utc_ns("2026-11-25T09:29:00Z", n_before));
+        CHECK(schedule_parse_utc_ns("2026-11-25T10:00:00Z", n_in));
+        CHECK(schedule_parse_utc_ns("2026-11-25T10:30:00Z", n_after));
+        CHECK(schedule_state_at(news, n_before) == ScheduleState::Open);
+        CHECK(schedule_state_at(news, n_in) == ScheduleState::Blackout);
+        CHECK(schedule_state_at(news, n_after) == ScheduleState::Open);
+
+        const ScheduleConfig bad = schedule_from_strings(
+            true, "07:00", "20:00", "Mon",
+            "2026-11-25T10:30:00Z/2026-11-25T09:30:00Z");
+        CHECK(!bad.valid);
     }
 
     if (failures == 0) {

@@ -90,6 +90,7 @@ add_library(hft_core
     src/config/config.cpp
     src/ui/ui_bridge.cpp
     src/ui/ui_meta.cpp
+    src/ui/ui_schedule.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
 )

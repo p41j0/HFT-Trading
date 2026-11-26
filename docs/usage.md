@@ -35,7 +35,7 @@ cmake --build build_release --config Release
 ```
 
 Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
-`hft_tests.exe` (38 suite inti), `hft_tests_roadmap.exe` (suite recovery/
+`hft_tests.exe` (39 suite inti), `hft_tests_roadmap.exe` (suite recovery/
 compliance/risk/strategi baru), `hft_backtest.exe`, `hft_compliance.exe`,
 `hft_read_tfx.exe` (arsip .tfx → CSV), `hft_bench.exe`.
 
@@ -136,6 +136,18 @@ compliance/recovery: `compliance_path`, `compliance_retention_days`,
 `fix_gap_timeout_ms`, `journal_orders_path`, `heartbeat_path`,
 `max_clock_offset_ms`.
 
+Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
+`schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
+eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
+`*`, kosong = Senin-Jumat), `schedule_news_blackouts`
+(`START/END;START/END`, ISO UTC `YYYY-MM-DDTHH:MM:SSZ`, maks 16). `start == end`
+berarti sepanjang hari pada hari yang diizinkan; window overnight milik hari
+start (Jumat 22:00-02:00 mencakup Sabtu 00:00-02:00). News blackout menimpa
+window open. Jadwal hanya menggate **entry baru** — exit, TP/SL dan watchdog
+tidak pernah digate. `schedule_enabled` dengan nilai tidak valid = fatal exit
+`2`; engine lama tanpa mapping schedule tampil `SCHEDULE MAPPING OFF` di UI.
+`--check-config` mencetak window/state efektif.
+
 ---
 
 ## 4. Rahasia & profil koneksi
@@ -230,7 +242,7 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 
 ---
 
-## 7. Desktop UI (`hft_ui`) — UI-P0
+## 7. Desktop UI (`hft_ui`) — UI-P0 + UI-P1/P2
 
 | Tab | Isi |
 |---|---|
@@ -238,13 +250,22 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, FLATTEN PAIR / FLATTEN engine, FLATTEN ALL |
 | Connections | profil MT5 (port EA), cFIX (host/port/password/CompIDs), hftfeed (trial postponed); label di atas field, password DPAPI termask, indikator "stored/empty", dirty state, Save / Reload from disk, banner **RESTART REQUIRED**; field inert (SSL port, SenderSubID) ditandai eksplisit |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
-| Backtester | **hanya** counter snapshot engine live (diberi label jelas), tombol RUN dihapus pada UI-P0; backtest lewat CLI `hft_backtest <config.json> <file.tfx> ...` |
-| Workspace (UI-P1) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
+| Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
+| Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
+| Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, path config/`.tfx` backtester, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
 
 **Workspace** tidak pernah mengirim order. Chart menyimpan sampel 10 Hz di memori UI
 (2048 per engine, sekitar 205 s) dan hilang saat UI ditutup; Orders/Log dibaca dari
 audit ring 512 event, jadi bukan arsip tiket broker. Semua kontrol destruktif tetap di
 tab **Processors** dengan arm 5 dtk.
+
+**Schedule** (S20) read-only: `CLOSED` dan `NEWS BLACKOUT` hanya memblokir entry
+baru; exit, TP/SL, holding-time, reaper dan watchdog tetap jalan. Engine config
+memakai UTC (`schedule_start_utc` inklusif, `schedule_end_utc` eksklusif,
+`schedule_days` rentang/CSV, `schedule_news_blackouts` absolut). Bila mapping
+diagnostik tidak ada, tab menampilkan `SCHEDULE MAPPING OFF` — tidak pernah
+menganggap entry open. S17 Copier, S18 Remote, S19 Clicker dan S23 Alerts tidak
+disertakan pada UI ini.
 
 **Identitas**: title bar native & judul in-app menampilkan env (`DEMO`/`LIVE`/`REPLAY`/`CUSTOM`),
 mode, host, akun cFIX, dan role (`[OBSERVER]`). `LIVE` merah (uang riil), bukan indikasi sehat.
@@ -380,6 +401,15 @@ hft_backtest.exe config\oneleg_xauusd.json ticks\synth_xau.tfx
 Output: ringkasan konsol (trades, win rate, gross/fees/net, max DD, Sharpe
 per-trade, avg points), `state/reports/backtest_trades.csv` (agregat per
 simbol), `state/reports/backtest_summary.json`.
+
+**Dari UI**: tab **Backtester** → isi `Config` dan `Tick files` (beberapa
+`.tfx` dipisahkan `;`) → **RUN ISOLATED BACKTEST**. UI menjalankan
+`hft_backtest.exe` sebagai proses terpisah (bukan `hft_mvp`), menangkap
+stdout/stderr ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, dan
+menampilkan ringkasannya read-only. Working directory proses anak adalah
+`%LOCALAPPDATA%\hft-platform\backtest`, jadi report UI mendarat di
+`...\backtest\state\reports\`; CLI tetap memakai CWD shell. **STOP**
+menghentikan hanya proses anak itu; menutup UI juga menghentikannya.
 
 Model eksekusi: entry diisi pada tick pertama setelah `backtest_latency_ms`
 (default 150 ms) di sisi BBO + `backtest_slippage_points` (default 2), exit TP/SL

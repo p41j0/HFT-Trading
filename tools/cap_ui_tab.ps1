@@ -1,4 +1,4 @@
-# Capture hft_ui after clicking nav tab N (0..5).
+# Capture hft_ui after clicking nav tab N (0..6).
 # Usage: powershell -File tools\cap_ui_tab.ps1 <tab_index> <out_png> [process_id]
 # Nav geometry: window padding 12, buttons 160x26 @ y=42 (client), 8 spacing.
 # ClickX/ClickY (>0) add a second click relative to the window top-left, for
@@ -11,8 +11,8 @@ param(
   [int]$ClickY = 0
 )
 
-if ($Tab -lt 0 -or $Tab -gt 5) {
-  Write-Output 'TAB OUT OF RANGE (0..5)'
+if ($Tab -lt 0 -or $Tab -gt 6) {
+  Write-Output 'TAB OUT OF RANGE (0..6)'
   exit 1
 }
 

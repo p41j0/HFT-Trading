@@ -58,6 +58,7 @@
 #include <vector>
 #include "hft/ui_bridge.hpp"
 #include "hft/ui_meta.hpp"
+#include "hft/ui_schedule.hpp"
 #include "hft/connections.hpp"
 
 using namespace hft;
@@ -246,6 +247,17 @@ int main(int argc, char** argv) {
     AppConfig         cfg    = load_app_config(cfg_path, &cfg_loaded);
     const RiskLimits  limits = load_risk_limits(risk_path, &risk_loaded);
 
+    // S20: an enabled but malformed schedule must never run with an
+    // accidental "always open" behaviour.
+    if (cfg.schedule.enabled && !cfg.schedule.valid) {
+        std::printf("FATAL config: invalid schedule_* settings in %s\n",
+                    cfg_path.c_str());
+        std::printf("       schedule_start_utc/end_utc: HH:MM (00:00-23:59)\n");
+        std::printf("       schedule_days: Mon..Sun, 1-7, *, ranges, CSV\n");
+        std::printf("       schedule_news_blackouts: START/END;... ISO UTC Z\n");
+        return 2;
+    }
+
     if (cfg_explicit && !cfg_loaded) {
         std::error_code ec;
         const auto abs_path = std::filesystem::absolute(cfg_path, ec);
@@ -368,6 +380,20 @@ int main(int argc, char** argv) {
         std::printf("  hold       : min=%.0fs rand=%.0f..%.0fs clock=%.0fms\n",
                     cfg.min_hold_sec, cfg.random_close_from_sec,
                     cfg.random_close_to_sec, cfg.max_clock_offset_ms);
+        if (cfg.schedule.enabled) {
+            std::printf("  schedule   : %s window=%02d:%02d-%02d:%02d UTC "
+                        "days=0x%02X news=%u\n",
+                        hft::schedule_state_text(hft::schedule_state_at(
+                            cfg.schedule, hft::now_ns())),
+                        cfg.schedule.start_min / 60,
+                        cfg.schedule.start_min % 60,
+                        cfg.schedule.end_min / 60,
+                        cfg.schedule.end_min % 60,
+                        static_cast<unsigned>(cfg.schedule.days_mask),
+                        static_cast<unsigned>(cfg.schedule.news_count));
+        } else {
+            std::printf("  schedule   : off (entries only use the other gates)\n");
+        }
         std::printf("  risk       : daily=%.2f pos_micro=%lld orders/h=%d "
                     "spacing=%ds open=%d spread=%.1f\n",
                     limits.max_daily_loss,
@@ -1148,6 +1174,7 @@ int main(int argc, char** argv) {
     const char* ui_bridge_ns = std::getenv("HFT_UI_BRIDGE");
     hft::UiPublisher ui_publisher(ui_bridge_ns);
     hft::UiMetaPublisher ui_meta_publisher(ui_bridge_ns); // optional diagnostics
+    hft::UiSchedulePublisher ui_schedule_publisher(ui_bridge_ns);
     Nanos last_ui_publish = 0;
     const Nanos t_start_ns = now_ns();
 
@@ -1406,6 +1433,53 @@ int main(int argc, char** argv) {
         ui_publisher.push_audit(kind, eng_name.c_str(), text.c_str());
     };
 
+    // S20: schedule diagnostics (optional mapping) + transition audit.
+    // The schedule gates NEW entries only; exits are never blocked.
+    hft::ScheduleState last_schedule_state = hft::ScheduleState::Disabled;
+    Nanos last_schedule_publish = 0;
+    const auto schedule_publish = [&]() {
+        const Nanos ns = now_ns();
+        if (ns - last_schedule_publish < 1000000000LL) return;
+        last_schedule_publish = ns;
+        const hft::ScheduleState st = hft::schedule_state_at(cfg.schedule, ns);
+        if (st != last_schedule_state) {
+            const hft::ScheduleState prev = last_schedule_state;
+            last_schedule_state = st;
+            if (prev != hft::ScheduleState::Disabled ||
+                st != hft::ScheduleState::Disabled) {
+                char nextbuf[24] = "-";
+                const Nanos nxt = hft::schedule_next_change_ns(cfg.schedule, ns);
+                if (nxt > 0) {
+                    const std::tm tm = hft::schedule_gmtime(
+                        static_cast<std::time_t>(nxt / 1000000000LL));
+                    std::snprintf(nextbuf, sizeof(nextbuf), "%02d:%02d UTC",
+                                  tm.tm_hour, tm.tm_min);
+                }
+                char text[128];
+                std::snprintf(text, sizeof(text),
+                              "schedule %s - entries %s (next %s)",
+                              hft::schedule_state_text(st),
+                              st == hft::ScheduleState::Open ? "OPEN"
+                                                             : "BLOCKED",
+                              nextbuf);
+                ui_audit(hft::UiAudit_System, "scheduler", text);
+                std::printf("SCHEDULE %s\n", text);
+            }
+        }
+        hft::UiScheduleBlob blob{};
+        blob.ts_ns = ns;
+        blob.enabled = cfg.schedule.enabled ? 1 : 0;
+        blob.state = static_cast<std::int32_t>(st);
+        blob.next_change_ns = hft::schedule_next_change_ns(cfg.schedule, ns);
+        blob.start_min = cfg.schedule.start_min;
+        blob.end_min = cfg.schedule.end_min;
+        blob.days_mask = cfg.schedule.days_mask;
+        blob.news_count = cfg.schedule.news_count;
+        for (std::uint32_t i = 0; i < blob.news_count; ++i)
+            blob.news[i] = cfg.schedule.news[i];
+        ui_schedule_publisher.publish(blob);
+    };
+
     const auto bind_order = [&](std::uint64_t id, SymbolEngine* eng) {
         order_owner_[id] = eng;
         eng->orders_sent++;
@@ -1536,6 +1610,7 @@ int main(int argc, char** argv) {
     TickData tick;
     while (true) {
         ui_publish();
+        schedule_publish();
 
         // supervisor heartbeat (1 s cadence, atomic-ish rewrite)
         if (!cfg.heartbeat_path.empty()) {
@@ -2432,6 +2507,11 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                // S20: UTC working hours / news blackout gate for NEW entries.
+                // Exits above are never gated; a disabled schedule is open.
+                if (cfg.schedule.enabled &&
+                    !hft::schedule_entries_open(cfg.schedule, now_ns()))
+                    continue;
                 // Phase 0 protective guards: latch new entries off (exits keep
                 // running above). Own-trades mode -> a restart clears them.
                 if (eng->exec_guard.blocked() || eng->slip_guard.blocked()) {

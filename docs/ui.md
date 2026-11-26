@@ -1,8 +1,8 @@
-# hft_ui — Desktop UI (UI-P0 + UI-P1 workspace)
+# hft_ui — Desktop UI (UI-P0 + UI-P1/P2 workspace)
 
 Dear ImGui (docking branch) + Win32/DX11, C++20. CMake target `hft_ui`
 (`apps/ui/main_ui.cpp`), links `hft_core` (UiBridge reader + connections store
-+ UiMeta reader) and `imgui` (vendored under `third_party/imgui`).
++ UiMeta/UiSchedule readers) and `imgui` (vendored under `third_party/imgui`).
 Windows-only; Linux runs headless without a bridge.
 
 The UI is an operator workstation for a trading engine that keeps running
@@ -10,8 +10,13 @@ without it. UI-P0 is the safety/correctness batch: no fake identity, no fake
 zeroes, no one-click flatten, deterministic control of which window can
 command the engine, and enough feed/guard diagnostics to understand a
 standstill without reading logs. UI-P1 adds a per-processor workspace
-(Overview / Chart / Orders / Log / Debug / Settings) while every command path
-stays in Processors: one controller, arm-to-confirm, no duplicate flatten.
+(Overview / Chart / Orders / Log / Debug / Settings); the UI-P1/P2 remainder
+adds the read-only UTC **Schedule** view, persistent **Options** presets and an
+**isolated Backtester** launcher. Every command path stays in Processors: one
+controller, arm-to-confirm, no duplicate flatten.
+
+S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally **not**
+part of this UI and have no hidden screen or command path.
 
 ## Layout map
 
@@ -20,7 +25,7 @@ stays in Processors: one controller, arm-to-confirm, no duplicate flatten.
 | [DEMO] hft-platform  cfix demo.cfixapi.com acct 10139618  ( ) ENGINE LIVE   |
 |                                                  bridge 41ms  20:41:02 UTC |
 +-----------------------------------------------------------------------------+
-| Dashboard | Processors | Connections | Audit | Backtester | Workspace |
+| Dashboard | Processors | Connections | Orders/Audit | Backtester | Workspace | Options |
 +-----------------------------------------------------------------------------+
 | ALL SYSTEMS NOMINAL                                                         |
 +-----------------------------------------------------------------------------+
@@ -31,8 +36,10 @@ stays in Processors: one controller, arm-to-confirm, no duplicate flatten.
 |  Connections: MT5 / cFIX / hftfeed editors, dirty state, restart banner      |
 |  Orders / Audit: newest-first trail, engine/kind/text filters, hold, copy,  |
 |                  CSV export, clear view                                     |
-|  Backtester: live-session counters (clearly labelled) + CLI instructions      |
-|  Workspace: processor rail + Overview/Chart/Orders/Log/Debug/Settings        |
+|  Backtester: isolated hft_backtest runner, inputs, captured output          |
+|  Workspace: processor rail + Overview/Chart/Orders/Log/Debug/Settings/       |
+|             Schedule                                                        |
+|  Options: layout presets, startup/chart defaults, backtester paths, role    |
 +-----------------------------------------------------------------------------+
 | CPU 12%  MEM 8%  DISK 28%  |  DEMO cfix  |  engine XAUUSDs/A  |  PID 12345    |
 | bridge 123ms  |  FAST 80ms / SLOW 120ms  |  signals 42  |  orders 7  |  UTC |
@@ -152,7 +159,7 @@ explanatory line.
   controlling UI, then restart the observer to take control (an already-open
   observer never auto-promotes).
 
-### Workspace (UI-P1 batch 1)
+### Workspace (UI-P1/P2)
 
 Read-only diagnostic workspace for one selected processor. It **never sends an
 order**; START/STOP, pause/resume and armed flatten remain in Processors so
@@ -179,10 +186,62 @@ there is still exactly one control path.
   PID, mode/env/account, point, engine counters and guards, both feed records,
   symbol book. No passwords or secrets.
 - **Settings** — chart window/hold/reset, processor identity and a link back
-  to Processors. Chart preferences are session-only.
+  to Processors.
+- **Schedule** — read-only S20 view from the optional
+  `hft_ui_schedule_v1` mapping: engine-wide state (`OPEN` / `CLOSED` /
+  `NEWS BLACKOUT` / `DISABLED`), UTC working window, weekday mask, next
+  boundary with countdown, and every news blackout with
+  `UPCOMING`/`ACTIVE`/`PASSED`. If the mapping is absent it says
+  `SCHEDULE MAPPING OFF` and never assumes entries are open.
 
 If meta v1 is absent, the rail and workspace show an explanation and leave the
 commands in Processors. An observer UI is read-only here as everywhere.
+
+### Schedule semantics (S20, engine)
+
+Keys (disabled by default; an enabled malformed schedule exits `2`):
+
+```json
+"schedule_enabled": false,
+"schedule_start_utc": "07:00",
+"schedule_end_utc": "20:00",
+"schedule_days": "Mon,Tue,Wed,Thu,Fri",
+"schedule_news_blackouts": "2026-11-27T13:30:00Z/2026-11-27T14:30:00Z"
+```
+
+- Minutes are **UTC**; `start` inclusive, `end` exclusive.
+- `schedule_days` accepts `Mon..Sun`, `1..7`, CSV, ranges (`1-5`, `Mon-Fri`),
+  `*` (all days) and empty (Mon-Fri). Bit 0 = Monday.
+- Overnight windows belong to the **start day**: `Fri 22:00 -> 02:00`
+  covers Saturday 00:00-02:00.
+- `start == end` means all day on the allowed days.
+- News blackouts are absolute UTC `START/END` windows separated by `;`,
+  max 16; they override an open working window.
+- `CLOSED`/`NEWS BLACKOUT` gate **new entries only**. Exits, TP/SL,
+  holding-time policies, reaper and watchdog keep running. A disabled
+  schedule is always open.
+- Transitions are printed (`SCHEDULE ...`) and sent once to the audit ring
+  with engine `scheduler`; diagnostics publish at 1 Hz on
+  `hft_ui_schedule_v1_<namespace>` (absent in older engines).
+- The UI displays this state but cannot edit it; change the config and
+  restart the engine. `--check-config` prints the effective window/state.
+
+### Options (S21)
+
+UI-only preferences, persisted outside the repo at
+`%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (never passwords or engine config):
+
+- presets **Trade** (Processors, 30 s), **Analyse** (Workspace Chart, 120 s)
+  and **Debug** (Workspace Debug, 60 s);
+- default tab on launch and default Workspace view;
+- chart window and chart Hold;
+- backtester config/tick paths.
+
+`Save preferences` writes the UI-only file; `Reload`
+reads it back and jumps to the stored tab/view. `Options` also shows the
+engine identity block read-only (namespace, role, PID, build, mode/env,
+account/host, ready/entries, point, stale limit). Temporary UI state
+(`imgui.ini` docking) and preferences are separate mechanisms.
 
 ### Connections
 
@@ -218,17 +277,26 @@ commands in Processors. An observer UI is read-only here as everywhere.
 - **Clear view** clears the UI list only, never the engine ring.
 - If the UI falls behind the 4096-slot ring, the dropped count is surfaced.
 
-### Backtester
+### Backtester (S22, isolated)
 
-UI-P0 removed the in-window RUN button. It used to spawn a second `hft_mvp`
-on the same bridge without capturing the process, so a run could silently
-overwrite the live snapshot. The tab now:
+`RUN ISOLATED BACKTEST` launches `hft_backtest.exe` (must sit next to
+`hft_ui.exe`) as a **separate hidden process**. It is never a second
+`hft_mvp`: the runner does not open the UI bridge, does not touch the live
+snapshot and cannot write the command ring.
 
-- states that the counters shown are the **LIVE engine snapshot**, not a
-  backtest result;
-- keeps RUN disabled and documents the UI-P1 target (isolated bridge +
-  recorded `.ticks` + measured latency/slippage model);
-- points to the CLI: `hft_backtest <config.json> <file.tfx> [file2.tfx ...]`.
+- Inputs: engine config JSON and one or more TFW1 `.tfx` files separated by
+  `;`. Both are validated before spawn; relative paths resolve from the UI
+  working directory and are passed to the child as absolute paths.
+- Working directory `%LOCALAPPDATA%\hft-platform\backtest`; stdout+stderr go
+  to `backtest_last.log` in the UI state directory (read-only captured view
+  in the tab). Reports are produced under
+  `%LOCALAPPDATA%\hft-platform\backtest\state\reports`.
+- Status shows PID, elapsed time, exit code and the last run log; **STOP**
+  terminates only the spawned child. Closing the UI stops it too.
+- Paths are persisted by **Options**, not in engine config.
+- The CLI remains equivalent:
+  `hft_backtest <config.json> <file.tfx> [file2.tfx ...]` (reports then land
+  under the CLI working directory's `state\reports`).
 
 ## Bridge protocol
 
@@ -281,16 +349,28 @@ terminate before rendering — shared memory is untrusted input.
 If the mapping is absent, the UI is in **META OFF** mode: v2 still works, the
 Datafeed/Protection panels are replaced by an explanation, never by zeros.
 
+### v1 schedule (`include/hft/ui_schedule.hpp`) — optional
+
+A third named mapping carries the S20 entry gate without touching frozen v2 or
+meta v1 layouts: `enabled`, `state` (`DISABLED`/`OPEN`/`CLOSED`/
+`NEWS BLACKOUT`/`INVALID`), absolute `next_change_ns`, start/end minutes,
+weekday mask and up to 16 absolute news windows. Same seqlock discipline as
+meta v1. Absence means **schedule diagnostics unavailable**, never "entries
+open"; the engine still enforces its own gate.
+
 ### Namespacing (`HFT_UI_BRIDGE`)
 
 Both engine and UI read `HFT_UI_BRIDGE` at startup. A non-empty value suffixes
-both mappings and the single-controller mutex:
+all three mappings `hft_ui_bridge_v2`, `hft_ui_meta_v1`, `hft_ui_schedule_v1`
+and the single-controller mutex:
 
 ```
 HFT_UI_BRIDGE=replay1
 hft_mvp.exe config\backtest_replay.json   -> hft_ui_bridge_v2_replay1
                                           -> hft_ui_meta_v1_replay1
+                                          -> hft_ui_schedule_v1_replay1
 hft_ui.exe                                -> hft_ui_bridge_v2_replay1
+                                          + hft_ui_schedule_v1_replay1
                                           + mutex hft_ui_control_v1_replay1
 ```
 
@@ -302,7 +382,8 @@ and similar ASCII are expected (the name is appended verbatim).
 ## Thread / latency guarantees
 
 1. The engine runs in its own process. The UI is a pure observer: it reads two
-   shared-memory seqlocks (`UiSnapshot`, `UiMetaBlob`) and an audit ring. No
+   shared-memory seqlocks (`UiSnapshot`, `UiMetaBlob`), the optional schedule
+   seqlock (`UiScheduleBlob`) and an audit ring. No
    locks are shared; the engine never blocks on the UI and a UI crash has zero
    trading impact. Control is one-way through the bounded command ring.
 2. The UI render loop is capped at ~60 fps (vsync + frame gate). It samples
@@ -328,7 +409,7 @@ and similar ASCII are expected (the name is appended verbatim).
   positions/audit populate. The UI must start after the engine; it only
   attaches to an existing mapping.
 - Screenshots: `tools/cap_ui.ps1` (window) and
-  `tools/cap_ui_tab.ps1 -Tab <0..5> -Out <png>` (click nav tab, then capture).
+  `tools/cap_ui_tab.ps1 -Tab <0..6> -Out <png>` (click nav tab, then capture).
 - Isolated metadata check:
   ```
   set HFT_UI_BRIDGE=replay1
@@ -339,12 +420,19 @@ and similar ASCII are expected (the name is appended verbatim).
 - Workspace: select each engine in the rail; Overview must match that engine's
   meta counters, Chart must collect samples within ~1 s and Hold must stop the
   sample count increasing. No flatten button exists in Workspace.
+- Schedule: enable a short window in an isolated namespace; the engine prints
+  `SCHEDULE ...`, the UI Schedule tab shows the same state, next boundary and
+  news windows. `--check-config` reports the effective window. An old engine
+  without the mapping shows `SCHEDULE MAPPING OFF`, never `OPEN`.
+- Backtester: RUN in an isolated namespace; the tab shows a PID, then
+  `completed (exit 0)` and the captured summary. Confirm the live engine's
+  snapshot age keeps advancing and `tasklist` shows no second `hft_mvp`.
 - Single controller: start a second `hft_ui.exe` with the same namespace; it
   must show `OBSERVER`, disable its controls and not advance its command ring.
 - UI-induced engine latency: compare latency metrics with UI open vs closed;
   the bridge is a read-only seqlock + ring write per ~100 ms, no contended lock.
 
-## Known limits (UI-P0 + UI-P1 batch 1)
+## Known limits (UI-P0 + UI-P1/P2)
 
 - The UI attaches to the bridge once at startup. If it is opened before the
   engine, it stays stale until restarted (by design, documented above).
@@ -353,13 +441,24 @@ and similar ASCII are expected (the name is appended verbatim).
   the mapping) — use `HFT_UI_BRIDGE` for the second engine.
 - Engine meta lists at most 8 engines; the v2 snapshot still covers 32 symbol
   slots.
-- A META OFF / v2-only engine has no feed/guard diagnostics and no per-engine flatten.
+- A META OFF / v2-only engine has no feed/guard diagnostics and no per-engine
+  flatten. Pre-S20 engines also show `SCHEDULE MAPPING OFF`; the UI never
+  infers that entries are open.
 - Positions, orders and P&L shown are the engine's book; the broker book is
   ground truth via the EA `AUDIT`/`POS` lines in the engine log.
 - Workspace history is in-memory only (10 Hz, 2048 samples per engine, about
   205 s) and is lost on UI restart. Orders/Log derive from the 512-entry UI
-  audit ring, not from a broker ticket archive. Persisted presets, scheduler,
-  alert rules and the isolated backtester remain UI-P1/P2.
+  audit ring, not from a broker ticket archive.
+- The scheduler is config-file only: there is no UI editing path, no holiday
+  calendar and no automatic DST conversion (all times are UTC). News windows
+  are absolute timestamps, not recurring events.
+- The Backtester runner simulates the config's strategies and writes reports
+  under its own state directory; it is not a tick-by-tick reconstruction of
+  the live session and does not replay encrypted TFWE journals. TwoLeg is not
+  simulated by `hft_backtest`.
+- S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally out of
+  scope for this UI. There is no remote control surface beyond the local
+  shared-memory command ring.
 - `imgui.ini` (next to the exe) persists window/tab and CollapsingHeader state;
   delete it to reset the layout. `DefaultOpen` loses to a stored ini state.
 - Secrets: the UI does not touch secrets beyond the DPAPI store; MT5 passwords

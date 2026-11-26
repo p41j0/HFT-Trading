@@ -58,9 +58,11 @@ hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
 ```
 
 `--check-config` is a preflight: it prints CWD, resolved config/risk paths,
-mode, venues, EA ports and risk limits, then exits **before** any socket or
-thread is opened (never prints passwords). Exit `0` means the file loaded;
-exit `2` means an explicitly supplied `--config` path was missing or empty.
+mode, venues, EA ports, risk limits and the effective UTC entry schedule,
+then exits **before** any socket or thread is opened (never prints passwords).
+Exit `0`
+means the file loaded; exit `2` means an explicitly supplied `--config` path
+was missing/empty or an enabled `schedule_*` block was invalid.
 An explicit bad path is now fatal by design — the engine no longer falls back
 to replay/stub defaults, because that leaves `20003`/`21003` unbound and the
 EA fails with `5272`.
@@ -144,9 +146,26 @@ un_supervisor.ps1 ^
   twoleg hedge it closes both legs of that symbol (never one leg). A targeted
   flatten for an engine that no longer exists = no-op + audit line (never
   widens into an all-engine flatten).
-- **Workspace** (UI-P1) — per-processor read-only analysis: FAST/SLOW
+- **Workspace** (UI-P1/P2) — per-processor read-only analysis: FAST/SLOW
   comparator, 10 Hz price/gap chart (Hold/Reset), audit-derived Orders/Log, raw
-  Debug. No order, pause or flatten control lives there.
+  Debug, and the UTC **Schedule** view. No order, pause or flatten control
+  lives there.
+- **Schedule** — `CLOSED` / `NEWS BLACKOUT` blocks new entries only; exits
+  (TP/SL, holding-time, reaper, watchdog) continue. The view shows the UTC
+  window, weekday mask, next boundary and news windows. It cannot edit them:
+  change `schedule_*` in config and restart. `SCHEDULE MAPPING OFF` means the
+  engine build predates the gate (or the mapping is absent); it does **not**
+  mean entries are open.
+- **Backtester** — `RUN ISOLATED BACKTEST` spawns `hft_backtest.exe` (separate
+  hidden process, no UI bridge, no second `hft_mvp`) with stdout/stderr captured
+  to `%LOCALAPPDATA%\hft-platform\backtest_last.log`. Inputs: config + one or
+  more `.tfx` separated by `;`. The child's CWD is
+  `%LOCALAPPDATA%\hft-platform\backtest` (reports in `state\reports\`). STOP
+  kills only that child.
+- **Options** — UI presets Trade/Analyse/Debug, default start tab, Workspace
+  view, chart window/hold, and backtester paths. Stored in
+  `%LOCALAPPDATA%\hft-platform\ui_prefs.ini`; never contains passwords or
+  engine config. Presets do not change engine behaviour.
 - Watch the audit kinds: `OPEN`, `MIRROR`, `FILL`, `CLOSE`, `PAIR`,
   `REVERT` (orphan protection), `HOLD` (leg MaxTP/SL armed), `SKIP`
   (max position/cooldown), `REJECT` (risk/venue).
@@ -196,6 +215,9 @@ Log lines and actions:
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
 | `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
 | `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
+| audit `schedule CLOSED` / `NEWS BLACKOUT` | S20 entry gate is working: new entries are blocked, exits continue. Check `schedule_*` and UTC; not an incident unless the window is wrong |
+| UI `SCHEDULE MAPPING OFF` | engine build predates the S20 diagnostics mapping, or no engine is attached. It does not mean entries are open; check the engine log/`--check-config` |
+| Backtester exits non-zero | captured output in the tab and `%LOCALAPPDATA%\hft-platform\backtest_last.log`; validate config/`.tfx` paths (TFW1) |
 | AUDIT count != engine book | run recovery: restart the engine (journal + AUDIT reconcile) |
 
 ## 8. Metrics & logs
