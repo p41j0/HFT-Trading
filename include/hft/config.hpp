@@ -184,8 +184,11 @@ struct AppConfig {
     int         algo_min_qty_micro = 2; // only slice when qty >= this
 };
 
-AppConfig load_app_config(const std::string& path);
-RiskLimits load_risk_limits(const std::string& path);
+// loaded (optional, may be null) is set true only when the file was
+// read and non-empty. Callers given an explicit path can use it to fail fast
+// instead of silently trading on defaults.
+AppConfig load_app_config(const std::string& path, bool* loaded = nullptr);
+RiskLimits load_risk_limits(const std::string& path, bool* loaded = nullptr);
 
 // Per-symbol overrides: config keys of the form "<SYMBOL>.<field>" (e.g.
 // "GBPUSD.min_gap_points": 40, "USDJPY.strategy": "meanrev") override the

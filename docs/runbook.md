@@ -53,8 +53,29 @@ cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****
 set EA_AUTH_TOKEN=****        rem optional; must match EA input InpAuthToken
 set METRICS_TOKEN=****        rem optional
-hft_mvp.exe ..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
 ```
+
+`--check-config` is a preflight: it prints CWD, resolved config/risk paths,
+mode, venues, EA ports and risk limits, then exits **before** any socket or
+thread is opened (never prints passwords). Exit `0` means the file loaded;
+exit `2` means an explicitly supplied `--config` path was missing or empty.
+An explicit bad path is now fatal by design — the engine no longer falls back
+to replay/stub defaults, because that leaves `20003`/`21003` unbound and the
+EA fails with `5272`.
+
+Relative paths resolve against the **CWD**, not the exe:
+
+| CWD | `--config` |
+|---|---|
+| repo root | `config\oneleg_xauusd.json` |
+| `build` | `..\config\oneleg_xauusd.json` |
+| `build\Release` | `..\..\config\oneleg_xauusd.json` |
+| `build_release\Release` | `..\..\config\oneleg_xauusd.json` |
+
+Running from `build\Release` with `..\config` looks for
+`build\config\oneleg_xauusd.json`, which does not exist.
 
 3. Start the UI AFTER the engine (it attaches to existing shared memory):
 
@@ -166,7 +187,7 @@ Log lines and actions:
 |---|---|
 | `metrics:` curl 401 | `METRICS_TOKEN` set; send `Authorization: Bearer <token>` |
 | `EA AUTH FAILED - disconnecting` | EA `InpAuthToken` != engine `EA_AUTH_TOKEN`; fix and re-attach |
-| `connect 127.0.0.1:21003 failed (err 5272)` | engine not listening / wrong port; start engine or fix `InpPort` |
+| `connect 127.0.0.1:21003 failed (err 5272)` | no listener. Check the engine log first: `FATAL config: explicit path missing` or `config: … missing or empty — using defaults` means `--config` pointed at a non-existent file from this CWD (run `--check-config`, see §3 table). Then `netstat -ano \| findstr ":20003 :21003"`, ensure one engine, and that EA `InpPort` matches `ea_port`/`slow_tcp_port` |
 | err 4014 in EA log | `127.0.0.1` not whitelisted in the terminal |
 | `STALE venue data — entries gated` | a required venue has no ticks within `stale_limit_sec`; check feeder/EAs |
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |

@@ -94,13 +94,15 @@ std::string lookup_str(const std::string& cfg_text, const std::string& key,
     return get_str(cfg_text, key, def);
 }
 
-AppConfig load_app_config(const std::string& path) {
+AppConfig load_app_config(const std::string& path, bool* loaded) {
     AppConfig cfg; // defaults
+    if (loaded != nullptr) *loaded = false;
     const std::string s = slurp(path);
     if (s.empty()) {
         std::printf("config: %s missing or empty — using defaults\n", path.c_str());
         return cfg;
     }
+    if (loaded != nullptr) *loaded = true;
     cfg.raw = s; // kept for per-symbol override lookups
 
     cfg.mode              = get_str(s, "mode", cfg.mode);
@@ -238,13 +240,15 @@ AppConfig load_app_config(const std::string& path) {
     return cfg;
 }
 
-RiskLimits load_risk_limits(const std::string& path) {
+RiskLimits load_risk_limits(const std::string& path, bool* loaded) {
     RiskLimits lim; // defaults
+    if (loaded != nullptr) *loaded = false;
     const std::string s = slurp(path);
     if (s.empty()) {
         std::printf("config: %s missing or empty — using defaults\n", path.c_str());
         return lim;
     }
+    if (loaded != nullptr) *loaded = true;
 
     lim.max_daily_loss      = get_num(s, "max_daily_loss", lim.max_daily_loss);
     lim.max_position_micro  = static_cast<Lots>(std::llround(

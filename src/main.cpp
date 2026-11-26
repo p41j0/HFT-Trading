@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -168,7 +169,7 @@ private:
 
 int main(int argc, char** argv) {
     // Parse command-line arguments for config path (supports --config=<path> or --config <path>)
-    auto parse_config_arg = [](int argc, char** argv) -> std::string {
+    auto parse_config_arg = [](int argc, char** argv) -> std::optional<std::string> {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             // Support --config=<path>
@@ -177,15 +178,16 @@ int main(int argc, char** argv) {
                 return arg.substr(prefix.length());
             }
             // Support --config <path>
-            if (arg == "--config" && i + 1 < argc) {
-                return argv[++i];
+            if (arg == "--config") {
+                if (i + 1 < argc) return std::string(argv[++i]);
+                return std::string{}; // flag present but value missing
             }
-            // Direct path (legacy behavior)
+            // Direct path (positional)
             if (arg.find("--") != 0) {
                 return arg;
             }
         }
-        return {}; // not found
+        return std::nullopt; // not found
     };
 
     // Resolve config path: prefer user override, then locate "config" relative to exe,
@@ -214,21 +216,54 @@ int main(int argc, char** argv) {
         return "config";
     };
 
-    std::string cfg_path = parse_config_arg(argc, argv);
-    if (cfg_path.empty()) {
-        cfg_path = find_config_dir() + "/mvp_config.json";
+    const std::optional<std::string> cfg_arg = parse_config_arg(argc, argv);
+    const bool cfg_explicit = cfg_arg.has_value();
+    if (cfg_explicit && cfg_arg->empty()) {
+        std::printf("error: --config requires a path\n");
+        return 2;
     }
+    const std::string cwd = []() -> std::string {
+        std::error_code ec;
+        const auto p = std::filesystem::current_path(ec);
+        return ec ? std::string(".") : p.string();
+    }();
+    bool check_config = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--check-config") == 0) check_config = true;
+    }
+
+    std::string cfg_path = cfg_explicit ? *cfg_arg
+                                        : find_config_dir() + "/mvp_config.json";
     std::string cfg_dir  = [&]() {
         const auto slash = cfg_path.find_last_of("/\\");
-        return slash == std::string::npos ? "config" : cfg_path.substr(0, slash);
+        return slash == std::string::npos ? std::string("config")
+                                          : cfg_path.substr(0, slash);
     }();
-    {
-        const auto slash = cfg_path.find_last_of("/\\");
-        if (slash != std::string::npos) cfg_dir = cfg_path.substr(0, slash);
-    }
     const std::string risk_path = cfg_dir + "/risk_limits.json";
-    AppConfig         cfg       = load_app_config(cfg_path);
-    const RiskLimits  limits    = load_risk_limits(risk_path);
+
+    bool cfg_loaded  = false;
+    bool risk_loaded = false;
+    AppConfig         cfg    = load_app_config(cfg_path, &cfg_loaded);
+    const RiskLimits  limits = load_risk_limits(risk_path, &risk_loaded);
+
+    if (cfg_explicit && !cfg_loaded) {
+        std::error_code ec;
+        const auto abs_path = std::filesystem::absolute(cfg_path, ec);
+        std::printf("FATAL config: explicit path missing or empty: %s\n",
+                    ec ? cfg_path.c_str() : abs_path.string().c_str());
+        std::printf("       cwd : %s\n", cwd.c_str());
+        std::printf("       note: relative paths resolve from the current "
+                    "directory, not the exe location\n");
+        const std::string fname =
+            std::filesystem::path(cfg_path).filename().string();
+        for (const char* rel : {"../../config/", "../config/", "config/"}) {
+            const std::string cand = std::string(rel) + fname;
+            std::error_code ce;
+            if (std::filesystem::exists(cand, ce))
+                std::printf("       did you mean: %s\n", cand.c_str());
+        }
+        return 2;
+    }
 
     // Connections window overrides (desktop UI -> engine). Passwords arrive
     // DPAPI-decrypted from %LOCALAPPDATA%\hft-platform\connections.json —
@@ -276,7 +311,83 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // --check-config: print the effective setup and exit before any socket,
+    // thread or journal is opened. Never prints passwords.
+    if (check_config) {
+        std::printf("check-config: %s\n",
+                    cfg_loaded ? "OK (config file loaded)" : "FAIL (defaults)");
+        std::printf("  cwd        : %s\n", cwd.c_str());
+        std::printf("  config     : %s\n", cfg_path.c_str());
+        std::printf("  risk       : %s%s\n", risk_path.c_str(),
+                    risk_loaded ? "" : " (missing: risk defaults)");
+        std::printf("  mode       : %s\n", cfg.mode.c_str());
+        std::printf("  order venue: %s (%s)\n", cfg.order_venue.c_str(),
+                    cfg.cfix_password.empty() ? "no password" : "password present");
+        std::printf("  symbols    : %s | point=%.5f lot=%.2f\n",
+                    cfg.symbols.c_str(), cfg.point, cfg.lot);
+        std::printf("  fast       : venue=%u %s replay=%s udp=%u group=%s dpdk=%d\n",
+                    static_cast<unsigned>(cfg.fast_venue_id),
+                    cfg.fast_venue_name.c_str(), cfg.fast_replay_path.c_str(),
+                    static_cast<unsigned>(cfg.fast_udp_port),
+                    cfg.fast_udp_group.c_str(), cfg.dpdk_port);
+        std::printf("  slow       : venue=%u %s udp=%u tcp=%u | ea A=%u "
+                    "B(tcp=%u ea=%u)\n",
+                    static_cast<unsigned>(cfg.slow_venue_id),
+                    cfg.slow_venue_name.c_str(),
+                    static_cast<unsigned>(cfg.slow_udp_port),
+                    static_cast<unsigned>(cfg.slow_tcp_port),
+                    static_cast<unsigned>(cfg.ea_port),
+                    static_cast<unsigned>(cfg.legb_tcp_port),
+                    static_cast<unsigned>(cfg.ea_port_b));
+        std::printf("  cfix       : host=%s quote=%u trade=%u sender=%s target=%s "
+                    "user=%s symbol=%s chunk=%d discover=%s\n",
+                    cfg.cfix_host.c_str(),
+                    static_cast<unsigned>(cfg.cfix_quote_port),
+                    static_cast<unsigned>(cfg.cfix_trade_port),
+                    cfg.cfix_sender_comp_id.c_str(),
+                    cfg.cfix_target_comp_id.c_str(), cfg.cfix_username.c_str(),
+                    cfg.cfix_symbol.c_str(), cfg.cfix_chunk,
+                    cfg.cfix_discover ? "yes" : "no");
+        std::printf("  strategy   : %s stale=%.1fs signal_mode=%d "
+                    "commission=%.2f runtime=%ds cooldown=%ds microprice=%s "
+                    "algo=%s\n",
+                    cfg.strategy.c_str(), cfg.stale_limit_sec, cfg.signal_mode,
+                    cfg.commission_points, cfg.max_runtime_sec,
+                    cfg.startup_cooldown_sec,
+                    cfg.use_microprice ? "yes" : "no",
+                    cfg.algo_execution.empty() ? "off" : cfg.algo_execution.c_str());
+        std::printf("  entry      : type=%s offset=%.2f | exec_guard=%s "
+                    "(%dms %d/%d) slip_guard=%s (%.1fpts %d/%d)\n",
+                    cfg.entry_order_type.c_str(), cfg.entry_limit_offset_points,
+                    cfg.exec_guard_enabled ? "on" : "off",
+                    cfg.exec_guard_threshold_ms, cfg.exec_guard_max_total,
+                    cfg.exec_guard_max_consecutive,
+                    cfg.slip_guard_enabled ? "on" : "off",
+                    cfg.slip_guard_points, cfg.slip_guard_max_total,
+                    cfg.slip_guard_max_consecutive);
+        std::printf("  hold       : min=%.0fs rand=%.0f..%.0fs clock=%.0fms\n",
+                    cfg.min_hold_sec, cfg.random_close_from_sec,
+                    cfg.random_close_to_sec, cfg.max_clock_offset_ms);
+        std::printf("  risk       : daily=%.2f pos_micro=%lld orders/h=%d "
+                    "spacing=%ds open=%d spread=%.1f\n",
+                    limits.max_daily_loss,
+                    static_cast<long long>(limits.max_position_micro),
+                    limits.max_orders_per_hour,
+                    limits.min_order_spacing_sec,
+                    limits.max_open_positions, limits.max_spread_points);
+        std::printf("  ports      : metrics=%u extra_feed=%s extra_ea=%s "
+                    "fanout=%s\n",
+                    static_cast<unsigned>(cfg.metrics_port),
+                    cfg.extra_feed_ports.c_str(), cfg.extra_ea_ports.c_str(),
+                    cfg.fanout_ea_ports.c_str());
+        std::printf("  next       : if fast/slow ports and symbols match the EAs, "
+                    "start without --check-config\n");
+        return cfg_loaded ? 0 : 2;
+    }
+
     setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("config: %s%s (cwd %s)\n", cfg_path.c_str(),
+                cfg_loaded ? "" : " [DEFAULTS]", cwd.c_str());
     std::printf(
         "hft_mvp | mode=%s symbols=%zu fast=%u slow=%u min_gap=%.1f lot=%.2f\n",
         cfg.mode.c_str(), symbol_names.size(),

@@ -29,6 +29,23 @@ Live-verified on demo accounts (2026-11-21..23):
 
 Tests: **38 core suites (306 checks) + roadmap recovery suite** pass.
 
+## Run (Windows)
+
+`--config` is resolved against the current directory. Preflight from the
+directory you will actually launch in; an explicitly supplied missing file is
+fatal (exit `2`) instead of silently falling back to replay defaults:
+
+```bat
+cd /d C:\workspace\hft-platform\build_release\Release
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json
+```
+
+From `build` use `..\config\...`; from `build\Release` or
+`build_release\Release` use `..\..\config\...`. If the path is wrong the engine
+opens no `20003`/`21003` listeners and the MT5 EAs log `err=5272`.
+See [`docs/runbook.md`](docs/runbook.md) §3/§7.
+
 ## Architecture & docs
 
 - `docs/architecture.md` — process model, data flow, bridge protocol,

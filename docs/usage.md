@@ -188,8 +188,24 @@ cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****
 set EA_AUTH_TOKEN=****            rem opsional; samakan dengan InpAuthToken
 set METRICS_TOKEN=****           rem opsional
-hft_mvp.exe ..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
 ```
+
+`--check-config` mencetak path config yang benar-benar dipakai, CWD, mode,
+venue, port EA (`20003`/`21003`), simbol, risk limit, lalu keluar tanpa membuka
+socket/thread. Jalankan dulu dari direktori yang sama dengan launch; bila ia
+mencetak `FATAL config`, engine akan keluar dengan kode `2` dan tidak ada
+listener — EA akan gagal dengan `5272`.
+
+Path relatif dihitung dari **CWD**, bukan dari letak exe:
+
+| CWD | argumen |
+|---|---|
+| repo root `C:\workspace\hft-platform` | `--config=config\oneleg_xauusd.json` |
+| `build` | `--config=..\config\oneleg_xauusd.json` |
+| `build\Release` | `--config=..\..\config\oneleg_xauusd.json` |
+| `build_release\Release` | `--config=..\..\config\oneleg_xauusd.json` |
 
 lalu (setelah engine hidup):
 
@@ -417,7 +433,7 @@ dengan corpus `fuzz/corpus/`.
 | `ENGINE STALE` di UI | UI dijalankan sebelum engine, atau engine mati; restart UI (engine tetap jalan) |
 | `LEGACY ENGINE` di UI | engine lama tanpa mapping `hft_ui_meta_v1`; v2 tetap jalan. Relaunch `hft_mvp` dari build baru (UI tidak perlu restart bila engine hidup lagi dengan nama mapping sama) |
 | EA log `err 4014` | `127.0.0.1` belum di whitelist terminal |
-| EA `5272` | engine tidak listen di port itu / proses lain memegang port; cek `netstat -ano` |
+| EA `5272` | tidak ada listener di `20003`/`21003`. Cek log engine untuk `FATAL config` atau `config: … missing or empty — using defaults` (path `--config` salah untuk CWD ini), jalankan `--check-config`, lalu `netstat -ano \| findstr ":20003 :21003"`; pastikan hanya satu engine yang berjalan |
 | `EA AUTH FAILED - disconnecting` | `InpAuthToken` EA ≠ env `EA_AUTH_TOKEN` engine |
 | `unauthenticated traffic dropped` | EA tidak mengisi `InpAuthToken`; isi lalu re-attach |
 | `STALE venue data` | salah satu feeder belum tick dalam `stale_limit_sec`; cek EA feeder & simbol chart |
