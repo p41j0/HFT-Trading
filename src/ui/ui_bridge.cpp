@@ -62,6 +62,9 @@ UiPublisher::UiPublisher(const char* ns) {
                                                   kCmdHdrOffset);
     cmd_ring_ = reinterpret_cast<UiCommand*>(static_cast<char*>(base) +
                                              kCmdHdrOffset + sizeof(UiCommandHeader));
+    // Commands are instantaneous control. A restarted engine must not replay
+    // a flatten/pause that was addressed to the previous engine generation.
+    cmd_read_idx_ = cmd_hdr_->cmd_write_idx;
 }
 
 UiPublisher::~UiPublisher() {
@@ -105,8 +108,14 @@ UiControls::UiControls(const char* ns) {
     mapping_ = map;
     base_ = base;
     hdr_ = static_cast<UiBridgeHeader*>(base);
-    if (hdr_->magic != kUiBridgeMagic) { mapping_ = nullptr; base_ = nullptr;
-                                         hdr_ = nullptr; return; }
+    if (hdr_->magic != kUiBridgeMagic) {
+        UnmapViewOfFile(base);
+        CloseHandle(map);
+        mapping_ = nullptr;
+        base_ = nullptr;
+        hdr_ = nullptr;
+        return;
+    }
     cmd_hdr_ = reinterpret_cast<UiCommandHeader*>(static_cast<char*>(base) +
                                                   kCmdHdrOffset);
     cmd_ring_ = reinterpret_cast<UiCommand*>(static_cast<char*>(base) +
@@ -144,8 +153,14 @@ UiReader::UiReader(const char* ns) {
     mapping_ = map;
     base_ = base;
     hdr_ = static_cast<UiBridgeHeader*>(base);
-    if (hdr_->magic != kUiBridgeMagic) { mapping_ = nullptr; base_ = nullptr;
-                                         hdr_ = nullptr; return; }
+    if (hdr_->magic != kUiBridgeMagic) {
+        UnmapViewOfFile(base);
+        CloseHandle(map);
+        mapping_ = nullptr;
+        base_ = nullptr;
+        hdr_ = nullptr;
+        return;
+    }
     snap_ = reinterpret_cast<UiSnapshot*>(static_cast<char*>(base) +
                                           sizeof(UiBridgeHeader));
     audit_ = reinterpret_cast<UiAuditEvent*>(static_cast<char*>(base) +

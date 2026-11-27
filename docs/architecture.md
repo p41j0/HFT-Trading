@@ -23,8 +23,9 @@ the process model, data flow, protocols and the recovery/security design.
 - The engine is a single process; one feed thread polls sources into an SPSC
   `TickBuffer`, the main loop drains ticks and runs strategy/risk/execution.
 - `hft_ui` attaches to the named shared memory created by the engine
-  (`hft_ui_bridge_v2`). It must start AFTER the engine; it never blocks the
-  engine and a UI crash has zero trading impact.
+  (`hft_ui_bridge_v2`). It may start before the engine: readers retry every
+  500 ms and attach when the mapping appears. It never blocks the engine and a
+  UI crash has zero trading impact.
 - MT5 terminals host the MQL5 EAs; the engine listens on loopback ports only.
 - Metrics HTTP server runs in its own thread (loopback bind).
 
@@ -157,8 +158,10 @@ One fixed shared-memory allocation, three zones:
 
 - Secrets never in repo configs: env vars only (`CFIXAPI_PASSWORD`,
   `HFTFEED_PASSWORD`, `CTRADER_*`, `EA_AUTH_TOKEN`, `METRICS_TOKEN`) or the
-  DPAPI-encrypted Connections store outside the repo
-  (`%LOCALAPPDATA%\hft-platform\connections.json`).
+  DPAPI-encrypted named profiles outside the repo
+  (`%LOCALAPPDATA%\hft-platform\profiles\{mt5,ctrade}\<name>.json`). The
+  legacy `connections.json` store is still read. Engine argv carries profile
+  names, never passwords.
 - EA listener binds `127.0.0.1`; optional `EA_AUTH_TOKEN` — the EA sends
   `AUTH|token` after connect, the engine drops unauthenticated traffic.
 - Metrics binds `127.0.0.1`; optional `Authorization: Bearer` token.
@@ -177,7 +180,9 @@ state/orders.journal      S/R order lifecycle journal (supervisor/forensics)
 state/heartbeat           engine liveness (ts_ns, uptime_ns), 1 s cadence
 ticks/TFW1.tfx            binary tick archive (optional)
 logs/*.log                engine/UI console captures (operator-managed)
-%LOCALAPPDATA%\hft-platform\connections.json   DPAPI connection profiles
+%LOCALAPPDATA%\hft-platform\profiles\*\*.json   named DPAPI profiles
+%LOCALAPPDATA%\hft-platform\connections.json      legacy DPAPI store (still read)
+%LOCALAPPDATA%\hft-platform\engine_ui_last.log   UI-spawned engine stdout/stderr
 ```
 
 Back up `state/positions.journal` before manual interventions; it is the

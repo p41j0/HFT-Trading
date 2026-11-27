@@ -93,6 +93,7 @@ add_library(hft_core
     src/ui/ui_schedule.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
+    src/ui/connection_profiles.cpp
 )
 target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hft_core PUBLIC mbedtls_vendored)
@@ -118,8 +119,9 @@ if(WIN32)
     )
     target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends
         ${IMGUI_DIR}/misc/cpp)
-    add_executable(hft_ui WIN32 apps/ui/main_ui.cpp)
-    target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(hft_ui WIN32 apps/ui/main_ui.cpp apps/ui/connections_ui.cpp)
+    target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/apps/ui)
     target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi)
     # The UI loads bundled fonts relative to its working directory.
     add_custom_command(TARGET hft_ui POST_BUILD

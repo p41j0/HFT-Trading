@@ -21,11 +21,16 @@
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
 #include "hft/trading_schedule.hpp"
+#include "hft/connection_profiles.hpp"
+#include "hft/ui_bridge.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -1406,6 +1411,117 @@ int main() {
             "2026-11-25T10:30:00Z/2026-11-25T09:30:00Z");
         CHECK(!bad.valid);
     }
+
+    // 40. Named connection profiles: portable names, DPAPI at rest, delete.
+    {
+        std::string name_error;
+        CHECK(profile_name_valid("MT5 Demo A", &name_error));
+        CHECK(profile_name_valid("cTrade-1", &name_error));
+        CHECK(!profile_name_valid("", &name_error));
+        CHECK(!profile_name_valid("..", &name_error));
+        CHECK(!profile_name_valid("a/b", &name_error));
+        CHECK(!profile_name_valid("CON", &name_error));
+        CHECK(!profile_name_valid("COM1", &name_error));
+        CHECK(!profile_name_valid(" trailing", &name_error));
+        CHECK(!profile_name_valid("dot.", &name_error));
+
+#ifdef _WIN32
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() /
+            ("hft_profile_test_" + std::to_string(
+                 static_cast<unsigned long long>(now_ns())));
+        ProfileStore store(root.string());
+        CHECK(store.available());
+
+        Mt5Profile mt5;
+        mt5.name = "MT5 Demo A";
+        mt5.feeder_port = 20003;
+        mt5.executor_port = 21003;
+        mt5.login = "105762";
+        const std::string mt5_secret = "p" + std::to_string(now_ns());
+        mt5.password = mt5_secret;
+        mt5.server = "TradeQuo-Demo";
+        std::string error;
+        CHECK(store.save_mt5(mt5, &error));
+
+        Mt5Profile loaded;
+        CHECK(store.load_mt5("MT5 Demo A", loaded, &error));
+        CHECK(loaded.login == "105762");
+        CHECK(loaded.password == mt5_secret);
+        CHECK(loaded.feeder_port == 20003);
+        CHECK(loaded.executor_port == 21003);
+
+        std::vector<Mt5Profile> mt5_list = store.mt5_profiles(&error);
+        CHECK(mt5_list.size() == 1);
+        CHECK(mt5_list.size() == 1 && mt5_list[0].name == "MT5 Demo A");
+
+        std::ifstream raw_file(root / "mt5" / "MT5 Demo A.json",
+                               std::ios::binary);
+        const std::string raw((std::istreambuf_iterator<char>(raw_file)),
+                              std::istreambuf_iterator<char>());
+        raw_file.close();
+        CHECK(raw.find("DPAPI|") != std::string::npos);
+        CHECK(raw.find(mt5_secret) == std::string::npos);
+
+        CTradeProfile ctrade;
+        ctrade.name = "ICM Demo";
+        ctrade.host = "demo.cfixapi.com";
+        ctrade.port = 5201;
+        const std::string ctrade_secret = "q" + std::to_string(now_ns());
+        ctrade.password = ctrade_secret;
+        ctrade.sender_comp_id = "demo.icmarkets.10139618";
+        ctrade.target_comp_id = "cServer";
+        ctrade.sender_sub_id = "QUOTE";
+        CHECK(store.save_ctrade(ctrade, &error));
+
+        CTradeProfile ctrade_loaded;
+        CHECK(store.load_ctrade("ICM Demo", ctrade_loaded, &error));
+        CHECK(ctrade_loaded.host == "demo.cfixapi.com");
+        CHECK(ctrade_loaded.password == ctrade_secret);
+        CHECK(ctrade_loaded.sender_sub_id == "QUOTE");
+        const std::vector<CTradeProfile> ctrade_list =
+            store.ctrade_profiles(&error);
+        CHECK(ctrade_list.size() == 1);
+        CHECK(store.delete_mt5("MT5 Demo A", &error));
+        CHECK(store.delete_ctrade("ICM Demo", &error));
+        CHECK(store.ctrade_profiles(&error).empty());
+
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(root, cleanup_error);
+#endif
+    }
+
+#ifdef _WIN32
+    // 41. Restarted engine: the UI may still hold the mapping open. A new
+    // engine generation must skip commands addressed to the previous one.
+    {
+        const char* ns = "profile_restart_test";
+        int seen = 0;
+        std::unique_ptr<UiPublisher> first =
+            std::make_unique<UiPublisher>(ns);
+        UiControls ui(ns);
+        CHECK(ui.valid());
+        ui.push_command(UiCmdFlattenAll);
+        first->drain_commands([&](const UiCommand& c) {
+            if (c.kind == UiCmdFlattenAll) ++seen;
+        });
+        CHECK(seen == 1);
+        first.reset();
+
+        UiPublisher second(ns);
+        seen = 0;
+        second.drain_commands([&](const UiCommand& c) {
+            if (c.kind == UiCmdFlattenAll) ++seen;
+        });
+        CHECK(seen == 0);
+
+        ui.push_command(UiCmdPauseEntries);
+        second.drain_commands([&](const UiCommand& c) {
+            if (c.kind == UiCmdPauseEntries) ++seen;
+        });
+        CHECK(seen == 1);
+    }
+#endif
 
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");

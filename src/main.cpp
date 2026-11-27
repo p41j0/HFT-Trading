@@ -60,6 +60,7 @@
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
 #include "hft/connections.hpp"
+#include "hft/connection_profiles.hpp"
 
 using namespace hft;
 
@@ -223,6 +224,22 @@ int main(int argc, char** argv) {
         std::printf("error: --config requires a path\n");
         return 2;
     }
+    const auto option_value =
+        [&](const char* name) -> std::optional<std::string> {
+        const std::string prefix = std::string(name) + "=";
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg(argv[i]);
+            if (arg.rfind(prefix, 0) == 0) return arg.substr(prefix.size());
+        }
+        return std::nullopt;
+    };
+    const std::optional<std::string> mt5_a_arg =
+        option_value("--mt5-profile-a");
+    const std::optional<std::string> mt5_b_arg =
+        option_value("--mt5-profile-b");
+    std::optional<std::string> mt5_leg_arg = option_value("--mt5-profile");
+    const std::optional<std::string> ctrade_arg =
+        option_value("--ctrade-profile");
     const std::string cwd = []() -> std::string {
         std::error_code ec;
         const auto p = std::filesystem::current_path(ec);
@@ -306,6 +323,97 @@ int main(int argc, char** argv) {
     // cFIX password resolution: DPAPI store first, env fallback. Fail loudly
     // at startup — an empty password makes cServer drop the session instantly →
     // CLOSE_WAIT with no quotes and easy-to-miss silence.
+    //
+    // Named profiles (Connections -> Start) take precedence over the legacy
+    // single-profile store. Passwords are decrypted by ProfileStore, so argv
+    // never contains a secret.
+    ProfileStore profile_store;
+    Mt5Profile   mt5_a_profile{};
+    Mt5Profile   mt5_b_profile{};
+    CTradeProfile ctrade_profile{};
+    bool         mt5_a_loaded = false;
+    bool         mt5_b_loaded = false;
+    bool         ctrade_loaded = false;
+
+    if (mt5_a_arg && mt5_leg_arg) {
+        std::printf("FATAL profile: use either --mt5-profile or "
+                    "--mt5-profile-a, not both\n");
+        return 2;
+    }
+    const std::optional<std::string> mt5_a_selected =
+        mt5_a_arg ? mt5_a_arg : mt5_leg_arg;
+
+    if (mt5_a_selected) {
+        if (mt5_a_selected->empty()) {
+            std::printf("FATAL profile: --mt5-profile requires a name\n");
+            return 2;
+        }
+        std::string error;
+        if (!profile_store.load_mt5(*mt5_a_selected, mt5_a_profile, &error)) {
+            std::printf("FATAL profile A: %s\n", error.c_str());
+            return 2;
+        }
+        cfg.slow_tcp_port = mt5_a_profile.feeder_port;
+        cfg.ea_port       = mt5_a_profile.executor_port;
+        mt5_a_loaded      = true;
+    }
+    if (mt5_b_arg) {
+        if (mt5_b_arg->empty()) {
+            std::printf("FATAL profile: --mt5-profile-b requires a name\n");
+            return 2;
+        }
+        std::string error;
+        if (!profile_store.load_mt5(*mt5_b_arg, mt5_b_profile, &error)) {
+            std::printf("FATAL profile B: %s\n", error.c_str());
+            return 2;
+        }
+        cfg.legb_tcp_port = mt5_b_profile.feeder_port;
+        cfg.ea_port_b    = mt5_b_profile.executor_port;
+        mt5_b_loaded     = true;
+    }
+    if (ctrade_arg) {
+        if (ctrade_arg->empty()) {
+            std::printf("FATAL profile: --ctrade-profile requires a name\n");
+            return 2;
+        }
+        std::string error;
+        if (!profile_store.load_ctrade(*ctrade_arg, ctrade_profile, &error)) {
+            std::printf("FATAL profile cTrade: %s\n", error.c_str());
+            return 2;
+        }
+        cfg.cfix_host          = ctrade_profile.host;
+        cfg.cfix_quote_port    = ctrade_profile.port;
+        cfg.cfix_sender_comp_id = ctrade_profile.sender_comp_id;
+        cfg.cfix_target_comp_id = ctrade_profile.target_comp_id;
+        cfg.cfix_sender_sub_id  = ctrade_profile.sender_sub_id;
+        cfg.cfix_password       = ctrade_profile.password;
+        ctrade_loaded           = true;
+    }
+
+    if (!check_config) {
+        if (mt5_a_loaded)
+            std::printf("PROFILE mt5 A '%s': feeder=%u executor=%u\n",
+                        mt5_a_profile.name.c_str(),
+                        static_cast<unsigned>(mt5_a_profile.feeder_port),
+                        static_cast<unsigned>(mt5_a_profile.executor_port));
+        if (mt5_b_loaded)
+            std::printf("PROFILE mt5 B '%s': feeder=%u executor=%u\n",
+                        mt5_b_profile.name.c_str(),
+                        static_cast<unsigned>(mt5_b_profile.feeder_port),
+                        static_cast<unsigned>(mt5_b_profile.executor_port));
+        if (ctrade_loaded)
+            std::printf("PROFILE cTrade '%s': host=%s port=%u sender=%s "
+                        "target=%s sub=%s password=%s\n",
+                        ctrade_profile.name.c_str(),
+                        ctrade_profile.host.c_str(),
+                        static_cast<unsigned>(ctrade_profile.port),
+                        ctrade_profile.sender_comp_id.c_str(),
+                        ctrade_profile.target_comp_id.c_str(),
+                        ctrade_profile.sender_sub_id.c_str(),
+                        ctrade_profile.password.empty() ? "missing"
+                                                          : "present");
+    }
+
     if (cfg.cfix_password.empty()) {
         if (const char* pw = std::getenv("CFIXAPI_PASSWORD")) cfg.cfix_password = pw;
     }
@@ -352,14 +460,36 @@ int main(int argc, char** argv) {
                     static_cast<unsigned>(cfg.legb_tcp_port),
                     static_cast<unsigned>(cfg.ea_port_b));
         std::printf("  cfix       : host=%s quote=%u trade=%u sender=%s target=%s "
-                    "user=%s symbol=%s chunk=%d discover=%s\n",
+                    "user=%s sub=%s symbol=%s chunk=%d discover=%s\n",
                     cfg.cfix_host.c_str(),
                     static_cast<unsigned>(cfg.cfix_quote_port),
                     static_cast<unsigned>(cfg.cfix_trade_port),
                     cfg.cfix_sender_comp_id.c_str(),
                     cfg.cfix_target_comp_id.c_str(), cfg.cfix_username.c_str(),
+                    cfg.cfix_sender_sub_id.c_str(),
                     cfg.cfix_symbol.c_str(), cfg.cfix_chunk,
                     cfg.cfix_discover ? "yes" : "no");
+        if (mt5_a_loaded)
+            std::printf("  profile A  : mt5=%s feeder=%u executor=%u\n",
+                        mt5_a_profile.name.c_str(),
+                        static_cast<unsigned>(mt5_a_profile.feeder_port),
+                        static_cast<unsigned>(mt5_a_profile.executor_port));
+        if (mt5_b_loaded)
+            std::printf("  profile B  : mt5=%s feeder=%u executor=%u\n",
+                        mt5_b_profile.name.c_str(),
+                        static_cast<unsigned>(mt5_b_profile.feeder_port),
+                        static_cast<unsigned>(mt5_b_profile.executor_port));
+        if (ctrade_loaded)
+            std::printf("  profile FIX: ctrade=%s host=%s port=%u sender=%s "
+                        "target=%s sub=%s password=%s\n",
+                        ctrade_profile.name.c_str(),
+                        ctrade_profile.host.c_str(),
+                        static_cast<unsigned>(ctrade_profile.port),
+                        ctrade_profile.sender_comp_id.c_str(),
+                        ctrade_profile.target_comp_id.c_str(),
+                        ctrade_profile.sender_sub_id.c_str(),
+                        ctrade_profile.password.empty() ? "missing"
+                                                          : "present");
         std::printf("  strategy   : %s stale=%.1fs signal_mode=%d "
                     "commission=%.2f runtime=%ds cooldown=%ds microprice=%s "
                     "algo=%s\n",
@@ -756,7 +886,9 @@ int main(int argc, char** argv) {
         sc.sender_comp_id  = cfg.cfix_sender_comp_id;
         sc.target_comp_id  = cfg.cfix_target_comp_id;
         sc.target_sub_id   = "QUOTE";
-        sc.sender_sub_id   = "QUOTE";
+        sc.sender_sub_id   = cfg.cfix_sender_sub_id.empty()
+                                 ? "QUOTE"
+                                 : cfg.cfix_sender_sub_id;
         sc.username        = cfg.cfix_username;
         sc.md_update_type_incremental = true;
         sc.md_chunk_size              = cfg.cfix_chunk;

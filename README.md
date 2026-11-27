@@ -33,18 +33,38 @@ Live-verified on demo accounts (2026-11-21..23):
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
 
-Tests: **39 core suites (388 checks) + roadmap recovery suite** pass.
+Tests: **41 core suites + roadmap recovery suite** pass.
 
 ## Run (Windows)
 
-`--config` is resolved against the current directory. Preflight from the
-directory you will actually launch in; an explicitly supplied missing file is
-fatal (exit `2`) instead of silently falling back to replay defaults:
+Single entry point (recommended): run the UI, not the engine.
+
+```bat
+cd /d C:\workspace\hft-platform\build_release\Release
+hft_ui.exe
+```
+
+In **Connections**, create an MT5 profile and a cTrade profile with `+`,
+fill the fields, press **Save**, then choose the strategy and profiles under
+**Strategy Trading** and press **START TRADING**. The UI launches
+`hft_mvp.exe` hidden as its child, writes `engine_ui_last.log`, and attaches to
+the bridge within ~500 ms. Engine argv carries the absolute config path and
+profile names only, never passwords. Closing the UI does not stop the engine.
+
+Engine-first CLI remains supported. `--config` is resolved against the current
+directory; an explicitly supplied missing file is fatal (exit `2`):
 
 ```bat
 cd /d C:\workspace\hft-platform\build_release\Release
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json
+```
+
+Named profiles can be selected by argument instead of the legacy DPAPI store:
+
+```bat
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
 From `build` use `..\config\...`; from `build\Release` or
@@ -59,8 +79,9 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 - `docs/runbook.md` — build, startup order, EA attach, tokens, incident
   playbooks, recovery procedures.
 - `docs/ui.md` — desktop UI (UI-P0 + UI-P1/P2): layout, tokens,
-  identity/observer, feed & guard panels, flatten safety, workspace/Schedule,
-  Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
+  identity/observer, named connections + START TRADING, feed & guard panels,
+  flatten safety, workspace/Schedule, Options, isolated Backtester,
+  bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 - `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
@@ -90,7 +111,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       trading_schedule.hpp          UTC working hours + news blackout gate
       ui_bridge.hpp                shared-memory snapshot/audit/command rings
       ui_schedule.hpp              optional S20 schedule diagnostics mapping
-      connections.hpp              DPAPI connection profiles (MT5/cFIX/...)
+      connections.hpp              legacy single DPAPI profile store
+      connection_profiles.hpp      named MT5/cTrade DPAPI profiles (outside repo)
       metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
@@ -157,9 +179,10 @@ optional `EA_AUTH_TOKEN`).
 - TwoLeg: `hedge_mirror`, `exit_mode: "combined_gap"`, `combined_target_points`,
   `leg_tp_points`, `leg_sl_points`.
 - Security: secrets ONLY via env (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`,
-  `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or the DPAPI
-  store written by the UI Connections tab
-  (`%LOCALAPPDATA%\hft-platform\connections.json`). Nothing secret in configs.
+  `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or DPAPI profiles written by the UI
+  Connections tab (`%LOCALAPPDATA%\hft-platform\profiles\`); the legacy
+  `connections.json` store is still read. Engine argv has profile names only,
+  not passwords. Nothing secret in configs.
 - Recovery: journal `state/positions.journal` (O/C + P pair records), EA AUDIT
   ticket snapshots, watchdog 5 s REPORT deadline + 3 s probe window, resting
   order sweep at startup.
@@ -178,8 +201,11 @@ entries, guard trips, stale feeds and clock drift; Datafeed Analyse per leg
 (source, bid/ask, spread, last-tick age, TPS, FRESH/STALE/NEVER); per-engine
 Processors table with Protection (execution/slippage counters, spacing and open
 positions); Pause/Resume entries, START/STOP, FLATTEN engine / PAIR (twoleg expands
-to the sibling leg) / ALL with a 5 s arm, countdown and Esc cancel; Connections with
-dirty state, DPAPI store, explicit restart banner and inert fields marked; Orders/Audit
+to the sibling leg) / ALL with a 5 s arm, countdown and Esc cancel; Connections is a
+named-profile manager (`+`, Save, Delete with confirmation, saved list) for MT5 and
+cTrade/cFIX, plus Strategy Trading (OneLeg/TwoLeg) and START TRADING. START launches
+`hft_mvp.exe` as a hidden child with profile **names** only; the password stays DPAPI,
+outside argv and the repo. FIX 4.4 is shown read-only and postponed. Orders/Audit is
 newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
 Backtester is isolated: RUN spawns `hft_backtest.exe` (never a second `hft_mvp`)
 with stdout/stderr captured under `%LOCALAPPDATA%\hft-platform`, shows PID/

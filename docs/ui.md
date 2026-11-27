@@ -12,8 +12,9 @@ command the engine, and enough feed/guard diagnostics to understand a
 standstill without reading logs. UI-P1 adds a per-processor workspace
 (Overview / Chart / Orders / Log / Debug / Settings); the UI-P1/P2 remainder
 adds the read-only UTC **Schedule** view, persistent **Options** presets and an
-**isolated Backtester** launcher. Every command path stays in Processors: one
-controller, arm-to-confirm, no duplicate flatten.
+**isolated Backtester** launcher. Connections holds named MT5/cTrade profiles
+and START TRADING; every command path stays in Processors: one controller,
+arm-to-confirm, no duplicate flatten.
 
 S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally **not**
 part of this UI and have no hidden screen or command path.
@@ -33,7 +34,7 @@ part of this UI and have no hidden screen or command path.
 |  Dashboard: metric strip, DATAFEED ANALYSE, positions, latency chart        |
 |  Processors: engine table + selection, DATAFEED ANALYSE, PROTECTION,        |
 |              Pause/Resume entries, START/STOP, FLATTEN engine, FLATTEN ALL  |
-|  Connections: MT5 / cFIX / hftfeed editors, dirty state, restart banner      |
+|  Connections: MT5/cTrade profiles + Strategy Trading / START TRADING      |
 |  Orders / Audit: newest-first trail, engine/kind/text filters, hold, copy,  |
 |                  CSV export, clear view                                     |
 |  Backtester: isolated hft_backtest runner, inputs, captured output          |
@@ -245,20 +246,45 @@ account/host, ready/entries, point, stale limit). Temporary UI state
 
 ### Connections
 
-- Labels sit above fields, inputs are max-width (420 px), passwords are masked.
-- Three profiles: MT5 bridge (ports only; terminal login is reference), cFIX
-  (host/quote port/FIX password/CompIDs), hftfeed FIX 4.4 (trial postponed).
-- Each password field shows `stored (DPAPI, masked)` or
-  `empty - not stored on this PC`, with a Clear button.
-- Inert fields are explicitly marked: SenderSubID is assigned by the engine
-  (QUOTE quote session, TRADE orders), the SSL port is stored but FIX sessions
-  are plain TCP until TLS wiring lands.
-- Editing sets `UNSAVED CHANGES`; **Save connections** is enabled only then,
-  confirms with a flash confirmation, and raises **RESTART REQUIRED** (the engine
-  reads the profile at startup only). **Reload from disk** discards the draft.
-- Persisted at `%LOCALAPPDATA%\hft-platform\connections.json`; passwords are
-  DPAPI-encrypted (`DPAPI|` prefix, machine+user bound). Secrets never enter
-  the repo or engine config.
+Profile manager plus the only engine launcher in the UI.
+
+- Sub-tabs: `MT5`, `cTrade`, `FIX 4.4 - postponed`, `Strategy Trading`.
+- `+` creates a draft. **Save** writes it, **Delete** removes it after
+  confirmation. Delete is disabled for a draft that was never saved.
+- MT5: Profile name, Feeder port (MqlPriceFeeder), Executor port
+  (MqlTradeExecutor), Login, Password, Server. The EA bridge uses the two
+  ports; login/password/server are terminal reference fields and are never
+  sent to the engine.
+- cTrade (the cFIX quote session): Profile name, Host name, Port,
+  Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
+  in `cfix_username` in the engine config; the port is the plain-TCP quote
+  port (demo cFIX 5201).
+- FIX 4.4: the requested form is visible read-only (Profile name, Host,
+  Port, Transport, Protocol, SenderCompID, TargetCompID, SenderSubID,
+  TargetSubID, Username, Password, HeartBtInt); Save/Delete are disabled.
+  The section is **postponed**: nothing is stored or launched.
+- Passwords are masked. A field shows `stored (DPAPI, masked)` or
+  `empty - not stored on this PC`; **Clear** removes the in-memory value and
+  the next Save removes it from disk.
+- Profiles are keyed by name. Save validates a portable 1-64 character file
+  name and rejects reserved Windows characters/devices. The saved names are
+  listed on the right (`SAVED MT5`, `SAVED cTRADE`) and clicking one loads it.
+- **Strategy Trading** picks `OneLeg` (cTrade quote + MT5 A execution) or
+  `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
+  config path.
+- **START TRADING** requires saved selection(s), a cTrade password for
+  OneLeg, two different MT5 names for TwoLeg, and an existing config. It runs
+  `hft_mvp.exe` from the UI directory as a hidden child, stdout+stderr in
+  `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`.
+- Engine argv carries an absolute config path and profile **names**; it never
+  carries a password. The engine decrypts DPAPI at startup. Profile arguments
+  override the legacy `connections.json` store and the repo config.
+- Store: `%LOCALAPPDATA%\hft-platform\profiles\mt5\<name>.json` and
+  `...\ctrade\<name>.json`, outside the repo. Password fields are
+  DPAPI-encrypted (current Windows user). UI preferences contain names only,
+  never secrets.
+- Closing the UI detaches; the child engine keeps running. There is no UI
+  stop button.
 
 ### Orders / Audit
 
@@ -317,7 +343,9 @@ Named mapping `hft_ui_bridge_v2` — one allocation, three zones:
    `PauseEntries`, `ResumeEntries`. Empty target = all engines.
 
 The engine never blocks on any of these; a UI crash has zero trading impact.
-The UI must start **after** the engine (it attaches to an existing mapping).
+The UI may start **before** the engine: bridge readers retry every 500 ms and
+attach when the named mapping appears. This is what makes START TRADING work
+without reopening the UI.
 
 Targeted flatten semantics (engine side): `FlattenAll` with a known target
 closes that engine; in `twoleg` mode it expands to every engine of the same
@@ -404,10 +432,10 @@ and similar ASCII are expected (the name is appended verbatim).
 - `hft_tests` (ALL TESTS PASSED) and `hft_tests_roadmap` (ALL ROADMAP TESTS
   PASSED). Run from the **repo root** — model fixtures load from `models/`
   relative to CWD. The bridge is not on the hot path.
-- Smoke: start the engine first, then `hft_ui.exe`. The pill flips to
-  ENGINE LIVE, `bridge <n>ms` counts up, feeds show FRESH/STALE/NEVER,
-  positions/audit populate. The UI must start after the engine; it only
-  attaches to an existing mapping.
+- Smoke: start `hft_ui.exe` alone, save an MT5 and a cTrade profile, then press
+  **START TRADING**. The child `hft_mvp.exe` appears with profile names (never
+  passwords) in argv; the same UI flips to ENGINE LIVE, `bridge <n>ms` counts
+  up, feeds show FRESH/STALE/NEVER, positions/audit populate, and START locks.
 - Screenshots: `tools/cap_ui.ps1` (window) and
   `tools/cap_ui_tab.ps1 -Tab <0..6> -Out <png>` (click nav tab, then capture).
 - Isolated metadata check:
@@ -434,8 +462,12 @@ and similar ASCII are expected (the name is appended verbatim).
 
 ## Known limits (UI-P0 + UI-P1/P2)
 
-- The UI attaches to the bridge once at startup. If it is opened before the
-  engine, it stays stale until restarted (by design, documented above).
+- The UI retries a missing bridge mapping every 500 ms until it attaches.
+  It does not detect an engine restart by name; the restarted engine reuses the
+  section while a UI handle keeps it alive.
+- START TRADING is the only launcher in the UI. Opening `hft_mvp.exe` directly still
+  starts a headless engine. Closing the UI does not stop a running engine,
+  and the Connections tab has no Stop button.
 - Metadata is one blob per namespace: an engine and its UI share it, but two
   engines with the same namespace are not supported (they would fight over
   the mapping) — use `HFT_UI_BRIDGE` for the second engine.
@@ -461,6 +493,8 @@ and similar ASCII are expected (the name is appended verbatim).
   shared-memory command ring.
 - `imgui.ini` (next to the exe) persists window/tab and CollapsingHeader state;
   delete it to reset the layout. `DefaultOpen` loses to a stored ini state.
-- Secrets: the UI does not touch secrets beyond the DPAPI store; MT5 passwords
-  stay in the terminal login dialog, engine credentials come from env vars
-  (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`, ...) only.
+- Secrets: named MT5/cTrade profiles are DPAPI-encrypted outside the repo.
+  MT5 login/password/server are terminal reference fields, not engine login.
+  The cTrade password is decrypted by the engine only. Engine argv contains
+  profile names and an absolute config path, never a password. A terminal
+  login still happens only in MT5.

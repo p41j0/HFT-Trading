@@ -22,9 +22,11 @@
 #include "hft/ui_bridge.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
-#include "hft/connections.hpp"
-#include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 
+#include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
+#include "connections_ui.hpp"
+
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -36,6 +38,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -793,6 +796,7 @@ BacktestRun g_bt;
 bool      g_bt_follow = true;
 int       g_ws_pending_view = -1;
 std::string g_prefs_status;
+hft::ui::ConnectionsPrefs g_conn_prefs;
 
 ImGuiTabItemFlags ws_view_flags(int view) {
     return g_ws_pending_view == view ? ImGuiTabItemFlags_SetSelected : 0;
@@ -851,6 +855,14 @@ void load_ui_options() {
                 (span == 30 || span == 60 || span == 120) ? span : 60;
         } else if (key == "ws_view")
             g_opts.ws_view = clamp_int(std::atoi(val.c_str()), 0, 6);
+        else if (key == "strategy")
+            g_conn_prefs.strategy =
+                clamp_int(std::atoi(val.c_str()), 0, 1);
+        else if (key == "mt5_profile_a") g_conn_prefs.mt5_profile_a = val;
+        else if (key == "mt5_profile_b") g_conn_prefs.mt5_profile_b = val;
+        else if (key == "ctrade_profile") g_conn_prefs.ctrade_profile = val;
+        else if (key == "engine_cfg_one") g_conn_prefs.engine_cfg_one = val;
+        else if (key == "engine_cfg_two") g_conn_prefs.engine_cfg_two = val;
         else if (key == "bt_config") std::snprintf(g_opts.bt_config,
                               sizeof(g_opts.bt_config), "%s", val.c_str());
         else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
@@ -872,6 +884,12 @@ bool save_ui_options() {
     out << "start_tab=" << g_opts.start_tab << "\n";
     out << "span_sec=" << g_opts.span_sec << "\n";
     out << "ws_view=" << g_opts.ws_view << "\n";
+    out << "strategy=" << g_conn_prefs.strategy << "\n";
+    out << "mt5_profile_a=" << g_conn_prefs.mt5_profile_a << "\n";
+    out << "mt5_profile_b=" << g_conn_prefs.mt5_profile_b << "\n";
+    out << "ctrade_profile=" << g_conn_prefs.ctrade_profile << "\n";
+    out << "engine_cfg_one=" << g_conn_prefs.engine_cfg_one << "\n";
+    out << "engine_cfg_two=" << g_conn_prefs.engine_cfg_two << "\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";
     g_prefs_status = "saved " + ui_prefs_path();
@@ -2412,13 +2430,44 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
 
 } // namespace
 
+namespace {
+
+// The engine may start after this UI: the Connections tab launches hft_mvp
+// as a child process. The bridge mappings cannot be opened once at startup,
+// so retry lazily (500 ms) until they exist, without blocking the frame.
+template <typename T>
+class BridgeLink {
+public:
+    explicit BridgeLink(const char* ns) : ns_(ns) {}
+
+    void ensure(hft::Nanos now) {
+        if (ptr_ != nullptr && ptr_->valid()) return;
+        if (last_try_ns_ != 0 &&
+            now < last_try_ns_ + static_cast<hft::Nanos>(500000000ULL))
+            return;
+        last_try_ns_ = now;
+        ptr_.reset();
+        auto opened = std::make_unique<T>(ns_);
+        if (opened->valid()) ptr_ = std::move(opened);
+    }
+
+    bool valid() const { return ptr_ != nullptr && ptr_->valid(); }
+    T* operator->() const { return ptr_.get(); }
+
+private:
+    const char*        ns_ = nullptr;
+    std::unique_ptr<T> ptr_;
+    hft::Nanos         last_try_ns_ = 0;
+};
+
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     const char* ui_bridge_ns = std::getenv("HFT_UI_BRIDGE");
-    hft::UiReader ui_reader(ui_bridge_ns);
-    hft::UiMetaReader meta_reader(ui_bridge_ns);
-    hft::UiScheduleReader sched_reader(ui_bridge_ns);
-    hft::UiControls ui_controls(ui_bridge_ns); // UI -> engine command push
-    hft::Connections conns = hft::load_connections(); // editors (saved via Save)
+    BridgeLink<hft::UiReader> ui_reader(ui_bridge_ns);
+    BridgeLink<hft::UiMetaReader> meta_reader(ui_bridge_ns);
+    BridgeLink<hft::UiScheduleReader> sched_reader(ui_bridge_ns);
+    BridgeLink<hft::UiControls> ui_controls(ui_bridge_ns); // UI -> engine
     hft::UiSnapshot snap{};
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
@@ -2437,8 +2486,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     HANDLE ui_mutex = CreateMutexW(nullptr, TRUE, ctl_name.c_str());
     const bool observer =
         ui_mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS;
-    const bool can_control =
-        ui_mutex != nullptr && !observer && ui_controls.valid();
+    bool can_control = false; // recomputed once the engine bridge exists
     if (observer) {
         // The observer must not keep the control mutex object alive, or every
         // later UI (even after the controller closes) would still see it and
@@ -2454,9 +2502,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     hft::Nanos flatten_one_at = 0;
     std::string flatten_one_target;
     int  sel_engine = 0;
-    bool conns_dirty = false;
-    bool conns_restart = false;
-    float conns_saved_flash = 0.0f;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -2520,18 +2565,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             continue;
         last_frame = now;
 
+        const hft::Nanos ui_now = hft::now_ns();
+        ui_reader.ensure(ui_now);
+        meta_reader.ensure(ui_now);
+        sched_reader.ensure(ui_now);
+        ui_controls.ensure(ui_now);
+        can_control = ui_mutex != nullptr && !observer && ui_controls.valid();
+
         // read engine state (read-only, seqlock-safe, ~100 ms fresh)
-        const bool live = ui_reader.valid() && ui_reader.read_latest(snap);
+        const bool live = ui_reader.valid() && ui_reader->read_latest(snap);
         hft::UiSnapshot& s = snap;
 
         // Optional diagnostics mapping. Absent = v2-only bridge.
-        const bool meta_ok = meta_reader.valid() && meta_reader.read_latest(meta);
+        const bool meta_ok = meta_reader.valid() && meta_reader->read_latest(meta);
         if (meta_ok) {
             sanitize_meta(meta);
             meta_last = meta;
             meta_seen = true;
         }
-        const hft::Nanos ui_now = hft::now_ns();
         const bool meta_fresh =
             meta_ok && meta_last.ts_ns > 0 &&
             ui_now >= static_cast<hft::Nanos>(meta_last.ts_ns) &&
@@ -2542,7 +2593,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
         // S20 schedule diagnostics (optional mapping, separate from meta v1).
         const bool sched_ok =
-            sched_reader.valid() && sched_reader.read_latest(sched);
+            sched_reader.valid() && sched_reader->read_latest(sched);
         const bool sched_fresh =
             sched_ok && sched.ts_ns > 0 &&
             ui_now >= static_cast<hft::Nanos>(sched.ts_ns) &&
@@ -3065,14 +3116,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             if (ImGui::Button(paused_now ? "Resume entries" : "Pause entries",
                               ImVec2(150, 28))) {
                 entries_pause_ui = !paused_now;
-                ui_controls.push_command(paused_now ? hft::UiCmdResumeEntries
+                ui_controls->push_command(paused_now ? hft::UiCmdResumeEntries
                                                     : hft::UiCmdPauseEntries);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!present);
             if (ImGui::Button(stopped ? "START processor" : "STOP processor",
                               ImVec2(160, 28))) {
-                ui_controls.push_command(stopped ? hft::UiCmdStrategyStart
+                ui_controls->push_command(stopped ? hft::UiCmdStrategyStart
                                                  : hft::UiCmdStrategyStop,
                                          tgt);
             }
@@ -3096,7 +3147,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
                 if (ImGui::Button(fl, ImVec2(200, 28))) {
                     if (ui_now >= flatten_one_at + 500000000LL) {
-                        ui_controls.push_command(hft::UiCmdFlattenAll, tgt);
+                        ui_controls->push_command(hft::UiCmdFlattenAll, tgt);
                         flatten_one_until = 0;
                         flatten_one_target.clear();
                         flatten_arm_until = 0;
@@ -3138,7 +3189,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
                 if (ImGui::Button(fl, ImVec2(200, 28))) {
                     if (ui_now >= flatten_arm_at + 500000000LL) {
-                        ui_controls.push_command(hft::UiCmdFlattenAll);
+                        ui_controls->push_command(hft::UiCmdFlattenAll);
                         flatten_arm_until = 0;
                         flatten_one_until = 0;
                         flatten_one_target.clear();
@@ -3176,143 +3227,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::EndChild();
         } else if (current_tab == 2) {
             ImGui::BeginChild("conn", content_sz);
-            ImGui::TextUnformatted("Connections");
-            ImGui::SameLine();
-            if (observer)
-                ImGui::TextDisabled("- OBSERVER (editing disabled)");
-            else if (conns_dirty)
-                ImGui::TextColored(
-                    ImGui::ColorConvertU32ToFloat4(kColWarnFg),
-                    "- UNSAVED CHANGES");
-            else
-                ImGui::TextDisabled("- saved profiles");
-            ImGui::TextDisabled(
-                "Passwords are encrypted with Windows DPAPI (this PC/user). "
-                "The engine reads its profile at startup only.");
-            if (conns_saved_flash > 0.0f) {
-                conns_saved_flash -= ImGui::GetIO().DeltaTime;
-                ImGui::TextColored(
-                    ImGui::ColorConvertU32ToFloat4(kColAccent),
-                    "Saved. Changes take effect after the engine is restarted.");
+            hft::ui::draw_connections_tab(s, M, live, meta_fresh, has_meta,
+                                         observer, can_control, ui_now,
+                                         g_conn_prefs);
+            if (g_conn_prefs.dirty) {
+                save_ui_options();
+                g_conn_prefs.dirty = false;
             }
-            if (conns_restart)
-                ImGui::TextColored(
-                    ImGui::ColorConvertU32ToFloat4(kColWarnFg),
-                    "RESTART REQUIRED: the running engine still uses the "
-                    "previous profile. Stop hft_mvp, start it again, then "
-                    "reopen this UI.");
-            ImGui::Spacing();
-            ImGui::BeginDisabled(observer);
-
-            const auto text_field = [&](const char* label, const char* id,
-                                        std::string& value,
-                                        ImGuiInputTextFlags flags = 0) {
-                ImGui::TextDisabled("%s", label);
-                ImGui::SetNextItemWidth(420.0f);
-                if (ImGui::InputText(id, &value, flags)) conns_dirty = true;
-                ImGui::Spacing();
-            };
-            const auto int_field = [&](const char* label, const char* id,
-                                       int& value) {
-                ImGui::TextDisabled("%s", label);
-                ImGui::SetNextItemWidth(120.0f);
-                if (ImGui::InputInt(id, &value)) conns_dirty = true;
-            };
-            const auto password_field = [&](const char* label, const char* id,
-                                            std::string& value,
-                                            const char* clear_id) {
-                ImGui::TextDisabled("%s", label);
-                ImGui::SetNextItemWidth(420.0f);
-                if (ImGui::InputText(id, &value,
-                                     ImGuiInputTextFlags_Password))
-                    conns_dirty = true;
-                if (value.empty())
-                    text_colored(kColWarnFg,
-                                 "empty - not stored on this PC");
-                else
-                    text_colored(kColPositive,
-                                 "stored (DPAPI, masked)");
-                ImGui::SameLine();
-                if (ImGui::SmallButton(clear_id)) {
-                    value.clear();
-                    conns_dirty = true;
-                }
-                ImGui::Spacing();
-            };
-
-            ImGui::SeparatorText("MT5 bridge - slow execution");
-            ImGui::TextDisabled(
-                "The EA bridge needs the ports only. Login/password/server "
-                "below are the terminal login, kept as reference.");
-            text_field("Profile name", "##mt5_name", conns.mt5.name);
-            int feed_port = conns.mt5.feeder_port;
-            int exec_port = conns.mt5.executor_port;
-            int_field("Feeder port (MqlPriceFeeder)", "##mt5_feed", feed_port);
-            conns.mt5.feeder_port = static_cast<std::uint16_t>(
-                feed_port < 0 ? 0 : (feed_port > 65535 ? 65535 : feed_port));
-            int_field("Executor port (MqlTradeExecutor)", "##mt5_exec",
-                      exec_port);
-            conns.mt5.executor_port = static_cast<std::uint16_t>(
-                exec_port < 0 ? 0 : (exec_port > 65535 ? 65535 : exec_port));
-            if (ImGui::CollapsingHeader("Terminal reference (not used by bridge)")) {
-                text_field("Login (MT5 account)", "##mt5_login",
-                           conns.mt5.login);
-                password_field("Password (terminal login)", "##mt5_pw",
-                               conns.mt5.password, "Clear##mt5_pw");
-                text_field("Server", "##mt5_server", conns.mt5.server);
-            }
-
-            ImGui::SeparatorText("cTrader / cFIX - quote and execution");
-            text_field("Profile name", "##cfix_name", conns.cfix.name);
-            text_field("Host", "##cfix_host", conns.cfix.host);
-            int_field("Quote port (plain)", "##cfix_pp", conns.cfix.port_plain);
-            password_field("FIX API password", "##cfix_pw",
-                           conns.cfix.password, "Clear##cfix_pw");
-            text_field("SenderCompID", "##cfix_sender",
-                       conns.cfix.sender_comp_id);
-            text_field("TargetCompID", "##cfix_target",
-                       conns.cfix.target_comp_id);
-            ImGui::TextDisabled("Username: engine config (cfix_username)");
-            ImGui::TextDisabled("SenderSubID: engine assigns QUOTE for the "
-                                "quote session, TRADE for orders");
-            ImGui::TextDisabled("SSL port %d stored, not active: FIX sessions "
-                                "are plain TCP until TLS wiring lands.",
-                                conns.cfix.port_ssl);
-
-            ImGui::SeparatorText("hftfeed (FIX 4.4 trial - postponed)");
-            text_field("Login (email, 553=)", "##hf_login",
-                       conns.hftfeed.login);
-            password_field("Password", "##hf_pw", conns.hftfeed.password,
-                           "Clear##hf_pw");
-            text_field("Host", "##hf_host", conns.hftfeed.host);
-            int_field("Port", "##hf_port", conns.hftfeed.port);
-            text_field("SenderCompID", "##hf_sender",
-                       conns.hftfeed.sender_comp_id);
-            text_field("TargetCompID", "##hf_target",
-                       conns.hftfeed.target_comp_id);
-            ImGui::TextDisabled("SenderSubID/TargetSubID: engine assigns QUOTE");
-
-            ImGui::Spacing();
-            const bool dirty_now = conns_dirty;
-            ImGui::BeginDisabled(!dirty_now || observer);
-            ImGui::PushStyleColor(ImGuiCol_Button, kColAccent);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColAccent);
-            ImGui::PushStyleColor(ImGuiCol_Text, kColBackground);
-            if (ImGui::Button("Save connections", ImVec2(200, 30))) {
-                hft::save_connections(conns);
-                conns_dirty = false;
-                conns_restart = true;
-                conns_saved_flash = 3.0f;
-            }
-            ImGui::PopStyleColor(3);
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Reload from disk", ImVec2(160, 30))) {
-                conns = hft::load_connections();
-                conns_dirty = false;
-                conns_restart = false;
-            }
-            ImGui::EndDisabled();
             ImGui::EndChild();
         } else if (current_tab == 4) {
             ImGui::BeginChild("bt", content_sz);
@@ -3475,7 +3396,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             if (!audit_hold) {
                 hft::UiAuditEvent ev[128];
                 const std::size_t n =
-                    ui_reader.valid() ? ui_reader.drain_audit(ev, 128, &missed)
+                    ui_reader.valid() ? ui_reader->drain_audit(ev, 128, &missed)
                                      : 0;
                 for (std::size_t i = 0; i < n; ++i)
                     audit_view_push(ev[i]);
@@ -3627,6 +3548,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     save_ui_options(); // persist layout choices (UI-only, outside the repo)
+    hft::ui::close_engine_child(); // detach; the engine keeps running
     bt_stop();         // never leave an isolated backtest process behind
 
     ImGui_ImplDX11_Shutdown();

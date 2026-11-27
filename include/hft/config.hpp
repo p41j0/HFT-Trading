@@ -70,6 +70,7 @@ struct AppConfig {
     std::uint16_t cfix_trade_port     = 5202;
     std::string   cfix_sender_comp_id = "demo.icmarkets.10139618";
     std::string   cfix_target_comp_id = "cServer";
+    std::string   cfix_sender_sub_id = "QUOTE";
     std::string   cfix_username       = "10139618";
     std::string   cfix_symbol         = "1";    // EURUSD numeric id on demo
 

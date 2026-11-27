@@ -140,6 +140,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.cfix_trade_port    = get_u16(s, "cfix_trade_port", cfg.cfix_trade_port);
     cfg.cfix_sender_comp_id = get_str(s, "cfix_sender_comp_id", cfg.cfix_sender_comp_id);
     cfg.cfix_target_comp_id = get_str(s, "cfix_target_comp_id", cfg.cfix_target_comp_id);
+    cfg.cfix_sender_sub_id = get_str(s, "cfix_sender_sub_id", cfg.cfix_sender_sub_id);
     cfg.cfix_username      = get_str(s, "cfix_username", cfg.cfix_username);
     cfg.cfix_symbol        = get_str(s, "cfix_symbol", cfg.cfix_symbol);
 

@@ -26,9 +26,11 @@ attachment, tokens, incident playbooks and crash recovery. Commands assume
 | `EA_AUTH_TOKEN` | EA bridge enforcement (`AUTH|token`); empty = off |
 | `METRICS_TOKEN` | Prometheus bearer token; empty = open (loopback only) |
 
-- Optional alternative to env: the UI **Connections** tab writes
-  `%LOCALAPPDATA%\hft-platform\connections.json` with DPAPI-encrypted
-  passwords; the engine consumes it at startup.
+- Optional alternative to env: the UI **Connections** tab saves named
+  MT5/cTrade profiles under `%LOCALAPPDATA%\hft-platform\profiles\` with
+  DPAPI-encrypted passwords. START TRADING launches the engine with profile
+  names; the engine decrypts at startup and reads port/CompID values. The
+  legacy `connections.json` store is still read when present.
 
 ## 2. Build & test
 
@@ -40,7 +42,25 @@ build_release\Release\hft_tests.exe          rem run from REPO ROOT (models/)
 build_release\Release\hft_tests_roadmap.exe  rem recovery suite
 ```
 
-## 3. Startup order (STRICT)
+## 3. Startup order
+
+Two supported paths. Never run two engines on the same bridge namespace.
+
+### A. One entry point: `hft_ui.exe` + START TRADING (recommended)
+
+1. Open both MT5 terminals and verify the EAs show `CONNECTED`.
+2. From `build_release\Release`, run `hft_ui.exe`. Do not start `hft_mvp.exe`.
+3. **Connections -> MT5 -> `+`**: Profile name, Feeder port, Executor port,
+   Login/Password/Server (terminal reference), **Save**.
+4. **Connections -> cTrade -> `+`**: Profile name, Host name, Port,
+   Password, SenderCompID, TargetCompID, SenderSubID, **Save**.
+5. **Connections -> Strategy Trading**: `OneLeg` (MT5 A + cTrade) or
+   `TwoLeg` (MT5 A + MT5 B), select the saved profiles, config JSON, then
+   **START TRADING**.
+6. Verify (same list as B below). The UI attaches to the child engine within
+   ~500 ms; closing the UI does not stop that engine.
+
+### B. Engine-first CLI
 
 1. Open both MT5 terminals; verify EAs show "CONNECTED" in their Experts log
    (they retry every second; they need the engine listener, so order 2 first
@@ -67,6 +87,19 @@ An explicit bad path is now fatal by design — the engine no longer falls back
 to replay/stub defaults, because that leaves `20003`/`21003` unbound and the
 EA fails with `5272`.
 
+Named profiles can replace the credential env vars (their password wins
+over `CFIXAPI_PASSWORD`; env is the fallback when the profile password is
+empty):
+
+```bat
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
+```
+
+`--mt5-profile` is an alias for A; TwoLeg uses `--mt5-profile-a`
+and `--mt5-profile-b`. `--check-config` prints the selected profile lines
+with `password=present|missing`, never the value.
+
 Relative paths resolve against the **CWD**, not the exe:
 
 | CWD | `--config` |
@@ -79,7 +112,8 @@ Relative paths resolve against the **CWD**, not the exe:
 Running from `build\Release` with `..\config` looks for
 `build\config\oneleg_xauusd.json`, which does not exist.
 
-3. Start the UI AFTER the engine (it attaches to existing shared memory):
+3. Start `hft_ui.exe` before or after the engine. Its bridge readers retry
+   every 500 ms, so a UI-first launch attaches without a restart:
 
 ```bat
 hft_ui.exe
@@ -136,6 +170,17 @@ un_supervisor.ps1 ^
 
 ## 5. Daily operation (UI)
 
+- **Connections -> MT5 / cTrade** - named profile manager. `+` creates a
+  draft, **Save** writes it, **Delete** (confirmed) removes it. Saved names
+  are listed on the right and load with one click. Password fields are DPAPI
+  outside the repo; FIX 4.4 is read-only and postponed.
+- **Strategy Trading -> START TRADING** - choose OneLeg (cTrade + MT5 A) or
+  TwoLeg (MT5 A + B), the saved profile names, the config JSON, then start.
+  The UI launches `hft_mvp.exe` hidden as its child; engine argv carries an
+  absolute config path and profile names, never a password. Output goes to
+  `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`. START locks while a child
+  or fresh snapshot exists. Closing the UI does not stop the engine; there is
+  no Stop-engine button.
 - **STOP <engine>** — stop new entries for that engine; exits continue.
   **START** resumes. Every command is echoed in the Audit tab.
 - **Pause entries / Resume entries** — global entry gate.
@@ -246,6 +291,12 @@ tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
   are archived. Use env vars or the DPAPI Connections store.
 - The Connections store file may be committed by mistake if copied into the
   repo; it lives in `%LOCALAPPDATA%` by design — do not copy it into the tree.
+- Named profiles live under `%LOCALAPPDATA%\hft-platform\profiles\`; keep
+  them out of the repo and backups that are not DPAPI-bound. Engine argv has
+  the profile name only. `--check-config` reports `password=present|missing`,
+  never the value.
+- The MT5 profile password is a terminal reference only; the engine never
+  receives it. Keep the actual MT5 login in the terminal.
 - Rotate `EA_AUTH_TOKEN` / `METRICS_TOKEN` per deployment; they are local
   loopback guards, not a substitute for TLS on untrusted networks.
 

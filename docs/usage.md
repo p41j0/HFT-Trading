@@ -162,10 +162,43 @@ Kebijakan repo: **tidak ada secret di file config**.
 | Env `EA_AUTH_TOKEN` | token bridge EA (harus sama dengan `InpAuthToken` di EA) |
 | Env `METRICS_TOKEN` | bearer `/metrics` & dashboard |
 | Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat penandatangan anchor (bukan isi key; di luar repo) |
-| UI **Connections** → Save | profil MT5 / cTrader FIX / hftfeed, DPAPI di `%LOCALAPPDATA%\hft-platform\connections.json` |
+| UI **Connections** → profil bernama | MT5 dan cTrade/cFIX; password DPAPI di `%LOCALAPPDATA%\hft-platform\profiles\{mt5,ctrade}\<nama>.json` (di luar repo) |
+| UI **Connections** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
 
 Engine membaca store DPAPI **hanya bila file benar-benar ada** (default built-in
 tidak pernah menimpa config repo). Password store tidak pernah ditulis ke repo.
+
+Prosedur profil bernama (UI saja):
+
+1. Tab **Connections** -> **MT5** -> tombol `+`. Isi Profile name, Feeder
+   port, Executor port, Login/Password/Server (login terminal, hanya
+   referensi). **Save**.
+2. Tab **cTrade** -> tombol `+`. Isi Profile name, Host name, Port,
+   Password, SenderCompID, TargetCompID, SenderSubID. **Save**.
+   Username (553) tetap dari `cfix_username` di config engine.
+3. Tab **Strategy Trading** -> pilih **OneLeg** (cTrade + MT5 A) atau
+   **TwoLeg** (MT5 A + MT5 B), pilih nama profil, cek path config.
+4. **START TRADING**. UI menjalankan `hft_mvp.exe` (hidden, proses
+   terpisah) dengan `--mt5-profile-a=<nama>` dan
+   `--ctrade-profile=<nama>` / `--mt5-profile-b=<nama>`. Password tidak
+   pernah ditulis ke argv; engine mendekripsi DPAPI saat start.
+
+UI boleh dibuka sebelum engine. Setelah engine hidup, reader UI mencoba
+attach tiap 500 ms; tidak perlu menutup UI. Profil FIX 4.4 sengaja
+**ditunda** (form read-only, Save/Delete nonaktif).
+
+Argumen engine ekuivalen (tanpa UI):
+
+```bat
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
+```
+
+`--mt5-profile=<nama>` adalah alias untuk profil A. Profil bernama menimpa
+`connections.json` legacy dan nilai config. Untuk CLI, env `CFIXAPI_PASSWORD`
+dipakai bila password profil kosong; **START TRADING** memblokir profil cTrade
+tanpa password (UI tidak membaca env sebagai secret). Port cTrade adalah quote
+session plain TCP, demo cFIX `5201`.
 
 ---
 
@@ -193,42 +226,62 @@ tidak pernah menimpa config repo). Password store tidak pernah ditulis ke repo.
 
 ## 6. Menjalankan live
 
-Urutan **wajib**:
+Dua cara; **jangan** menjalankan dua engine pada namespace yang sama.
+
+### A. Satu entry point: `hft_ui.exe` (disarankan)
+
+```bat
+cd /d C:\workspace\hft-platform\build_release\Release
+hft_ui.exe
+```
+
+Di jendela UI:
+
+1. **Connections -> MT5 -> `+`**. Isi Profile name, Feeder port,
+   Executor port, Login/Password/Server (referensi terminal), lalu **Save**.
+2. **Connections -> cTrade -> `+`**. Isi Profile name, Host name, Port,
+   Password, SenderCompID, TargetCompID, SenderSubID, lalu **Save**.
+3. **Connections -> Strategy Trading**. Pilih **OneLeg** (MT5 A + cTrade)
+   atau **TwoLeg** (MT5 A + MT5 B), profil, dan path config engine.
+4. Tekan **START TRADING**.
+
+UI menjalankan `hft_mvp.exe` sebagai child process hidden (bukan dirinya
+sendiri), menulis stdout/stderr ke
+`%LOCALAPPDATA%\hft-platform\engine_ui_last.log`, lalu attach ke bridge yang
+sama. Tidak perlu menutup/restart UI. Argv hanya memuat path config absolut
+dan **nama profil**; password tidak pernah masuk argv.
+
+### B. Engine-first CLI (tanpa tombol Start)
 
 ```bat
 cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****
-set EA_AUTH_TOKEN=****            rem opsional; samakan dengan InpAuthToken
-set METRICS_TOKEN=****           rem opsional
+set EA_AUTH_TOKEN=****            rem optional; same as InpAuthToken
+set METRICS_TOKEN=****           rem optional
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
 ```
 
-`--check-config` mencetak path config yang benar-benar dipakai, CWD, mode,
-venue, port EA (`20003`/`21003`), simbol, risk limit, lalu keluar tanpa membuka
-socket/thread. Jalankan dulu dari direktori yang sama dengan launch; bila ia
-mencetak `FATAL config`, engine akan keluar dengan kode `2` dan tidak ada
-listener — EA akan gagal dengan `5272`.
-
-Path relatif dihitung dari **CWD**, bukan dari letak exe:
-
-| CWD | argumen |
-|---|---|
-| repo root `C:\workspace\hft-platform` | `--config=config\oneleg_xauusd.json` |
-| `build` | `--config=..\config\oneleg_xauusd.json` |
-| `build\Release` | `--config=..\..\config\oneleg_xauusd.json` |
-| `build_release\Release` | `--config=..\..\config\oneleg_xauusd.json` |
-
-lalu (setelah engine hidup):
+Untuk profil bernama:
 
 ```bat
-hft_ui.exe
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
-UI **harus dimulai setelah engine** (ia attach ke shared memory `hft_ui_bridge_v2`
-dan, bila engine mempublish meta v1, mapping diagnostik `hft_ui_meta_v1`).
-Engine juga aman
-berjalan tanpa UI.
+`--check-config` mencetak path config yang dipakai, CWD, mode, venue, port EA
+(`20003`/`21003`), simbol, risk limit, dan baris profil (password hanya
+`present`/`missing`). Ia keluar tanpa socket/thread. Exit `0` = config load,
+exit `2` = path eksplisit hilang/kosong atau profil/schedule invalid.
+
+### C. Urutan proses
+
+- Engine-first tetap sah: engine hidup, lalu `hft_ui.exe` attach.
+- UI-first juga sah: UI hidup tanpa snapshot, lalu START TRADING (atau engine
+  manual) memunculkan mapping. Reader UI retry tiap 500 ms.
+- Satu UI controller per namespace; UI kedua = **OBSERVER** read-only.
+- Tutup UI tidak mematikan engine. Tidak ada tombol Stop engine di UI; hentikan
+  proses `hft_mvp.exe` dari terminal/supervisor bila perlu.
 
 Tanda hidup:
 - log engine: `SYSTEM ready — cooldown Ns` lalu `SYSTEM entries ENABLED`;
@@ -248,11 +301,16 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 |---|---|
 | Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, FLATTEN PAIR / FLATTEN engine, FLATTEN ALL |
-| Connections | profil MT5 (port EA), cFIX (host/port/password/CompIDs), hftfeed (trial postponed); label di atas field, password DPAPI termask, indikator "stored/empty", dirty state, Save / Reload from disk, banner **RESTART REQUIRED**; field inert (SSL port, SenderSubID) ditandai eksplisit |
+| Connections | profil bernama MT5 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, daftar profil di kanan; password di-mask, indikator stored/empty; FIX 4.4 read-only **postponed**; sub-tab **Strategy Trading** (OneLeg = cTrade + MT5 A, TwoLeg = MT5 A + B) + **START TRADING** yang menjalankan `hft_mvp.exe` terpisah |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
 | Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
 | Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, path config/`.tfx` backtester, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
+
+**Connections / START TRADING**: profil di `%LOCALAPPDATA%\hft-platform\profiles\` (di luar repo).
+Engine membaca profil saat start; mengubah profil tidak mengubah engine yang sedang hidup. START
+dikunci bila sudah ada snapshot live atau child engine aktif, jadi hentikan engine dulu untuk ganti
+profil. Child engine memperoleh namespace `HFT_UI_BRIDGE` yang sama dan tetap hidup bila UI ditutup.
 
 **Workspace** tidak pernah mengirim order. Chart menyimpan sampel 10 Hz di memori UI
 (2048 per engine, sekitar 205 s) dan hilang saat UI ditutup; Orders/Log dibaca dari
@@ -289,9 +347,9 @@ Tutup instance pertama untuk mengambil alih.
 
 **Namespace uji/backtest**: set `HFT_UI_BRIDGE=<nama>` di **kedua** proses (engine dan UI) supaya
 mapping snapshot/meta dan mutex kontrol memakai suffix `_<nama>`. Default kosong = bridge produksi.
-UI **harus start setelah engine** (attach ke mapping yang sudah ada); bila UI dibuka lebih dulu,
-ia menampilkan STALE sampai di-restart. Engine tanpa meta v1 tetap kompatibel — hanya panel
-datafeed/guard yang diganti penjelasan.
+UI boleh start **sebelum atau sesudah** engine. Reader mencoba attach tiap 500 ms; UI-first
+menampilkan STALE/META OFF sampai mapping muncul, lalu menjadi ENGINE LIVE/LIVE tanpa restart.
+Engine tanpa meta v1 tetap kompatibel — hanya panel datafeed/guard yang diganti penjelasan.
 
 ---
 
@@ -467,7 +525,7 @@ dengan corpus `fuzz/corpus/`.
 
 | Gejala | Sebab / Solusi |
 |---|---|
-| `ENGINE STALE` di UI | UI dijalankan sebelum engine, atau engine mati; restart UI (engine tetap jalan) |
+| `ENGINE STALE` di UI | engine belum hidup atau sudah mati. Reader retry tiap 500 ms; tidak perlu restart UI. Cek proses/log engine, lalu START TRADING atau jalankan engine manual. |
 | `META OFF` di UI | engine mempublish bridge v2 tetapi mapping `hft_ui_meta_v1` tidak tersedia; v2 tetap jalan. Relaunch `hft_mvp` dari build ini (UI tidak perlu restart bila engine hidup lagi dengan nama mapping sama) |
 | EA log `err 4014` | `127.0.0.1` belum di whitelist terminal |
 | EA `5272` | tidak ada listener di `20003`/`21003`. Cek log engine untuk `FATAL config` atau `config: … missing or empty — using defaults` (path `--config` salah untuk CWD ini), jalankan `--check-config`, lalu `netstat -ano \| findstr ":20003 :21003"`; pastikan hanya satu engine yang berjalan |
@@ -485,7 +543,8 @@ dengan corpus `fuzz/corpus/`.
 
 ## 15. Scope & keamanan
 
-- Secret hanya lewat env atau DPAPI Connections store (di luar repo).
+- Secret hanya lewat env atau DPAPI named profiles/Connections store (di luar repo).
+  Argv engine memuat nama profil, bukan password; password MT5 hanya referensi terminal.
 - EA listener loopback `127.0.0.1` + token; metrics loopback + bearer.
 - Tick archive dapat dienkripsi saat diam (`persist_encrypt`, TFWE v2
   AES-256-CTR+HMAC, kunci DPAPI). Pembaca TFWE belum disertakan di tools;
