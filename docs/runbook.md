@@ -49,7 +49,9 @@ Two supported paths. Never run two engines on the same bridge namespace.
 ### A. One entry point: `hft_ui.exe` + START TRADING (recommended)
 
 1. Open both MT5 terminals and verify the EAs show `CONNECTED`.
-2. From `build_release\Release`, run `hft_ui.exe`. Do not start `hft_mvp.exe`.
+2. From `build_release\Release`, in the same PowerShell that has
+   `EA_AUTH_TOKEN` / `METRICS_TOKEN` (optional), run `hft_ui.exe`. The child
+   inherits that environment. Do not start `hft_mvp.exe`.
 3. **Connections -> MT5 -> `+`**: Profile name, Feeder port, Executor port,
    Login/Password/Server (terminal reference), **Save**.
 4. **Connections -> cTrade -> `+`**: Profile name, Host name, Port,

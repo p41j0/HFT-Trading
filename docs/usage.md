@@ -235,6 +235,10 @@ cd /d C:\workspace\hft-platform\build_release\Release
 hft_ui.exe
 ```
 
+Jalankan UI dari PowerShell yang sama dengan env opsional `EA_AUTH_TOKEN`,
+`METRICS_TOKEN`, `HFT_ANCHOR_PRIVATE_KEY`; child engine mewarisi environment itu.
+Password cFIX tidak perlu env bila tersimpan di profil.
+
 Di jendela UI:
 
 1. **Connections -> MT5 -> `+`**. Isi Profile name, Feeder port,

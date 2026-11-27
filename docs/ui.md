@@ -273,8 +273,10 @@ Profile manager plus the only engine launcher in the UI.
   `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
   config path.
 - **START TRADING** requires saved selection(s), a cTrade password for
-  OneLeg, two different MT5 names for TwoLeg, and an existing config. It runs
-  `hft_mvp.exe` from the UI directory as a hidden child, stdout+stderr in
+  OneLeg, two different MT5 names for TwoLeg, and an existing config. It
+  inherits the UI process environment; the selected cTrade profile supplies
+  the cFIX password. It runs `hft_mvp.exe` from the UI directory as a hidden
+  child, stdout+stderr in
   `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`.
 - Engine argv carries an absolute config path and profile **names**; it never
   carries a password. The engine decrypts DPAPI at startup. Profile arguments
