@@ -94,6 +94,7 @@ struct SymbolEngine {
     std::vector<std::pair<std::uint64_t, Lots>> open_pos;    // ticket, volume
     std::vector<std::uint64_t>                  closing_tickets; // sent, awaiting fill
     bool          pair_armed      = false; // a leg met its MaxTP/SL (latch)
+    bool          pair_locked     = false; // both hedge legs filled + journaled
     std::uint64_t pair_id        = 0;     // R-01: journaled hedge pair id
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
@@ -1620,6 +1621,24 @@ int main(int argc, char** argv) {
         metrics_snap.sym_orders[eng->slot].fetch_add(1, std::memory_order_relaxed);
     };
 
+    // TwoLeg hedge: the sibling engine trading the other venue of the same
+    // symbol. A hedge pair is one position: arming and closing it must never
+    // be decided by one leg alone, or a winning leg can close naked while the
+    // losing sibling remains exposed.
+    const auto twin_engine = [&](SymbolEngine* e) -> SymbolEngine* {
+        if (e == nullptr || e->stg_type != "twoleg" || !e->hedge_mirror)
+            return nullptr;
+        const std::uint32_t mirror_venue =
+            e->trade_venue == cfg.slow_venue_id ? cfg.legb_venue_id
+                                                : cfg.slow_venue_id;
+        for (const auto& e2 : engines)
+            if (e2.get() != e && e2->symbol == e->symbol &&
+                e2->stg_type == "twoleg" &&
+                e2->trade_venue == mirror_venue)
+                return e2.get();
+        return nullptr;
+    };
+
     // P0 watchdog arm on every send
     const auto send_tracked = [&](const OrderRequest& o, SymbolEngine* e) {
         const auto id = venue->send_order(o);
@@ -1672,7 +1691,9 @@ int main(int argc, char** argv) {
         bool all_ok = true;
         std::vector<std::pair<std::uint64_t, Lots>> remaining;
         const Side        pside = eng->keeper.side();
-        const Px          px    = eng->last_trade_px;
+        const Px          px    = eng->last_trade_px != 0
+                                      ? eng->last_trade_px
+                                      : eng->keeper.avg_entry();
         for (const auto& [ticket, vol] : eng->open_pos) {
             OrderRequest o{};
             o.venue_id    = ticket_venue.count(ticket) ? ticket_venue[ticket]
@@ -2135,8 +2156,11 @@ int main(int argc, char** argv) {
                                             pit->mir_eng->strat.get()))
                                         tl2->begin_pair(pair_kind, entry_gap);
                                 pit->prim_eng->pair_id = pit->primary_id;
-                                if (pit->mir_eng != nullptr)
+                                pit->prim_eng->pair_locked = true;
+                                if (pit->mir_eng != nullptr) {
                                     pit->mir_eng->pair_id = pit->primary_id;
+                                    pit->mir_eng->pair_locked = true;
+                                }
                                 if (pit->mir_eng != nullptr &&
                                     pit->prim_ticket != 0 &&
                                     pit->mir_ticket != 0)
@@ -2203,6 +2227,7 @@ int main(int argc, char** argv) {
                     // all pair legs closed: re-arm the strategy's entry detection
                     eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
+                    eng->pair_locked = false;
                     if (eng->stg_type == "twoleg")
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 eng->strat.get()))
@@ -2500,6 +2525,8 @@ int main(int argc, char** argv) {
                             tl2->begin_pair(pr.pair_kind, pr.entry_gap);
                         pa->pair_id = pr.pair_id;
                         pb->pair_id = pr.pair_id;
+                        pa->pair_locked = true;
+                        pb->pair_locked = true;
                         std::printf("RECOVERY pair adopt id=%llu gap=%lld kind=%d\n",
                                     (unsigned long long)pr.pair_id,
                                     static_cast<long long>(pr.entry_gap),
@@ -2564,11 +2591,15 @@ int main(int argc, char** argv) {
             }
             if (!eng) continue;
 
-            // exit management per engine — only on the venue this engine
-            // trades (TwoLeg: engine A exits on broker-A ticks, B on B)
+            // A hedge pair may exit only after BOTH legs filled and the pair
+            // is journaled (pair_locked set). Before that a single open leg is
+            // a pending/orphaned entry, resolved by the report path — closing
+            // it here would leave its later-arriving sibling naked.
+            SymbolEngine* twin = twin_engine(eng);
             if (!eng->open_pos.empty() && eng->closing_tickets.empty() &&
                 !eng->keeper.busy(now_ns()) &&
-                tick.venue_id == eng->trade_venue) {
+                tick.venue_id == eng->trade_venue &&
+                (twin == nullptr || eng->pair_locked)) {
                 const Side        pside = eng->keeper.side();
                 const Px          pent  = eng->keeper.avg_entry();
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
@@ -2582,8 +2613,10 @@ int main(int argc, char** argv) {
                     // the hedge is held)
                     pts = pside == Side::Buy ? (px - pent) / point_px
                                              : (pent - px) / point_px;
-                    if (pts >= eng->leg_tp || pts <= -eng->leg_sl)
+                    if (pts >= eng->leg_tp || pts <= -eng->leg_sl) {
                         eng->pair_armed = true;
+                        if (twin != nullptr) twin->pair_armed = true;
+                    }
                     const std::int64_t gap_pts = static_cast<std::int64_t>(
                         std::llround(eng->strat->dev_metric()));
                     exit_now = eng->pair_armed &&
@@ -2611,21 +2644,32 @@ int main(int argc, char** argv) {
                     // WP7 MinOrderTime + Randomized Closure: exits (TP/SL,
                     // reverse gap, timer, forced close) wait until the
                     // per-position deadline. Keeps holding times non-constant.
+                    // A hedge pair closes as one unit, so the later leg's
+                    // deadline gates both.
                     const Nanos now_exit = now_ns();
-                    if (eng->close_allowed_ns != 0 &&
-                        now_exit < eng->close_allowed_ns) {
+                    Nanos hold_until = eng->close_allowed_ns;
+                    if (twin != nullptr &&
+                        twin->close_allowed_ns > hold_until)
+                        hold_until = twin->close_allowed_ns;
+                    if (hold_until != 0 && now_exit < hold_until) {
                         static Nanos last_hold_log = 0;
                         if (now_exit - last_hold_log > 2000000000LL) {
                             last_hold_log = now_exit;
                             std::printf("HOLD  [%s] exit gated %.0fms (MinOrderTime/random)\n",
                                         eng->name.c_str(),
-                                        static_cast<double>(eng->close_allowed_ns -
+                                        static_cast<double>(hold_until -
                                                            now_exit) / 1e6);
                         }
                     } else {
                         eng->close_allowed_ns = 0;
+                        if (twin != nullptr) twin->close_allowed_ns = 0;
                         // close EVERY open ticket (stacked pairs = several
-                        // positions per engine on hedging accounts)
+                        // positions per engine on hedging accounts). A twoleg
+                        // pair is one position: close the sibling leg in the
+                        // same pass so a winning leg can never run naked.
+                        if (twin != nullptr && !twin->open_pos.empty())
+                            close_all_positions(twin,
+                                                eng->exit_mode.c_str());
                         close_all_positions(eng, eng->exit_mode.c_str());
                     }
                 }

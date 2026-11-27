@@ -28,7 +28,7 @@
   "leg_tp_points": 150,
   "leg_sl_points": 600,
   "XAUUSDs.exit_mode": "combined_gap",
-  "XAUUSDs.min_gap_points": 0.0,
+  "XAUUSDs.min_gap_points": 50.0,
   "XAUUSDs.combined_target_points": 50,
   "XAUUSDs.leg_tp_points": 150,
   "XAUUSDs.leg_sl_points": 600,
