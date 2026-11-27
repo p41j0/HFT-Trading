@@ -41,6 +41,7 @@
 #include "hft/online_learner.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -213,6 +214,276 @@ private:
     bool                            audit_active_ = false;
 };
 
+std::string trim_space(std::string s) {
+    const auto ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!s.empty() && ws(static_cast<unsigned char>(s.front())))
+        s.erase(s.begin());
+    while (!s.empty() && ws(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+    return s;
+}
+
+// Optional per-run strategy overrides from the desktop UI. The file is a flat
+// key=value list outside the repo, restricted to an allow-list of strategy
+// parameters (never ports, credentials, symbols or risk limits) and validated
+// before it can shadow the repo config. UI writes it; engine prepends it so the
+// existing first-match flat lookup sees the operator values.
+bool apply_strategy_override_file(
+    const std::string& path, AppConfig& cfg, const RiskLimits& limits,
+    std::size_t* applied,
+    std::vector<std::pair<std::string, std::string>>* effective,
+    std::string* error) {
+    if (applied != nullptr) *applied = 0;
+    if (effective != nullptr) effective->clear();
+    std::ifstream in(path);
+    if (!in) {
+        if (error != nullptr) *error = "cannot open " + path;
+        return false;
+    }
+
+    const std::vector<std::string> symbols =
+        split_list(lookup_str(cfg.raw, "symbols", ""));
+    if (symbols.empty()) {
+        if (error != nullptr) *error = "config has no symbols";
+        return false;
+    }
+
+    std::map<std::string, std::string> values;
+    const auto json_number = [](const std::string& s) {
+        if (s.empty()) return false;
+        std::size_t i = 0;
+        if (s[i] == '-') ++i;
+        if (i >= s.size()) return false;
+        if (s[i] == '0') {
+            ++i;
+            if (i < s.size() && s[i] >= '0' && s[i] <= '9') return false;
+        } else if (s[i] >= '1' && s[i] <= '9') {
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        } else {
+            return false;
+        }
+        if (i < s.size() && s[i] == '.') {
+            ++i;
+            const std::size_t digits = i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i == digits) return false;
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+            const std::size_t digits = i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i == digits) return false;
+        }
+        return i == s.size();
+    };
+    std::string line;
+    std::size_t line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line_no == 1 && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        line = trim_space(line);
+        if (line.empty() || line[0] == '#') continue;
+
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": expected key=value";
+            return false;
+        }
+        const std::string key = trim_space(line.substr(0, eq));
+        const std::string val = trim_space(line.substr(eq + 1));
+        if (key.empty() || val.empty()) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": empty key or value";
+            return false;
+        }
+
+        const std::size_t dot = key.rfind('.');
+        if (dot == std::string::npos || dot == 0 || dot + 1 >= key.size()) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": expected <SYMBOL>.<parameter>";
+            return false;
+        }
+        const std::string symbol = key.substr(0, dot);
+        const std::string field  = key.substr(dot + 1);
+        bool safe_symbol = !symbol.empty();
+        for (const char c : symbol)
+            if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20)
+                safe_symbol = false;
+        if (!safe_symbol) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": unsupported symbol name";
+            return false;
+        }
+        bool known_symbol = false;
+        for (const auto& s : symbols)
+            if (s == symbol) known_symbol = true;
+        if (!known_symbol) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": symbol not in config: " + symbol;
+            return false;
+        }
+
+        const bool exit_mode = field == "exit_mode";
+        const bool numeric_field =
+            field == "min_gap_points" || field == "max_spread_points" ||
+            field == "lot" || field == "combined_target_points" ||
+            field == "leg_tp_points" || field == "leg_sl_points" ||
+            field == "min_hold_sec" || field == "random_close_from_sec" ||
+            field == "random_close_to_sec" || field == "signal_mode" ||
+            field == "commission_points";
+        if (!exit_mode && !numeric_field) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": parameter not overrideable: " + field;
+            return false;
+        }
+        if (values.count(key) != 0) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": duplicate key: " + key;
+            return false;
+        }
+
+        if (exit_mode) {
+            if (val != "combined_gap" && val != "at_mean" && val != "tpsl") {
+                if (error != nullptr)
+                    *error = "line " + std::to_string(line_no) +
+                             ": exit_mode must be combined_gap, at_mean or tpsl";
+                return false;
+            }
+            values[key] = val;
+            continue;
+        }
+
+        char* end = nullptr;
+        if (!json_number(val)) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": not a JSON number: " + val;
+            return false;
+        }
+        errno = 0;
+        const double d = std::strtod(val.c_str(), &end);
+        if (end == nullptr || *end != '\0' || errno == ERANGE ||
+            !std::isfinite(d)) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": not a finite number: " + val;
+            return false;
+        }
+
+        const bool ge0 = d >= 0.0;
+        if (field == "min_gap_points" && (!ge0 || d > 1e6)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": min_gap_points out of range";
+            return false;
+        }
+        if (field == "max_spread_points" && (!ge0 || d > 1e6)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": max_spread_points out of range";
+            return false;
+        }
+        if (field == "lot") {
+            const long long micro = std::llround(d * LOT_SCALE);
+            const double round_trip =
+                static_cast<double>(micro) / static_cast<double>(LOT_SCALE);
+            if (micro <= 0 || d > 10.0 || std::fabs(d - round_trip) > 1e-9) {
+                if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                    ": lot must be a positive 0.01 step";
+                return false;
+            }
+            if (limits.max_position_micro > 0 && micro > limits.max_position_micro) {
+                if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                    ": lot above risk max_position_micro";
+                return false;
+            }
+        }
+        if ((field == "combined_target_points" || field == "leg_tp_points" ||
+             field == "leg_sl_points") && (!ge0 || d > 1e6)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": points out of range";
+            return false;
+        }
+        if ((field == "min_hold_sec" || field == "random_close_from_sec" ||
+             field == "random_close_to_sec") && (!ge0 || d > 86400.0)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": seconds out of range";
+            return false;
+        }
+        if (field == "signal_mode" && d != 0.0 && d != 1.0) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": signal_mode must be 0 or 1";
+            return false;
+        }
+        if (field == "commission_points" && (!ge0 || d > 1e5)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": commission_points out of range";
+            return false;
+        }
+        values[key] = val;
+    }
+
+    if (values.empty()) {
+        if (error != nullptr) *error = "no overrides in " + path;
+        return false;
+    }
+
+    // Hold-time acting must stay coherent: the randomized close lower bound
+    // may not exceed its upper bound after the overrides are applied (checked
+    // per symbol so a one-sided override cannot invert the config values).
+    const auto effective_num = [&](const std::string& key,
+                                   double fallback) {
+        const auto it = values.find(key);
+        return it == values.end() ? lookup_num(cfg.raw, key, fallback)
+                                 : std::stod(it->second);
+    };
+    for (const auto& s : symbols) {
+        const double lo = effective_num(
+            s + ".random_close_from_sec", cfg.random_close_from_sec);
+        const double hi = effective_num(
+            s + ".random_close_to_sec", cfg.random_close_to_sec);
+        if (lo > hi) {
+            if (error != nullptr)
+                *error = s + ": random_close_from_sec above random_close_to_sec";
+            return false;
+        }
+    }
+
+    std::string overlay = "{\n";
+    bool first = true;
+    for (const auto& [key, value] : values) {
+        if (!first) overlay += ",\n";
+        first = false;
+        overlay += "  \"" + key + "\": ";
+        if (key.size() >= 9 &&
+            key.compare(key.size() - 9, 9, "exit_mode") == 0)
+            overlay += "\"" + value + "\"";
+        else
+            overlay += value;
+    }
+    overlay += "\n}\n";
+    cfg.raw = overlay + cfg.raw;
+
+    if (applied != nullptr) *applied = values.size();
+    if (effective != nullptr)
+        for (const auto& [key, value] : values)
+            effective->emplace_back(key, value);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -286,6 +557,8 @@ int main(int argc, char** argv) {
     std::optional<std::string> mt5_leg_arg = option_value("--mt5-profile");
     const std::optional<std::string> ctrade_arg =
         option_value("--ctrade-profile");
+    const std::optional<std::string> strategy_override_arg =
+        option_value("--strategy-override");
     const std::string cwd = []() -> std::string {
         std::error_code ec;
         const auto p = std::filesystem::current_path(ec);
@@ -436,6 +709,34 @@ int main(int argc, char** argv) {
         ctrade_loaded           = true;
     }
 
+    std::size_t strategy_override_count = 0;
+    std::string strategy_override_path;
+    std::vector<std::pair<std::string, std::string>> strategy_override_values;
+    if (strategy_override_arg) {
+        if (strategy_override_arg->empty()) {
+            std::printf("FATAL strategy override: --strategy-override "
+                        "requires a path\n");
+            return 2;
+        }
+        std::error_code ec;
+        const auto abs_path =
+            std::filesystem::absolute(*strategy_override_arg, ec);
+        strategy_override_path =
+            ec ? *strategy_override_arg : abs_path.string();
+        std::string error;
+        if (!apply_strategy_override_file(
+                strategy_override_path, cfg, limits,
+                &strategy_override_count, &strategy_override_values, &error)) {
+            std::printf("FATAL strategy override: %s: %s\n",
+                        strategy_override_path.c_str(), error.c_str());
+            return 2;
+        }
+        if (!check_config)
+            std::printf("STRATEGY override: %zu key(s) from %s\n",
+                        strategy_override_count,
+                        strategy_override_path.c_str());
+    }
+
     if (!check_config) {
         if (mt5_a_loaded)
             std::printf("PROFILE mt5 A '%s': feeder=%u executor=%u\n",
@@ -544,6 +845,14 @@ int main(int argc, char** argv) {
                     cfg.startup_cooldown_sec,
                     cfg.use_microprice ? "yes" : "no",
                     cfg.algo_execution.empty() ? "off" : cfg.algo_execution.c_str());
+        if (!strategy_override_values.empty()) {
+            std::printf("  override   : %zu key(s) from %s\n",
+                        strategy_override_values.size(),
+                        strategy_override_path.c_str());
+            for (const auto& [key, value] : strategy_override_values)
+                std::printf("               %s = %s\n", key.c_str(),
+                            value.c_str());
+        }
         std::printf("  entry      : type=%s offset=%.2f | exec_guard=%s "
                     "(%dms %d/%d) slip_guard=%s (%.1fpts %d/%d)\n",
                     cfg.entry_order_type.c_str(), cfg.entry_limit_offset_points,

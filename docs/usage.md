@@ -276,7 +276,20 @@ hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
 `--check-config` mencetak path config yang dipakai, CWD, mode, venue, port EA
 (`20003`/`21003`), simbol, risk limit, dan baris profil (password hanya
 `present`/`missing`). Ia keluar tanpa socket/thread. Exit `0` = config load,
-exit `2` = path eksplisit hilang/kosong atau profil/schedule invalid.
+exit `2` = path eksplisit hilang/kosong, profil/schedule invalid, atau file
+`--strategy-override` tidak valid.
+
+UI **Strategy Trading -> STRATEGY BASELINE** dapat menimpa sebagian parameter
+strategi per simbol tanpa mengubah file config di repo. Dengan
+`Apply baseline at START` aktif, UI menulis
+`%LOCALAPPDATA%\hft-platform\strategy_override.ini` lalu menambahkan
+`--strategy-override=<path absolut>` ke argv engine. Engine hanya menerima
+allow-list (`min_gap_points`, `max_spread_points`, `lot`, `exit_mode`,
+`combined_target_points`, `leg_tp_points`, `leg_sl_points`, dan parameter hold
+terkait), memvalidasi lot terhadap `max_position_per_symbol`, lalu menaruh
+nilai sebagai overlay di memori sebelum config dibaca. File repo, port, dan
+password tidak disentuh. Nilai efektif juga terlihat di
+`hft_mvp.exe ... --strategy-override=<path> --check-config`.
 
 ### C. Urutan proses
 

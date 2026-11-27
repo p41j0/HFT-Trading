@@ -1,5 +1,6 @@
 #include "connections_ui.hpp"
 
+#include "hft/config.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/types.hpp"
 
@@ -8,11 +9,13 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -125,6 +128,154 @@ std::string resolve_config(const std::string& raw) {
         }
     }
     return {};
+}
+
+std::string format_number(double value) {
+    std::ostringstream out;
+    out << std::setprecision(12) << std::defaultfloat << value;
+    return out.str();
+}
+
+bool baseline_values_ok(const StrategyBaseline& b, std::string* error) {
+    const auto fail = [&](const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    if (!b.loaded)
+        return fail("baseline is not loaded from the selected config");
+    if (b.symbol.empty())
+        return fail("config has no symbol");
+    for (const char c : b.symbol)
+        if (c == '"' || c == '\\' ||
+            static_cast<unsigned char>(c) < 0x20)
+            return fail("symbol has unsupported characters");
+    const double non_negative[] = {
+        b.min_gap_points, b.max_spread_points,
+        b.combined_target_points, b.leg_tp_points, b.leg_sl_points};
+    for (const double v : non_negative) {
+        if (!std::isfinite(v) || v < 0.0 || v > 1e6)
+            return fail("point values must be finite and in 0..1000000");
+    }
+    if (!std::isfinite(b.lot) || b.lot <= 0.0 || b.lot > 10.0)
+        return fail("lot must be finite and above 0");
+    const long long micro = std::llround(b.lot * LOT_SCALE);
+    if (micro <= 0 ||
+        std::fabs(b.lot * LOT_SCALE - static_cast<double>(micro)) > 1e-6)
+        return fail("lot must step by 0.01");
+    if (!std::isfinite(b.max_spread_points) || b.max_spread_points < 0.0)
+        return fail("max spread must be finite and non-negative");
+    if (b.exit_mode != "combined_gap" && b.exit_mode != "at_mean" &&
+        b.exit_mode != "tpsl")
+        return fail("exit mode must be combined_gap, at_mean or tpsl");
+    return true;
+}
+
+bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
+                            std::string* error) {
+    const bool enabled = b.enabled;
+    b.loaded = false;
+    b.source_config = cfg_path;
+    b.error.clear();
+
+    bool loaded = false;
+    const AppConfig cfg = load_app_config(cfg_path, &loaded);
+    if (!loaded) {
+        b.error = "config not loaded: " + cfg_path;
+        if (error != nullptr) *error = b.error;
+        return false;
+    }
+    const std::vector<std::string> symbols = split_list(cfg.symbols);
+    if (symbols.empty()) {
+        b.error = "config has no symbols";
+        if (error != nullptr) *error = b.error;
+        return false;
+    }
+    const std::string symbol = symbols.front();
+    const std::string prefix = symbol + ".";
+
+    const std::filesystem::path risk_path =
+        std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
+    const RiskLimits limits = load_risk_limits(risk_path.string());
+
+    b.symbol            = symbol;
+    b.min_gap_points    = lookup_num(cfg.raw, prefix + "min_gap_points",
+                                      cfg.min_gap_points);
+    b.max_spread_points = lookup_num(cfg.raw, prefix + "max_spread_points",
+                                      limits.max_spread_points);
+    b.lot               = lookup_num(cfg.raw, prefix + "lot", cfg.lot);
+    b.exit_mode         = lookup_str(cfg.raw, prefix + "exit_mode",
+                                     "combined_gap");
+    b.combined_target_points =
+        lookup_num(cfg.raw, prefix + "combined_target_points", 30.0);
+    b.leg_tp_points =
+        lookup_num(cfg.raw, prefix + "leg_tp_points", 3000.0);
+    b.leg_sl_points =
+        lookup_num(cfg.raw, prefix + "leg_sl_points", 3000.0);
+    b.loaded = true;
+    b.enabled = enabled;
+
+    std::string message;
+    if (!baseline_values_ok(b, &message)) {
+        b.loaded = false;
+        b.error = message;
+        if (error != nullptr) *error = message;
+        return false;
+    }
+    return true;
+}
+
+bool write_strategy_override(const std::string& cfg_path,
+                             const StrategyBaseline& b,
+                             std::string* out_path, std::string* error) {
+    if (out_path != nullptr) out_path->clear();
+    const auto fail = [&](const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    std::string values_error;
+    if (!baseline_values_ok(b, &values_error)) return fail(values_error);
+    if (b.source_config != cfg_path)
+        return fail("baseline was loaded from another config; reload it first");
+
+    bool cfg_loaded = false;
+    const AppConfig cfg = load_app_config(cfg_path, &cfg_loaded);
+    if (!cfg_loaded) return fail("config not loaded: " + cfg_path);
+    bool symbol_found = false;
+    for (const auto& s : split_list(cfg.symbols))
+        if (s == b.symbol) symbol_found = true;
+    if (!symbol_found) return fail("symbol not in config: " + b.symbol);
+
+    const std::filesystem::path risk_path =
+        std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
+    const RiskLimits limits = load_risk_limits(risk_path.string());
+    const long long micro = std::llround(b.lot * LOT_SCALE);
+    if (limits.max_position_micro > 0 &&
+        micro > limits.max_position_micro)
+        return fail("lot exceeds risk max_position_per_symbol");
+
+    const std::filesystem::path out =
+        std::filesystem::path(state_dir()) / "strategy_override.ini";
+    std::ofstream file(out, std::ios::trunc);
+    if (!file) return fail("cannot write " + out.string());
+    file << "# Generated by hft_ui Strategy Trading at START.\n"
+         << "# Source config: " << cfg_path << "\n"
+         << "# Only strategy/risk thresholds; no ports or passwords.\n"
+         << b.symbol << ".min_gap_points="
+         << format_number(b.min_gap_points) << "\n"
+         << b.symbol << ".max_spread_points="
+         << format_number(b.max_spread_points) << "\n"
+         << b.symbol << ".lot=" << format_number(b.lot) << "\n"
+         << b.symbol << ".exit_mode=" << b.exit_mode << "\n"
+         << b.symbol << ".combined_target_points="
+         << format_number(b.combined_target_points) << "\n"
+         << b.symbol << ".leg_tp_points="
+         << format_number(b.leg_tp_points) << "\n"
+         << b.symbol << ".leg_sl_points="
+         << format_number(b.leg_sl_points) << "\n";
+    file.flush();
+    if (!file) return fail("write failed: " + out.string());
+    if (out_path != nullptr) *out_path = out.string();
+    return true;
 }
 
 std::filesystem::path find_engine_exe() {
@@ -637,6 +788,25 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
         return false;
     }
 
+    std::string override_path;
+    if (prefs.baseline.enabled) {
+        if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg) {
+            std::string load_error;
+            if (!load_strategy_baseline(cfg, prefs.baseline, &load_error)) {
+                if (error != nullptr)
+                    *error = "strategy baseline: " + load_error;
+                return false;
+            }
+        }
+        std::string write_error;
+        if (!write_strategy_override(cfg, prefs.baseline, &override_path,
+                                    &write_error)) {
+            if (error != nullptr)
+                *error = "strategy override: " + write_error;
+            return false;
+        }
+    }
+
     std::string command = quote_arg(engine.string()) + " --config=" +
                           quote_arg(cfg) + " --mt5-profile-a=" +
                           quote_arg(mt5_a->name);
@@ -645,6 +815,8 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     } else {
         command += " --mt5-profile-b=" + quote_arg(mt5_b->name);
     }
+    if (!override_path.empty())
+        command += " --strategy-override=" + quote_arg(override_path);
 
     const std::string log_path = state_dir() + "\\engine_ui_last.log";
     SECURITY_ATTRIBUTES sa{};
@@ -934,8 +1106,13 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     else
         text_colored(kPositive, "config: " + resolved);
 
-    ImGui::Spacing();
-    ImGui::Separator();
+    if (!resolved.empty() &&
+        prefs.baseline.source_config != resolved) {
+        std::string load_error;
+        if (!load_strategy_baseline(resolved, prefs.baseline, &load_error))
+            prefs.baseline.error = load_error;
+    }
+
     ImGui::Spacing();
 
     const Mt5Profile* a = find_mt5(prefs.mt5_profile_a);
@@ -976,6 +1153,14 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
 
     std::string block;
+    std::string baseline_block;
+    if (!resolved.empty() && prefs.baseline.enabled) {
+        std::string baseline_error;
+        if (!prefs.baseline.loaded)
+            baseline_block = "Strategy baseline is not loaded; reload it.";
+        else if (!baseline_values_ok(prefs.baseline, &baseline_error))
+            baseline_block = "Strategy baseline: " + baseline_error;
+    }
     if (observer)
         block = "Observer UI cannot start the engine.";
     else if (engine_live)
@@ -993,6 +1178,8 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         block = "TwoLeg needs two different MT5 profiles.";
     else if (prefs.strategy == 0 && c != nullptr && c->password.empty())
         block = "cTrade password is empty; edit the profile and Save.";
+    else if (!baseline_block.empty())
+        block = baseline_block;
     else if (resolved.empty())
         block = "Engine config path does not exist.";
 
@@ -1020,6 +1207,146 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     if (!block.empty()) {
         ImGui::SameLine();
         text_colored(kWarn, block);
+    } else if (!resolved.empty() && prefs.baseline.loaded) {
+        ImGui::SameLine();
+        char baseline_note[160] = {};
+        std::snprintf(
+            baseline_note, sizeof(baseline_note),
+            "baseline %s | gap %.2f | spread %.2f | lot %.2f",
+            prefs.baseline.enabled ? "ON" : "OFF",
+            prefs.baseline.min_gap_points,
+            prefs.baseline.max_spread_points, prefs.baseline.lot);
+        text_colored(prefs.baseline.enabled ? kMuted : kWarn, baseline_note);
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    if (resolved.empty()) {
+        section_label("STRATEGY BASELINE");
+        text_colored(kMuted, "Select a valid engine config to load the baseline.");
+    } else {
+        if (!prefs.baseline.loaded && !prefs.baseline.error.empty())
+            text_colored(kNegative, "baseline: " + prefs.baseline.error);
+
+        char header[384] = {};
+        std::snprintf(
+            header, sizeof(header),
+            "STRATEGY BASELINE | %s | gap %.2f | spread %.2f | lot %.2f | "
+            "target %.2f | TP %.2f | SL %.2f | %s###bl_section",
+            prefs.baseline.symbol.c_str(), prefs.baseline.min_gap_points,
+            prefs.baseline.max_spread_points, prefs.baseline.lot,
+            prefs.baseline.combined_target_points,
+            prefs.baseline.leg_tp_points, prefs.baseline.leg_sl_points,
+            prefs.baseline.exit_mode.c_str());
+
+        if (ImGui::CollapsingHeader(header)) {
+            ImGui::TextDisabled(
+                "Runtime override at START; the repo config is never modified.");
+            ImGui::BeginDisabled(!prefs.baseline.loaded);
+            const char* modes[] = {"combined_gap", "at_mean", "tpsl"};
+            int mode_index = 0;
+            for (int i = 0; i < 3; ++i)
+                if (prefs.baseline.exit_mode == modes[i]) mode_index = i;
+
+            if (ImGui::BeginTable("##bl_grid", 4,
+                                  ImGuiTableFlags_SizingFixedFit |
+                                      ImGuiTableFlags_PadOuterX)) {
+                ImGui::TableSetupColumn(
+                    "l1", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+                ImGui::TableSetupColumn(
+                    "v1", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+                ImGui::TableSetupColumn(
+                    "l2", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+                ImGui::TableSetupColumn(
+                    "v2", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Min gap (pt)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_gap",
+                                   &prefs.baseline.min_gap_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Max spread (pt)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_spread",
+                                   &prefs.baseline.max_spread_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Lot");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_lot", &prefs.baseline.lot,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Combined target (pt)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_target",
+                                   &prefs.baseline.combined_target_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Leg TP (pt)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_tp", &prefs.baseline.leg_tp_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Leg SL (pt)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_sl", &prefs.baseline.leg_sl_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Exit mode");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##bl_exit", modes[mode_index])) {
+                    for (int i = 0; i < 3; ++i) {
+                        const bool active = mode_index == i;
+                        if (ImGui::Selectable(modes[i], active)) {
+                            prefs.baseline.exit_mode = modes[i];
+                            prefs.dirty = true;
+                        }
+                        if (active) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndDisabled();
+        }
+
+        if (ImGui::Checkbox("Apply baseline at START##bl_apply",
+                            &prefs.baseline.enabled))
+            prefs.dirty = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Reload from config##bl_reload")) {
+            std::string load_error;
+            if (!load_strategy_baseline(resolved, prefs.baseline, &load_error))
+                notice("baseline reload failed: " + load_error);
+            else
+                notice("baseline reloaded from " + resolved);
+        }
+        if (!prefs.baseline.enabled)
+            text_colored(kMuted,
+                         "Baseline override is off: START uses the config file unchanged.");
     }
 
     ImGui::Spacing();

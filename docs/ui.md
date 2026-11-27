@@ -272,6 +272,17 @@ Profile manager plus the only engine launcher in the UI.
 - **Strategy Trading** picks `OneLeg` (cTrade quote + MT5 A execution) or
   `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
   config path.
+- **STRATEGY BASELINE** shows the effective per-symbol `min_gap_points`,
+  `max_spread_points`, `lot`, `exit_mode`, `combined_target_points`,
+  `leg_tp_points` and `leg_sl_points` loaded from the selected config and its
+  sibling `risk_limits.json`. `Edit baseline parameters` exposes the fields;
+  `Reload from config` discards edits. With `Apply baseline at START` checked,
+  **START TRADING** writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini`
+  (outside the repo) and appends `--strategy-override=<path>`. The engine
+  validates that allow-list and the lot against
+  `max_position_per_symbol`, then prepends it to its in-memory config. Repo
+  config files are never modified and the override contains no ports or
+  passwords.
 - **START TRADING** requires saved selection(s), a cTrade password for
   OneLeg, two different MT5 names for TwoLeg, and an existing config. It
   inherits the UI process environment; the selected cTrade profile supplies
@@ -486,6 +497,10 @@ and similar ASCII are expected (the name is appended verbatim).
 - The scheduler is config-file only: there is no UI editing path, no holiday
   calendar and no automatic DST conversion (all times are UTC). News windows
   are absolute timestamps, not recurring events.
+- Strategy Baseline edits the first symbol in the selected config only and is
+  session-scoped (reloaded from the config at the next UI start). It cannot
+  change symbols, venues, ports, risk limits or passwords; the engine keeps
+  those in the repo config/profile store.
 - The Backtester runner simulates the config's strategies and writes reports
   under its own state directory; it is not a tick-by-tick reconstruction of
   the live session and does not replay encrypted TFWE journals. TwoLeg is not

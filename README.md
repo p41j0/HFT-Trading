@@ -51,6 +51,14 @@ fill the fields, press **Save**, then choose the strategy and profiles under
 the bridge within ~500 ms. Engine argv carries the absolute config path and
 profile names only, never passwords. Closing the UI does not stop the engine.
 
+The same panel exposes **STRATEGY BASELINE** (min gap, max spread, lot, exit
+mode, combined target, leg TP/SL of the first symbol in the selected config).
+When `Apply baseline at START` is checked, the UI writes the values to
+`%LOCALAPPDATA%\hft-platform\strategy_override.ini`, outside the repo, and adds
+`--strategy-override=<path>`. The engine validates the allow-list and the risk
+lot cap before prepending the values to its in-memory config; repo config files
+are never modified and the override contains no ports or passwords.
+
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
 
