@@ -192,6 +192,14 @@ struct AppConfig {
     // for `emergency_resume_sec`. 0 = disabled.
     double        emergency_reconciler_sec = 5.0;
     double        emergency_resume_sec     = 60.0;
+    // S10: Smart Close. If the adverse difference between the signal price
+    // and the actual entry fill consumes `smart_close_slippage_pct` percent
+    // of the entry edge (in points), the position is closed immediately
+    // instead of waiting for TP/SL. With adjust_tpsl the surviving target is
+    // measured from the fill so the slippage is not paid twice.
+    bool          smart_close_enabled      = false;
+    double        smart_close_slippage_pct = 80.0;
+    bool          smart_close_adjust_tpsl  = true;
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
     // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)

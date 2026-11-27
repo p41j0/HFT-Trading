@@ -104,11 +104,15 @@ void MomentumArbitrageStrategy::evaluate() {
         sig.side            = Side::Buy;  // fast leading up: slow should catch up
         sig.reference_price = slow_.ask;
         sig.confidence      = conf_for(buy_gap_px);
+        sig.edge_points     = static_cast<double>(buy_gap_px) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
     } else if (sell_gap_px <= -threshold_px) {
         sig.side            = Side::Sell; // fast leading down
         sig.reference_price = slow_.bid;
         sig.confidence      = conf_for(-sell_gap_px);
+        sig.edge_points     = static_cast<double>(-sell_gap_px) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
     }
     // NOTE: no side effect beyond pending_ - poll_signal() is consumed per tick.
@@ -175,6 +179,8 @@ void MeanReversionStrategy::evaluate() {
         sig.confidence      = std::min(
             1.0, static_cast<double>(-dev) /
                      static_cast<double>(2 * entry_dev_points_ * point_px_));
+        sig.edge_points     = static_cast<double>(-dev) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
     } else if (dev >= entry_dev_points_ * point_px_) {
         sig.side            = Side::Sell; // above the mean: revert down expected
@@ -182,6 +188,8 @@ void MeanReversionStrategy::evaluate() {
         sig.confidence      = std::min(
             1.0, static_cast<double>(dev) /
                      static_cast<double>(2 * entry_dev_points_ * point_px_));
+        sig.edge_points     = static_cast<double>(dev) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
     }
 }

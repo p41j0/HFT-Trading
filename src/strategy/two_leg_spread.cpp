@@ -69,6 +69,8 @@ void TwoLegSpreadStrategy::evaluate() {
         sig.confidence      = std::min(
             1.0, static_cast<double>(spread_b_gap) /
                      static_cast<double>(2 * min_gap));
+        sig.edge_points     = static_cast<double>(spread_b_gap) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
         pair_kind_      = 0;                  // buy A / sell B
         pair_entry_gap_ = spread_b_gap;       // locked entry gap
@@ -79,6 +81,8 @@ void TwoLegSpreadStrategy::evaluate() {
         sig.confidence      = std::min(
             1.0, static_cast<double>(spread_a_gap) /
                      static_cast<double>(2 * min_gap));
+        sig.edge_points     = static_cast<double>(spread_a_gap) /
+                              static_cast<double>(point_px_);
         pending_ = sig;
         pair_kind_      = 1;                  // buy B / sell A
         pair_entry_gap_ = spread_a_gap;

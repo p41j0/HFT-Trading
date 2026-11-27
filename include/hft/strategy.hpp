@@ -20,6 +20,10 @@ struct Signal {
     Lots          qty             = 0;   // micro-lots
     Px            reference_price = 0;
     double        confidence      = 0.0; // 0..1
+    // S10: edge available when the signal fired, in points (gap for the
+    // arbitrage families, deviation for meanrev). 0 = not reported; the
+    // engine then falls back to its configured minimum gap.
+    double        edge_points     = 0.0;
 };
 
 class IStrategy {

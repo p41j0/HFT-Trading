@@ -220,6 +220,12 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_num(s, "emergency_reconciler_sec", cfg.emergency_reconciler_sec);
     cfg.emergency_resume_sec =
         get_num(s, "emergency_resume_sec", cfg.emergency_resume_sec);
+    cfg.smart_close_enabled =
+        get_int(s, "smart_close_enabled", 0) != 0;
+    cfg.smart_close_slippage_pct =
+        get_num(s, "smart_close_slippage_pct", cfg.smart_close_slippage_pct);
+    cfg.smart_close_adjust_tpsl =
+        get_int(s, "smart_close_adjust_tpsl", 1) != 0;
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
     cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);

@@ -110,6 +110,7 @@ int main() {
             CHECK(sig->venue_id == 2);
             CHECK(sig->qty == 1); // 0.01 lot in micro-lots
             CHECK(sig->reference_price == 108455000);
+            CHECK(sig->edge_points >= 25.0); // S10: edge reported in points
         }
     }
 
@@ -824,6 +825,7 @@ int main() {
         auto sig = mr.poll_signal();
         CHECK(sig.has_value());
         if (sig) CHECK(sig->side == Side::Buy);
+        if (sig) CHECK(sig->edge_points >= 30.0); // S10: deviation edge
         // spike 40 points above the mean -> SELL signal
         mr.on_tick(make_tick(2, base + 40000, base + 40000 + 1000));
         sig = mr.poll_signal();
@@ -847,7 +849,10 @@ int main() {
                        "\"GBPUSD.entry_dev_points\":40,"
                        "\"schedule_close_all\":\"1\","
                        "\"emergency_reconciler_sec\":30,"
-                       "\"emergency_resume_sec\":120}", f);
+                       "\"emergency_resume_sec\":120,"
+                       "\"smart_close_enabled\":1,"
+                       "\"smart_close_slippage_pct\":75,"
+                       "\"smart_close_adjust_tpsl\":0}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -855,6 +860,9 @@ int main() {
         CHECK(cfg.schedule_close_all);
         CHECK(cfg.emergency_reconciler_sec == 30.0);
         CHECK(cfg.emergency_resume_sec == 120.0);
+        CHECK(cfg.smart_close_enabled);
+        CHECK(cfg.smart_close_slippage_pct == 75.0);
+        CHECK(!cfg.smart_close_adjust_tpsl);
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
@@ -1284,6 +1292,7 @@ int main() {
             CHECK(sig->side == Side::Buy);
             CHECK(sig->reference_price == 108452000);
             CHECK(sig->qty == 1);
+            CHECK(sig->edge_points == 78.0); // S10: gross signal gap
         }
 
         // A rises to B's level, then B falls back down: A.bid(108530000) -

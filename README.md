@@ -180,6 +180,12 @@ optional `EA_AUTH_TOKEN`).
   clears the local book and pauses new entries for `emergency_resume_sec`
   (default `60`). Requests are skipped while any order, close or pair is in
   flight; stale snapshots are discarded. Disabled in account fan-out mode.
+- Smart Close (S10, off by default): `smart_close_enabled` closes a leg (or
+  the whole hedge pair, judged on both legs) as soon as the adverse
+  difference between the signal price and the fill reaches
+  `smart_close_slippage_pct` (default `80`) percent of the signal edge.
+  `smart_close_adjust_tpsl` (default `true`) measures TP/SL from the fill,
+  so the same slippage is not paid twice.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

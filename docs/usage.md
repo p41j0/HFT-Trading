@@ -137,6 +137,12 @@ compliance/recovery: `compliance_path`, `compliance_retention_days`,
 `max_clock_offset_ms`, `emergency_reconciler_sec` (default `5`, `0` = off) dan
 `emergency_resume_sec` (default `60`).
 
+Smart Close (S10, default off): `smart_close_enabled` menutup leg/pair segera
+bila slippage entry yang merugikan mencapai `smart_close_slippage_pct`
+(default `80`) persen dari edge sinyal. `smart_close_adjust_tpsl` (default
+`true`) mengukur TP/SL dari harga fill, sehingga slippage tidak dibebankan dua
+kali (TP menyusut, SL melebar sebesar slippage).
+
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
@@ -398,6 +404,7 @@ Log yang perlu dikenal:
 | `EMERGENCY missing/volume/side/unknown …` | AUDIT periodik berbeda dari buku engine; alasan ditulis per tiket | engine langsung menutup tiket broker + entry pause `emergency_resume_sec` |
 | `EMERGENCY close …` / `journal close …` / `book reset …` | flatten darurat dijalankan: tiket ditutup, journal ditutup, buku lokal di-reset | cek `ea audit` = 0 dan kedua jurnal sebelum entry lagi |
 | `EMERGENCY discard stale audit` | snapshot AUDIT datang setelah REPORT baru atau lewat 2× interval; tidak dipakai | tidak ada aksi |
+| `SMART close …` | slippage entry menyerap ambang edge; posisi/pair langsung ditutup (S10) | tidak ada aksi; cek kualitas fill bila sering |
 | `ALGO cancelled … entries gated` | STOP/Pause/Flatten membatalkan slice TWAP/VWAP yang belum terkirim | tidak ada aksi |
 | `CLOCK offset-ms=… limit=…` | jam host vs exchange melewati `max_clock_offset_ms` | sinkronkan waktu host (NTP) |
 

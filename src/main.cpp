@@ -101,6 +101,13 @@ struct SymbolEngine {
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
     Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
     Nanos         emergency_resume_ns = 0; // S7: no entries until broker book matches
+    // S10: entry slippage accounting. `entry_slip_pts` is the adverse fill
+    // vs signal price of the newest fill, `exit_slip_pts` the amount the
+    // tpsl/combined target is shifted by (pair = sum of both legs).
+    std::int64_t  entry_slip_pts  = 0;
+    std::int64_t  entry_edge_pts  = 0;
+    std::int64_t  exit_slip_pts   = 0;
+    bool          smart_close_fired = false;
     std::uint64_t closes          = 0;
     std::uint64_t orders_sent     = 0;
     std::uint64_t signals         = 0;     // strategy signals since start (UI)
@@ -606,6 +613,12 @@ int main(int argc, char** argv) {
                     "0 (off) or >= 1\n");
         return 2;
     }
+    if (cfg.smart_close_slippage_pct < 1.0 ||
+        cfg.smart_close_slippage_pct > 100.0) {
+        std::printf("FATAL config: smart_close_slippage_pct must be "
+                    "1..100\n");
+        return 2;
+    }
 
     if (cfg_explicit && !cfg_loaded) {
         std::error_code ec;
@@ -901,6 +914,10 @@ int main(int argc, char** argv) {
                         : (cfg.fanout_ea_ports.empty()
                                ? ""
                                : " (off: account fanout)"));
+        std::printf("  smart close : %s pct=%.0f%% adjust_tpsl=%s\n",
+                    cfg.smart_close_enabled ? "on" : "off",
+                    cfg.smart_close_slippage_pct,
+                    cfg.smart_close_adjust_tpsl ? "on" : "off");
         std::printf("  risk       : daily=%.2f pos_micro=%lld orders/h=%d "
                     "spacing=%ds open=%d spread=%.1f\n",
                     limits.max_daily_loss,
@@ -1634,6 +1651,7 @@ int main(int argc, char** argv) {
     std::unordered_map<std::uint64_t, SymbolEngine*> order_owner_;
     std::unordered_map<std::uint64_t, bool> resting_orders; // limit/stop live
     std::unordered_map<std::uint64_t, Px>   order_ref;      // signal ref px per id
+    std::unordered_map<std::uint64_t, double> order_edge;   // S10: signal edge pts per id
     std::unordered_map<std::uint64_t, Side> order_side;     // signal side per id
     hft::DrawdownGuard dd_guard;
     std::unordered_map<std::string, hft::VolatilityFilter> vol_filters;
@@ -1649,6 +1667,7 @@ int main(int argc, char** argv) {
         std::string engine;
         std::uint32_t venue = 0;
         Px ref = 0;
+        double edge = 0.0; // S10: strategy edge at signal, points
         OrderType type = OrderType::Market;
         Px price = 0;
     };
@@ -2077,7 +2096,14 @@ int main(int argc, char** argv) {
             ojournal.append_send(id, o.symbol, o.side, o.qty, o.limit_price,
                                  o.venue_id, now_ns());
             resting_orders[id] = (o.type != OrderType::Market);
-            order_ref[id] = o.limit_price;
+            Px expected = o.limit_price;
+            if (expected <= 0) {
+                const auto qit = venue_quotes.find(o.venue_id);
+                if (qit != venue_quotes.end())
+                    expected = o.side == Side::Buy ? qit->second.ask
+                                                   : qit->second.bid;
+            }
+            order_ref[id] = expected;
             order_side[id] = o.side;
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
@@ -2326,6 +2352,10 @@ int main(int argc, char** argv) {
             e->pair_locked  = false;
             e->close_allowed_ns = 0;
             e->entry_filled_ns  = 0;
+            e->entry_slip_pts   = 0;
+            e->entry_edge_pts   = 0;
+            e->exit_slip_pts    = 0;
+            e->smart_close_fired = false;
             e->keeper.reset_position();
             metrics_snap.sym_net_lots[e->slot].store(
                 0, std::memory_order_relaxed);
@@ -2510,6 +2540,11 @@ int main(int argc, char** argv) {
                 const auto oref = order_ref.find(rep->client_order_id);
                 const auto oside = order_side.find(rep->client_order_id);
                 const Side osd = oside != order_side.end() ? oside->second : eng->keeper.side();
+                const Px report_ref_px =
+                    oref != order_ref.end() ? oref->second : 0;
+                const auto oedge = order_edge.find(rep->client_order_id);
+                const double report_edge_pts =
+                    oedge != order_edge.end() ? oedge->second : 0.0;
                 if (oref != order_ref.end() && rep->position_id != 0 &&
                     std::strcmp(rep->status, "FILLED") == 0 &&
                     rep->avg_price > 0 && oref->second > 0) {
@@ -2556,6 +2591,7 @@ int main(int argc, char** argv) {
                 }
                 order_ref.erase(rep->client_order_id);
                 order_side.erase(rep->client_order_id);
+                order_edge.erase(rep->client_order_id);
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
@@ -2827,9 +2863,36 @@ int main(int argc, char** argv) {
                         it->second = rep->filled_qty; // partial-fill volume update
                     } else {
                         op.emplace_back(rep->position_id, rep->filled_qty);
+                        // S10: measure this entry fill against the signal
+                        // reference (market orders with no reference fall
+                        // back to the venue best quote in send_tracked).
+                        eng->entry_slip_pts = 0;
+                        eng->entry_edge_pts = 0;
+                        if (report_ref_px > 0 && rep->avg_price > 0) {
+                            const double adverse =
+                                osd == Side::Buy
+                                    ? static_cast<double>(rep->avg_price -
+                                                          report_ref_px)
+                                    : static_cast<double>(report_ref_px -
+                                                          rep->avg_price);
+                            eng->entry_slip_pts =
+                                adverse > 0.0
+                                    ? static_cast<std::int64_t>(
+                                          std::llround(adverse / point_px))
+                                    : 0;
+                            eng->entry_edge_pts =
+                                report_edge_pts > 0.0
+                                    ? static_cast<std::int64_t>(std::llround(
+                                          report_edge_pts))
+                                    : static_cast<std::int64_t>(std::llround(
+                                          cfg.min_gap_points));
+                        }
                         journal.append_open(eng->symbol, rep->position_id,
                                             eng->keeper.side(), rep->filled_qty,
                                             rep->avg_price, now_ns());
+                        if (cfg.smart_close_adjust_tpsl &&
+                            eng->stg_type != "twoleg")
+                            eng->exit_slip_pts = eng->entry_slip_pts;
                         const Nanos filled_at = now_ns();
                         eng->entry_filled_ns = filled_at;
                         // Phase 0: MinOrderTime + Randomized Closure deadline.
@@ -2848,11 +2911,73 @@ int main(int argc, char** argv) {
                                         static_cast<long long>(eng->hold_policy.jitter_to_ms));
                     }
                 }
+                // S10 Smart Close: a fill that consumed the configured share
+                // of the signal edge is not left waiting for TP/SL. A pair is
+                // judged on both legs' total adverse slippage.
+                if (cfg.smart_close_enabled && !eng->smart_close_fired &&
+                    !eng->open_pos.empty() && eng->entry_edge_pts > 0) {
+                    SymbolEngine* smart_twin = nullptr;
+                    std::int64_t  slip_pts = eng->entry_slip_pts;
+                    std::int64_t  edge_pts = eng->entry_edge_pts;
+                    if (eng->stg_type == "twoleg") {
+                        smart_twin = twin_engine(eng);
+                        if (smart_twin == nullptr ||
+                            !smart_twin->pair_locked ||
+                            smart_twin->open_pos.empty())
+                            smart_twin = nullptr;
+                        else {
+                            slip_pts += smart_twin->entry_slip_pts;
+                            if (smart_twin->entry_edge_pts > edge_pts)
+                                edge_pts = smart_twin->entry_edge_pts;
+                        }
+                    }
+                    if (smart_twin != nullptr ||
+                        eng->stg_type != "twoleg") {
+                        const double trigger =
+                            cfg.smart_close_slippage_pct * 0.01 *
+                            static_cast<double>(edge_pts);
+                        if (static_cast<double>(slip_pts) >= trigger) {
+                            eng->exit_slip_pts =
+                                cfg.smart_close_adjust_tpsl ? slip_pts : 0;
+                            eng->smart_close_fired = true;
+                            if (smart_twin != nullptr) {
+                                smart_twin->exit_slip_pts =
+                                    eng->exit_slip_pts;
+                                smart_twin->smart_close_fired = true;
+                                std::printf(
+                                    "SMART close [%s+%s] slip=%lldpt "
+                                    "edge=%lldpt (%.0f%%) - pair flat\n",
+                                    eng->name.c_str(),
+                                    smart_twin->name.c_str(),
+                                    static_cast<long long>(slip_pts),
+                                    static_cast<long long>(edge_pts),
+                                    cfg.smart_close_slippage_pct);
+                                close_all_positions(smart_twin,
+                                                    "smart close");
+                            } else {
+                                std::printf(
+                                    "SMART close [%s] slip=%lldpt "
+                                    "edge=%lldpt (%.0f%%)\n",
+                                    eng->name.c_str(),
+                                    static_cast<long long>(slip_pts),
+                                    static_cast<long long>(edge_pts),
+                                    cfg.smart_close_slippage_pct);
+                            }
+                            ui_audit(hft::UiAudit_Close, eng->name,
+                                     "SMART CLOSE - entry slippage ate the edge");
+                            close_all_positions(eng, "smart close");
+                        }
+                    }
+                }
                 if (eng->open_pos.empty()) {
                     // all pair legs closed: re-arm the strategy's entry detection
                     eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
                     eng->pair_locked = false;
+                    eng->entry_slip_pts = 0;
+                    eng->entry_edge_pts = 0;
+                    eng->exit_slip_pts = 0;
+                    eng->smart_close_fired = false;
                     if (eng->stg_type == "twoleg")
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 eng->strat.get()))
@@ -3034,6 +3159,7 @@ int main(int argc, char** argv) {
                 const auto cid = send_tracked(co, aeng);
                 if (cid != 0) {
                     bind_order(cid, aeng);
+                    order_edge[cid] = qit->edge;
                     aeng->keeper.register_order(cid, false, co.side, co.qty,
                                                 co.limit_price);
                     std::printf("ALGO  child %zu/%zu [%s] %s id=%llu\n",
@@ -3298,8 +3424,13 @@ int main(int argc, char** argv) {
                     }
                     const std::int64_t gap_pts = static_cast<std::int64_t>(
                         std::llround(eng->strat->dev_metric()));
+                    const std::int64_t target =
+                        eng->combined_target +
+                        (cfg.smart_close_adjust_tpsl
+                             ? eng->exit_slip_pts
+                             : 0);
                     exit_now = eng->pair_armed &&
-                               gap_pts >= eng->combined_target;
+                               gap_pts >= target;
                 } else if (eng->exit_mode == "at_mean") {
                     pts = static_cast<std::int64_t>(std::llround(
                         eng->strat->dev_metric()));
@@ -3307,7 +3438,15 @@ int main(int argc, char** argv) {
                 } else {
                     pts = pside == Side::Buy ? (px - pent) / point_px
                                              : (pent - px) / point_px;
-                    exit_now = pts >= tp_pts || pts <= -sl_pts;
+                    std::int64_t eff_tp = tp_pts;
+                    std::int64_t eff_sl = sl_pts;
+                    if (cfg.smart_close_adjust_tpsl &&
+                        eng->exit_slip_pts > 0) {
+                        eff_tp -= eng->exit_slip_pts;
+                        if (eff_tp < 1) eff_tp = 1;
+                        eff_sl += eng->exit_slip_pts;
+                    }
+                    exit_now = pts >= eff_tp || pts <= -eff_sl;
                 }
                 // dedicated close test: force the exit N seconds after the
                 // entry fill, regardless of TP/SL
@@ -3358,6 +3497,9 @@ int main(int argc, char** argv) {
 
             if (auto sig = eng->strat->poll_signal()) {
                 ++eng->signals; // count even when a gate below blocks it
+                const double sig_edge_pts =
+                    sig->edge_points > 0.0 ? sig->edge_points
+                                           : cfg.min_gap_points;
                 // startup readiness gate — no entries until everything wired
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
@@ -3564,6 +3706,7 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         bind_order(sorid, eng);
+                        order_edge[sorid] = sig_edge_pts;
                         eng->keeper.register_order(sorid, false, so.side, so.qty, so.limit_price);
                         std::printf("OPEN  SOR [%s] venue=%u %s %s id=%llu | ",
                                     eng->name.c_str(), sl.venue_id,
@@ -3618,6 +3761,7 @@ int main(int argc, char** argv) {
                     ap.side = sig->side;
                     ap.venue = o.venue_id;
                     ap.ref = o.limit_price;
+                    ap.edge = sig_edge_pts;
                     ap.type = o.type;
                     ap.price = o.limit_price;
                     ap.engine = eng->name;
@@ -3642,6 +3786,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 bind_order(id, eng);
+                order_edge[id] = sig_edge_pts;
                 eng->keeper.register_order(id, /*is_exit=*/false, sig->side,
                                            sig->qty, sig->reference_price);
                 std::printf("OPEN  sent [%s] %s ref=%s conf=%.2f id=%llu\n",
@@ -3670,6 +3815,7 @@ int main(int argc, char** argv) {
                                            false, false});
                     if (mid != 0) {
                         bind_order(mid, twin);
+                        order_edge[mid] = sig_edge_pts;
                         twin->keeper.register_order(mid, /*is_exit=*/false,
                                                     m.side, m.qty, 0);
                         std::printf("MIRROR sent [%s] %s %s id=%llu (parallel)\n",
