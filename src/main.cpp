@@ -158,6 +158,47 @@ class MultiVenueExecutor final : public IOrderVenue {public:
         return any;
     }
 
+    // Recovery: one logical symbol can sit on several EAs (TwoLeg
+    // broker A + B). Broadcast the request but return a single snapshot only
+    // after every auditing member answered; otherwise the first reply would
+    // look flat on the sibling and the plan would drop its tickets as stale.
+    void request_audit(const char* symbol) override {
+        audit_symbol_ = symbol != nullptr ? symbol : "";
+        audit_tickets_.clear();
+        audit_waiting_.clear();
+        audit_active_ = false;
+        for (IOrderVenue* m : members_) {
+            if (dynamic_cast<EaOrderVenue*>(m) == nullptr) continue;
+            m->request_audit(symbol);
+            audit_waiting_.push_back(m);
+        }
+        audit_active_ = !audit_symbol_.empty() && !audit_waiting_.empty();
+    }
+
+    bool take_audit(TerminalSnapshot& out) override {
+        if (!audit_active_) return false;
+        for (auto it = audit_waiting_.begin(); it != audit_waiting_.end();) {
+            TerminalSnapshot part{};
+            if (!(*it)->take_audit(part)) {
+                ++it;
+                continue;
+            }
+            audit_tickets_.insert(audit_tickets_.end(), part.tickets.begin(),
+                                 part.tickets.end());
+            it = audit_waiting_.erase(it);
+        }
+        if (!audit_waiting_.empty()) return false;
+        out = TerminalSnapshot{};
+        out.symbol = audit_symbol_;
+        out.tickets = std::move(audit_tickets_);
+        out.complete = true;
+        out.ts_ns = now_ns();
+        audit_symbol_.clear();
+        audit_tickets_.clear();
+        audit_active_ = false;
+        return true;
+    }
+
     void set_route(std::uint32_t venue_id, IOrderVenue* v) {
         by_venue_[venue_id] = v;
     }
@@ -166,6 +207,10 @@ private:
     std::unordered_map<std::uint32_t, IOrderVenue*> by_venue_;
     IOrderVenue*                    fallback_ = nullptr;
     std::vector<IOrderVenue*>       members_;
+    std::string                     audit_symbol_;
+    std::vector<IOrderVenue*>       audit_waiting_;
+    std::vector<TerminalTicket>     audit_tickets_;
+    bool                            audit_active_ = false;
 };
 
 } // namespace
@@ -1038,6 +1083,7 @@ int main(int argc, char** argv) {
                                                   std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
         venue    = ea_venue.get();
         ea_venue->set_report_rate_limit(cfg.report_rate_limit_per_sec);
+        ea_venue->set_recovery_venue(cfg.slow_venue_id);
         multi.set_route(cfg.slow_venue_id, venue);
         std::printf("ea executor A: listening :%u (venue %u)\n",
                     static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
@@ -1050,6 +1096,16 @@ int main(int argc, char** argv) {
                                                         std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
             multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
             ea_venue_b->set_report_rate_limit(cfg.report_rate_limit_per_sec);
+            ea_venue_b->set_recovery_venue(cfg.legb_venue_id);
+            // The B terminal may trade a broker-native wire symbol while the
+            // strategy uses the canonical one. AUDIT must ask for the native
+            // name and normalize the answer back to canonical.
+            for (const auto& kv : split_list(lookup_str(cfg.raw, "symbol_map", ""))) {
+                const auto eq = kv.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 >= kv.size())
+                    continue;
+                ea_venue_b->set_audit_alias(kv.substr(eq + 1), kv.substr(0, eq));
+            }
             std::printf("ea executor B: listening :%u (venue %u)\n",
                         static_cast<unsigned>(cfg.ea_port_b),
                         cfg.legb_venue_id);
@@ -1070,6 +1126,7 @@ int main(int argc, char** argv) {
                 std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             multi.set_route(vid, extra_eas.back().get());
             extra_eas.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
+            extra_eas.back()->set_recovery_venue(vid);
             if (i < ex_feeds.size()) {
                 const int fport = std::atoi(ex_feeds[i].c_str());
                 if (fport > 0)
@@ -2483,77 +2540,103 @@ int main(int argc, char** argv) {
             hft::TerminalSnapshot snap{};
             if (!rec_done && venue->take_audit(snap)) {
                 const auto plan = hft::build_recovery_plan(jstart, snap, pending_pairs);
-                SymbolEngine* rx = nullptr;
-                for (const auto& e : engines)
-                    if (e->symbol == snap.symbol && e->trade_venue == snap.venue_id) rx = e.get();
-                if (rx != nullptr) {
-                    for (const auto& tt : plan.adopt) {
-                        const Side sd = tt.type == 0 ? Side::Buy : Side::Sell;
-                        rx->keeper.register_order(tt.ticket, false, sd, tt.lots, tt.price);
-                        hft::ExecutionReport fl{};
-                        fl.client_order_id = tt.ticket;
-                        std::strcpy(fl.status, "FILLED");
-                        fl.filled_qty = tt.lots;
-                        fl.avg_price  = tt.price;
-                        fl.done_ns    = now_ns();
-                        fl.position_id = tt.ticket;
-                        rx->keeper.on_report(fl);
-                        rx->open_pos.emplace_back(tt.ticket, tt.lots);
-                        std::printf("RECOVERY adopt %s t=%llu\n", rx->name.c_str(), (unsigned long long)tt.ticket);
+                const auto owner_for =
+                    [&](const hft::TerminalTicket& tt) -> SymbolEngine* {
+                    const std::uint32_t vid =
+                        tt.venue_id != 0 ? tt.venue_id : snap.venue_id;
+                    for (const auto& e : engines)
+                        if (e->symbol == snap.symbol &&
+                            (vid == 0 || e->trade_venue == vid))
+                            return e.get();
+                    return nullptr;
+                };
+                bool mapped = true;
+                for (const auto& tt : plan.adopt) {
+                    SymbolEngine* rx = owner_for(tt);
+                    if (rx == nullptr) {
+                        std::printf("RECOVERY cannot map ticket %llu venue %u\n",
+                                    (unsigned long long)tt.ticket,
+                                    static_cast<unsigned>(tt.venue_id));
+                        mapped = false;
+                        continue;
                     }
-                    for (const auto& pr : plan.adopt_pairs) {
-                        SymbolEngine* pa = nullptr;
-                        SymbolEngine* pb = nullptr;
-                        for (const auto& e2 : engines) {
-                            for (const auto& t2 : e2->open_pos) {
-                                if (t2.first == pr.ticket_a) pa = e2.get();
-                                if (t2.first == pr.ticket_b) pb = e2.get();
-                            }
+                    const Side sd = tt.type == 0 ? Side::Buy : Side::Sell;
+                    rx->keeper.register_order(tt.ticket, false, sd, tt.lots, tt.price);
+                    hft::ExecutionReport fl{};
+                    fl.client_order_id = tt.ticket;
+                    std::strcpy(fl.status, "FILLED");
+                    fl.filled_qty = tt.lots;
+                    fl.avg_price  = tt.price;
+                    fl.done_ns    = now_ns();
+                    fl.position_id = tt.ticket;
+                    rx->keeper.on_report(fl);
+                    rx->open_pos.emplace_back(tt.ticket, tt.lots);
+                    metrics_snap.sym_net_lots[rx->slot].store(
+                        rx->keeper.net_lots(), std::memory_order_relaxed);
+                    std::printf("RECOVERY adopt %s t=%llu venue=%u\n",
+                                rx->name.c_str(),
+                                (unsigned long long)tt.ticket,
+                                static_cast<unsigned>(rx->trade_venue));
+                }
+                for (const auto& pr : plan.adopt_pairs) {
+                    SymbolEngine* pa = nullptr;
+                    SymbolEngine* pb = nullptr;
+                    for (const auto& e2 : engines) {
+                        for (const auto& t2 : e2->open_pos) {
+                            if (t2.first == pr.ticket_a) pa = e2.get();
+                            if (t2.first == pr.ticket_b) pb = e2.get();
                         }
-                        if (pa == nullptr || pb == nullptr) {
-                            std::printf("RECOVERY PAIR SPLIT id=%llu t=%llu/%llu - flatten manually\n",
-                                        (unsigned long long)pr.pair_id,
-                                        (unsigned long long)pr.ticket_a,
-                                        (unsigned long long)pr.ticket_b);
-                            continue;
-                        }
-                        if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
-                                pa->strat.get()))
-                            tl->begin_pair(pr.pair_kind, pr.entry_gap);
-                        if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
-                                pb->strat.get()))
-                            tl2->begin_pair(pr.pair_kind, pr.entry_gap);
-                        pa->pair_id = pr.pair_id;
-                        pb->pair_id = pr.pair_id;
-                        pa->pair_locked = true;
-                        pb->pair_locked = true;
-                        std::printf("RECOVERY pair adopt id=%llu gap=%lld kind=%d\n",
-                                    (unsigned long long)pr.pair_id,
-                                    static_cast<long long>(pr.entry_gap),
-                                    pr.pair_kind);
                     }
-                    for (const auto& pr : plan.drop_pairs)
-                        std::printf("RECOVERY PAIR STALE id=%llu t=%llu/%llu - not restored\n",
+                    if (pa == nullptr || pb == nullptr) {
+                        std::printf("RECOVERY PAIR SPLIT id=%llu t=%llu/%llu - flatten manually\n",
                                     (unsigned long long)pr.pair_id,
                                     (unsigned long long)pr.ticket_a,
                                     (unsigned long long)pr.ticket_b);
-                    for (const auto& tt : plan.close_unknown) {
-                        OrderRequest co{};
-                        co.venue_id = snap.venue_id;
-                        co.side = tt.type == 0 ? Side::Sell : Side::Buy;
-                        co.qty = tt.lots;
-                        co.limit_price = tt.price;
-                        co.type = OrderType::Market;
-                        co.tif = TimeInForce::IOC;
-                        co.created_ns = now_ns();
-                        co.position_id = tt.ticket;
-                        std::strncpy(co.symbol, snap.symbol.c_str(), sizeof(co.symbol) - 1);
-                        const auto cid = send_tracked(co, rx);
-                        std::printf("RECOVERY close-unknown t=%llu id=%llu\n", (unsigned long long)tt.ticket, (unsigned long long)cid);
+                        mapped = false;
+                        continue;
                     }
+                    if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                            pa->strat.get()))
+                        tl->begin_pair(pr.pair_kind, pr.entry_gap);
+                    if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
+                            pb->strat.get()))
+                        tl2->begin_pair(pr.pair_kind, pr.entry_gap);
+                    pa->pair_id = pr.pair_id;
+                    pb->pair_id = pr.pair_id;
+                    pa->pair_locked = true;
+                    pb->pair_locked = true;
+                    std::printf("RECOVERY pair adopt id=%llu gap=%lld kind=%d\n",
+                                (unsigned long long)pr.pair_id,
+                                static_cast<long long>(pr.entry_gap),
+                                pr.pair_kind);
                 }
-                const bool mapped = rx != nullptr ||
-                    (plan.adopt.empty() && plan.close_unknown.empty());
+                for (const auto& pr : plan.drop_pairs)
+                    std::printf("RECOVERY PAIR STALE id=%llu t=%llu/%llu - not restored\n",
+                                (unsigned long long)pr.pair_id,
+                                (unsigned long long)pr.ticket_a,
+                                (unsigned long long)pr.ticket_b);
+                for (const auto& tt : plan.close_unknown) {
+                    SymbolEngine* rx = owner_for(tt);
+                    if (rx == nullptr) {
+                        std::printf("RECOVERY cannot close unknown %llu venue %u\n",
+                                    (unsigned long long)tt.ticket,
+                                    static_cast<unsigned>(tt.venue_id));
+                        mapped = false;
+                        continue;
+                    }
+                    OrderRequest co{};
+                    co.venue_id = tt.venue_id != 0 ? tt.venue_id : rx->trade_venue;
+                    co.side = tt.type == 0 ? Side::Sell : Side::Buy;
+                    co.qty = tt.lots;
+                    co.limit_price = tt.price;
+                    co.type = OrderType::Market;
+                    co.tif = TimeInForce::IOC;
+                    co.created_ns = now_ns();
+                    co.position_id = tt.ticket;
+                    std::strncpy(co.symbol, snap.symbol.c_str(), sizeof(co.symbol) - 1);
+                    const auto cid = send_tracked(co, rx);
+                    std::printf("RECOVERY close-unknown t=%llu id=%llu\n", (unsigned long long)tt.ticket, (unsigned long long)cid);
+                }
                 if (!mapped) {
                     std::printf("RECOVERY cannot map %s venue %u - entries stay gated | ",
                                 snap.symbol.c_str(), snap.venue_id);

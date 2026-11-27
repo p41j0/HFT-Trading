@@ -178,6 +178,7 @@ struct TerminalTicket {
     int           type   = 0; // MT5 POSITION_TYPE: 0=buy, 1=sell
     Lots          lots   = 0;
     Px            price  = 0;
+    std::uint32_t venue_id = 0; // executor venue that reported this ticket
 };
 
 struct TerminalSnapshot {

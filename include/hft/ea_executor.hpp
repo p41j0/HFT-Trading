@@ -28,6 +28,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <utility>
 
 namespace hft {
 
@@ -78,9 +79,23 @@ public:
         return rate_limited_polls_;
     }
 
+    // Crash recovery metadata: this listener's executor venue and the
+    // wire-symbol aliases its EA actually trades. The engine asks AUDIT with
+    // the canonical symbol and normalizes POS/AUDITEND back to it.
+    void set_recovery_venue(std::uint32_t venue_id) noexcept {
+        venue_id_ = venue_id;
+    }
+    void set_audit_alias(std::string canonical, std::string wire) {
+        if (canonical.empty() || wire.empty() || canonical == wire) return;
+        canonical_to_wire_[canonical] = std::move(wire);
+        wire_to_canonical_[canonical_to_wire_[canonical]] = canonical;
+    }
+
 private:
     void accept_client();
     void send_line(const std::string& line);
+    std::string audit_wire_symbol(const std::string& canonical) const;
+    std::string audit_canonical_symbol(const std::string& wire) const;
 
     std::uint16_t port_;
     std::string   symbol_note_;
@@ -94,6 +109,9 @@ private:
     std::map<std::string, TerminalSnapshot> snapshots_; // symbol -> snapshot
     std::map<std::string, TerminalSnapshot> partial_;   // building snapshots
     std::map<std::string, bool>             want_;       // pending AUDIT requests
+    std::map<std::string, std::string>      canonical_to_wire_;
+    std::map<std::string, std::string>      wire_to_canonical_;
+    std::uint32_t   venue_id_ = 0;
     bool            need_flush_ = false;                 // flush on EA attach
     std::uint64_t next_id_  = 1;   // starts at id_base
     std::uint64_t dropped_  = 0;

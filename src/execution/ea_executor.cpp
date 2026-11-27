@@ -284,9 +284,22 @@ void EaOrderVenue::send_line(const std::string& line) {
 
 // Crash recovery: ask the EA for a full position-ticket snapshot. A request
 // arriving while the EA is detached is remembered and flushed on attach.
+// Brokers can quote the same instrument under a different wire symbol; the
+// engine always speaks the canonical symbol and this adapter translates only
+// for the AUDIT round-trip.
+std::string EaOrderVenue::audit_wire_symbol(const std::string& canonical) const {
+    const auto it = canonical_to_wire_.find(canonical);
+    return it == canonical_to_wire_.end() ? canonical : it->second;
+}
+
+std::string EaOrderVenue::audit_canonical_symbol(const std::string& wire) const {
+    const auto it = wire_to_canonical_.find(wire);
+    return it == wire_to_canonical_.end() ? wire : it->second;
+}
+
 void EaOrderVenue::request_audit(const char* symbol) {
     if (symbol == nullptr || symbol[0] == '\0') return;
-    const std::string sym(symbol);
+    const std::string sym = audit_wire_symbol(std::string(symbol));
     want_[sym] = true;
     snapshots_.erase(sym); // a stale snapshot must not satisfy a fresh probe
     if (client_fd_ >= 0) send_line("AUDIT|" + sym + "\n");
@@ -297,6 +310,10 @@ bool EaOrderVenue::take_audit(TerminalSnapshot& out) {
     auto it = snapshots_.begin();
     out = std::move(it->second);
     snapshots_.erase(it);
+    out.symbol = audit_canonical_symbol(out.symbol);
+    if (venue_id_ != 0) out.venue_id = venue_id_;
+    for (auto& t : out.tickets)
+        if (venue_id_ != 0) t.venue_id = venue_id_;
     return true;
 }
 
