@@ -845,12 +845,16 @@ int main() {
                        "\"EURUSD.min_gap_points\":30,"
                        "\"GBPUSD.strategy\":\"meanrev\","
                        "\"GBPUSD.entry_dev_points\":40,"
-                       "\"schedule_close_all\":\"1\"}", f);
+                       "\"schedule_close_all\":\"1\","
+                       "\"emergency_reconciler_sec\":30,"
+                       "\"emergency_resume_sec\":120}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
         CHECK(cfg.symbols == "EURUSD,GBPUSD");
         CHECK(cfg.schedule_close_all);
+        CHECK(cfg.emergency_reconciler_sec == 30.0);
+        CHECK(cfg.emergency_resume_sec == 120.0);
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");

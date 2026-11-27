@@ -61,6 +61,7 @@ public:
         pending_[id] = p;
     }
     void disarm(std::uint64_t id) { pending_.erase(id); }
+    void clear() noexcept { pending_.clear(); }
     bool armed(std::uint64_t id) const { return pending_.count(id) != 0; }
     std::size_t size() const noexcept { return pending_.size(); }
 

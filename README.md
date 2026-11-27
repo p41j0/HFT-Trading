@@ -173,6 +173,13 @@ optional `EA_AUTH_TOKEN`).
   on entering `CLOSED`/`NEWS BLACKOUT` (WP7 Scheduler Close All);
   an enabled malformed block is fatal exit `2`. The UI Schedule view is
   read-only and the optional mapping is absent-safe.
+- Emergency reconciler (S7, `order_venue: "ea"` only):
+  `emergency_reconciler_sec` (seconds, default `5`, `0` = off) asks the
+  terminal for `POS`/`AUDITEND` and compares that list with the
+  report-driven book. A mismatch closes every broker ticket on the symbol,
+  clears the local book and pauses new entries for `emergency_resume_sec`
+  (default `60`). Requests are skipped while any order, close or pair is in
+  flight; stale snapshots are discarded. Disabled in account fan-out mode.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

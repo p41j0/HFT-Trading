@@ -57,6 +57,16 @@ public:
     bool          open()         const noexcept { return net_lots_ != 0; }
     Side          side()         const noexcept { return side_; }
     Px            avg_entry()    const noexcept { return avg_entry_; }
+
+    // S7 Emergency Reconciler: the broker AUDIT snapshot is ground truth.
+    // Drop the local net position/pending book without touching realized P&L
+    // (the closed-trade history is what the operator keeps for the session).
+    void reset_position() noexcept {
+        net_lots_  = 0;
+        avg_entry_ = 0;
+        side_      = Side::Buy;
+        pending_.clear();
+    }
     std::uint64_t fills()        const noexcept { return fills_; }
     std::uint64_t rejects()      const noexcept { return rejects_; }
     std::uint64_t unmatched()    const noexcept { return unmatched_; }

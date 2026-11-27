@@ -231,6 +231,33 @@ Keys (disabled by default; an enabled malformed schedule exits `2`):
 - The UI displays this state but cannot edit it; change the config and
   restart the engine. `--check-config` prints the effective window/state.
 
+### Emergency reconciler (S7, engine, EA venues)
+
+`emergency_reconciler_sec` (default `5`, `0` = off) is the period of the
+broker-book check. After startup recovery has finished, the engine asks the
+terminal for `POS`/`AUDITEND` on one symbol per period (round-robin) and
+compares it with the report-driven `PositionKeeper` book:
+
+- a ticket in the book but not at the broker, a volume/side difference or an
+  unknown broker ticket counts as a mismatch;
+- before declaring one, the engine requires an idle moment: no algorithm
+  plan, hedge pair, resting order, reaper probe, close in flight or pending
+  report, and the EA executor must be connected. This removes ordinary
+  entry/exit races and closed-market staleness from the comparison;
+- a snapshot requested before a REPORT (or one that arrives too late) is
+  discarded, never acted on;
+- on a mismatch every ticket in the snapshot is closed through the executor,
+  the engine book/journal/pair state is reset, the audit ring records
+  `EMERGENCY broker mismatch - flat, entries paused`, and new entries stay
+  gated for `emergency_resume_sec` (default `60`). Exits and risk management
+  for other symbols keep running;
+- account fan-out mode disables the reconciler (the follower books cannot be
+  compared with the primary terminal). `--check-config` prints
+  `emergency : reconcile=... resume=...`.
+
+Read the console lines `EMERGENCY missing/volume/side/unknown ...` as the
+reason the flat was triggered; they are not orders.
+
 ### Options (S21)
 
 UI-only preferences, persisted outside the repo at

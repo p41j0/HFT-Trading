@@ -216,6 +216,10 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.schedule_close_all =
         sched_close == "1" || sched_close == "true" ||
         sched_close == "yes" || sched_close == "on";
+    cfg.emergency_reconciler_sec =
+        get_num(s, "emergency_reconciler_sec", cfg.emergency_reconciler_sec);
+    cfg.emergency_resume_sec =
+        get_num(s, "emergency_resume_sec", cfg.emergency_resume_sec);
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
     cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);

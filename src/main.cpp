@@ -100,6 +100,7 @@ struct SymbolEngine {
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
     Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
+    Nanos         emergency_resume_ns = 0; // S7: no entries until broker book matches
     std::uint64_t closes          = 0;
     std::uint64_t orders_sent     = 0;
     std::uint64_t signals         = 0;     // strategy signals since start (UI)
@@ -593,6 +594,18 @@ int main(int argc, char** argv) {
         std::printf("       schedule_news_blackouts: START/END;... ISO UTC Z\n");
         return 2;
     }
+    if (cfg.emergency_reconciler_sec < 0.0 ||
+        cfg.emergency_resume_sec < 0.0) {
+        std::printf("FATAL config: emergency_reconciler_sec and "
+                    "emergency_resume_sec must be >= 0\n");
+        return 2;
+    }
+    if (cfg.emergency_reconciler_sec > 0.0 &&
+        cfg.emergency_reconciler_sec < 1.0) {
+        std::printf("FATAL config: emergency_reconciler_sec must be "
+                    "0 (off) or >= 1\n");
+        return 2;
+    }
 
     if (cfg_explicit && !cfg_loaded) {
         std::error_code ec;
@@ -880,6 +893,14 @@ int main(int argc, char** argv) {
         } else {
             std::printf("  schedule   : off (entries only use the other gates)\n");
         }
+        std::printf("  emergency  : reconcile=%.1fs resume=%.1fs%s\n",
+                    cfg.emergency_reconciler_sec,
+                    cfg.emergency_resume_sec,
+                    cfg.emergency_reconciler_sec <= 0.0
+                        ? " (off)"
+                        : (cfg.fanout_ea_ports.empty()
+                               ? ""
+                               : " (off: account fanout)"));
         std::printf("  risk       : daily=%.2f pos_micro=%lld orders/h=%d "
                     "spacing=%ds open=%d spread=%.1f\n",
                     limits.max_daily_loss,
@@ -1516,6 +1537,15 @@ int main(int argc, char** argv) {
     bool rec_done = jstart.empty();
     bool rec_asked = false;
     bool rec_cancels_sent = false;
+    // S7: periodic broker-book reconciliation state. Requests are serialised
+    // (one in flight) and skipped while any order/close/pair is still moving.
+    Nanos       last_order_activity_ns = 0;
+    Nanos       recon_request_ns = 0;
+    Nanos       recon_next_ns = 0;
+    Nanos       recon_latch_until = 0;
+    std::size_t recon_sym_index = 0;
+    bool        recon_waiting = false;
+    std::string recon_symbol;
     const std::vector<hft::PairRecord> pending_pairs = journal.open_pairs();
     std::vector<std::string> rec_syms;
     for (const auto& e : engines) {
@@ -1523,12 +1553,34 @@ int main(int argc, char** argv) {
         for (const auto& q : rec_syms) have = have || q == e->symbol;
         if (!have) rec_syms.push_back(e->symbol);
     }
+    const bool recon_enabled =
+        rec_active && fanout == nullptr && cfg.emergency_reconciler_sec > 0.0;
+    if (recon_enabled) {
+        const int warmup = cfg.startup_cooldown_sec > 5
+                               ? cfg.startup_cooldown_sec
+                               : 5;
+        recon_next_ns = now_ns() +
+            static_cast<Nanos>(warmup) * 1000000000LL;
+    }
 
     // Startup readiness probe: twoleg needs BOTH feeder terminals attached
     // AND both EA executors connected before any entry may fire.
     const auto system_ready = [&]() -> bool {
         if (feeder_a != nullptr && !feeder_a->feeder_connected()) return false;
         if (feeder_b != nullptr && !feeder_b->feeder_connected()) return false;
+        if (ea_venue != nullptr && !ea_venue->ea_connected()) return false;
+        if (ea_venue_b != nullptr && !ea_venue_b->ea_connected()) return false;
+        for (const auto& ev : extra_eas)
+            if (!ev->ea_connected()) return false;
+        for (const auto& fv : fanout_venues)
+            if (!fv->ea_connected()) return false;
+        return true;
+    };
+    // S7 reads broker truth, not market data: this gate intentionally
+    // ignores feeder freshness so a closed market or dead feed cannot hide a
+    // stranded position.
+    const auto executors_ready = [&]() -> bool {
+        if (venue == nullptr) return false;
         if (ea_venue != nullptr && !ea_venue->ea_connected()) return false;
         if (ea_venue_b != nullptr && !ea_venue_b->ea_connected()) return false;
         for (const auto& ev : extra_eas)
@@ -2020,6 +2072,7 @@ int main(int argc, char** argv) {
     const auto send_tracked = [&](const OrderRequest& o, SymbolEngine* e) {
         const auto id = venue->send_order(o);
         if (id != 0 && e != nullptr) {
+            last_order_activity_ns = now_ns();
             reaper.arm(id, now_ns(), e->symbol.c_str());
             ojournal.append_send(id, o.symbol, o.side, o.qty, o.limit_price,
                                  o.venue_id, now_ns());
@@ -2137,6 +2190,158 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    // S7 Session Control: compare the report-driven book with the terminal's
+    // own open tickets. This only runs when no order/close/pair is moving, so
+    // ordinary entry and exit races never look like a discrepancy.
+    const auto broker_book_mismatch =
+        [&](const hft::TerminalSnapshot& snap, Nanos now) -> bool {
+        if (!snap.complete || snap.symbol.empty()) return false;
+        bool symbol_known = false;
+        for (const auto& e : engines)
+            if (e->symbol == snap.symbol) symbol_known = true;
+        if (!symbol_known) return false;
+        if (!algo_queue.empty() || !hedge_pairs.empty() ||
+            !resting_orders.empty())
+            return false;
+
+        std::map<std::uint64_t,
+                 std::pair<Lots, SymbolEngine*>> expected;
+        for (const auto& e : engines) {
+            if (e->symbol != snap.symbol) continue;
+            if (!e->closing_tickets.empty()) return false;
+            if (e->keeper.busy(now)) return false;
+            for (const auto& op : e->open_pos)
+                expected.emplace(op.first, std::make_pair(op.second, e.get()));
+        }
+
+        std::map<std::uint64_t, const hft::TerminalTicket*> actual;
+        for (const auto& tt : snap.tickets)
+            if (tt.ticket != 0)
+                actual[tt.ticket] = &tt;
+
+        bool mismatch = false;
+        for (const auto& [ticket, info] : expected) {
+            const auto ait = actual.find(ticket);
+            if (ait == actual.end()) {
+                std::printf("EMERGENCY missing ticket=%llu [%s] book=%s broker=0\n",
+                            static_cast<unsigned long long>(ticket),
+                            info.second->name.c_str(),
+                            lots_to_string(info.first).c_str());
+                mismatch = true;
+                continue;
+            }
+            const hft::TerminalTicket& tt = *ait->second;
+            if (tt.lots != info.first) {
+                std::printf("EMERGENCY volume ticket=%llu [%s] book=%s broker=%s\n",
+                            static_cast<unsigned long long>(ticket),
+                            info.second->name.c_str(),
+                            lots_to_string(info.first).c_str(),
+                            lots_to_string(tt.lots).c_str());
+                mismatch = true;
+            }
+            const Side broker_side = tt.type == 0 ? Side::Buy : Side::Sell;
+            if (info.second->keeper.open() &&
+                info.second->keeper.side() != broker_side) {
+                std::printf("EMERGENCY side ticket=%llu [%s] book=%d broker=%d\n",
+                            static_cast<unsigned long long>(ticket),
+                            info.second->name.c_str(),
+                            static_cast<int>(info.second->keeper.side()),
+                            static_cast<int>(broker_side));
+                mismatch = true;
+            }
+        }
+        for (const auto& [ticket, tt] : actual) {
+            if (expected.find(ticket) == expected.end()) {
+                std::printf("EMERGENCY unknown ticket=%llu [%s] broker=%s\n",
+                            static_cast<unsigned long long>(ticket),
+                            snap.symbol.c_str(),
+                            lots_to_string(tt->lots).c_str());
+                mismatch = true;
+            }
+        }
+        return mismatch;
+    };
+
+    const auto emergency_flatten =
+        [&](const hft::TerminalSnapshot& snap, Nanos now) {
+        const Nanos hold_ns = static_cast<Nanos>(
+            cfg.emergency_resume_sec * 1e9);
+        std::printf("EMERGENCY %s: broker/book mismatch - close all + "
+                    "pause entries %.0fs\n",
+                    snap.symbol.c_str(), cfg.emergency_resume_sec);
+        ui_audit(hft::UiAudit_Reject, snap.symbol,
+                 "EMERGENCY broker/book mismatch - close all + pause");
+
+        // A resting order not in the ticket snapshot could fill after the
+        // reset: cancel before flattening, then forget the watchdog books.
+        // The id maps stay: a late REPORT for another symbol must still find
+        // its owner instead of silently losing the fill.
+        for (const auto& [oid, resting] : resting_orders)
+            if (resting) venue->cancel_order(oid);
+        cancel_algo_plans("emergency reconciler");
+        hedge_pairs.clear();
+        reaper.clear();
+        resting_orders.clear();
+
+        // Close every ticket the broker reported; this includes unknown
+        // tickets and tickets the engine knows. Reports for these direct
+        // orders have no owner and are deliberately ignored.
+        for (const auto& tt : snap.tickets) {
+            if (tt.ticket == 0 || tt.lots <= 0) continue;
+            OrderRequest co{};
+            co.venue_id    = tt.venue_id != 0 ? tt.venue_id : cfg.slow_venue_id;
+            co.side        = tt.type == 0 ? Side::Sell : Side::Buy;
+            co.qty         = tt.lots;
+            co.limit_price = tt.price;
+            co.type        = OrderType::Market;
+            co.tif         = TimeInForce::IOC;
+            co.created_ns  = now;
+            co.position_id = tt.ticket;
+            std::strncpy(co.symbol, snap.symbol.c_str(),
+                         sizeof(co.symbol) - 1);
+            const auto oid = venue->send_order(co);
+            std::printf("EMERGENCY close t=%llu venue=%u qty=%s id=%llu\n",
+                        static_cast<unsigned long long>(tt.ticket),
+                        static_cast<unsigned>(co.venue_id),
+                        lots_to_string(co.qty).c_str(),
+                        static_cast<unsigned long long>(oid));
+        }
+        last_order_activity_ns = now;
+
+        for (const auto& e : engines) {
+            if (e->symbol != snap.symbol) continue;
+            for (const auto& op : e->open_pos) {
+                journal.append_close(e->symbol, op.first, now);
+                ticket_venue.erase(op.first);
+                std::printf("EMERGENCY journal close %s t=%llu\n",
+                            e->name.c_str(),
+                            static_cast<unsigned long long>(op.first));
+            }
+            if (e->pair_id != 0)
+                journal.append_pair_close(e->pair_id, now);
+            e->open_pos.clear();
+            e->closing_tickets.clear();
+            e->pair_id      = 0;
+            e->pair_armed   = false;
+            e->pair_locked  = false;
+            e->close_allowed_ns = 0;
+            e->entry_filled_ns  = 0;
+            e->keeper.reset_position();
+            metrics_snap.sym_net_lots[e->slot].store(
+                0, std::memory_order_relaxed);
+            e->emergency_resume_ns = now + hold_ns;
+            if (e->stg_type == "twoleg")
+                if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                        e->strat.get()))
+                    tl->end_pair();
+            std::printf("EMERGENCY book reset [%s] entries paused %.0fs\n",
+                          e->name.c_str(), cfg.emergency_resume_sec);
+            ui_audit(hft::UiAudit_System, e->name,
+                     "EMERGENCY broker mismatch - flat, entries paused");
+        }
+        recon_latch_until = now + hold_ns;
+    };
+
     TickData tick;
     while (true) {
         ui_publish();
@@ -2245,7 +2450,44 @@ int main(int argc, char** argv) {
                 default: break;
             }
         });
+
+        if (recon_enabled) {
+            const Nanos rn = now_ns();
+            const Nanos interval_ns = static_cast<Nanos>(
+                cfg.emergency_reconciler_sec * 1e9);
+            const Nanos timeout_ns = interval_ns * 2;
+            if (!rec_done || rn < recon_latch_until) {
+                recon_waiting = false;
+            } else if (recon_waiting &&
+                       rn - recon_request_ns > timeout_ns) {
+                std::printf("EMERGENCY audit timeout %s - retry\n",
+                            recon_symbol.c_str());
+                recon_waiting = false;
+            } else if (!recon_waiting && rn >= recon_next_ns) {
+                const bool busy =
+                    !algo_queue.empty() || !hedge_pairs.empty() ||
+                    !resting_orders.empty() || reaper.size() > 0;
+                bool engine_busy = false;
+                for (const auto& e : engines)
+                    if (!e->closing_tickets.empty() ||
+                        e->keeper.busy(rn))
+                        engine_busy = true;
+                if (busy || engine_busy || rec_syms.empty() ||
+                    !executors_ready()) {
+                    recon_next_ns = rn + 250000000LL;
+                } else {
+                    recon_symbol =
+                        rec_syms[recon_sym_index++ % rec_syms.size()];
+                    recon_request_ns = rn;
+                    recon_waiting    = true;
+                    recon_next_ns    = rn + interval_ns;
+                    venue->request_audit(recon_symbol.c_str());
+                }
+            }
+        }
+
         while (auto rep = venue->poll_report()) {
+            last_order_activity_ns = now_ns();
             SymbolEngine* eng = nullptr;
             {
                 const auto it = order_owner_.find(rep->client_order_id);
@@ -2986,6 +3228,34 @@ int main(int argc, char** argv) {
                                 pend.size());
                 rec_cancels_sent = true;
             }
+        if (recon_enabled && rec_done && recon_waiting) {
+            hft::TerminalSnapshot bsnap{};
+            if (venue->take_audit(bsnap) && bsnap.complete) {
+                const Nanos rnow = now_ns();
+                const Nanos interval_ns = static_cast<Nanos>(
+                    cfg.emergency_reconciler_sec * 1e9);
+                if (bsnap.symbol != recon_symbol ||
+                    last_order_activity_ns > recon_request_ns ||
+                    rnow - recon_request_ns > interval_ns * 2) {
+                    // A report/order crossed this snapshot or a watchdog
+                    // probe replaced it: broker truth may already be stale.
+                    recon_waiting = false;
+                    recon_next_ns = rnow + interval_ns;
+                    std::printf("EMERGENCY discard stale audit %s\n",
+                                bsnap.symbol.c_str());
+                } else {
+                    recon_waiting = false;
+                    recon_next_ns = rnow + interval_ns;
+                    if (broker_book_mismatch(bsnap, rnow))
+                        emergency_flatten(bsnap, rnow);
+                    else
+                        std::printf("EMERGENCY book matches broker %s (%zu ticket%s)\n",
+                                    bsnap.symbol.c_str(),
+                                    bsnap.tickets.size(),
+                                    bsnap.tickets.size() == 1 ? "" : "s");
+                }
+            }
+        }
         const auto eng_strats = scheduler.route_all(tick);
         if (eng_strats.empty() && !route_miss_warned) {
             std::printf("route MISS symbol=%s engines=%zu\n",
@@ -3092,6 +3362,9 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                // S7: after a broker/book mismatch, keep entries off for the
+                // resume window; exits and risk management continue.
+                if (now_ns() < eng->emergency_resume_ns) continue;
                 // S20: UTC working hours / news blackout gate for NEW entries.
                 // Exits above are never gated; a disabled schedule is open.
                 if (cfg.schedule.enabled &&

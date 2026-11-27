@@ -134,7 +134,8 @@ compliance/recovery: `compliance_path`, `compliance_retention_days`,
 `compliance_anchor_path`, `compliance_anchor_public_key`,
 `compliance_anchor_every`, `venue_stats_path`, `report_rate_limit_per_sec`,
 `fix_gap_timeout_ms`, `journal_orders_path`, `heartbeat_path`,
-`max_clock_offset_ms`.
+`max_clock_offset_ms`, `emergency_reconciler_sec` (default `5`, `0` = off) dan
+`emergency_resume_sec` (default `60`).
 
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
@@ -393,6 +394,10 @@ Log yang perlu dikenal:
 | `RECOVERY close-unknown …` | tiket hanya ada di terminal (REPORT hilang = orphan) — engine mengirim close | cek `ea audit` turun |
 | `RECOVERY drop-stale …` | tiket hanya ada di journal (sudah ditutup manual) — journal dibersihkan | tidak ada aksi |
 | `RECOVERY … entries stay gated` | engine tidak menemukan venue/simbol untuk snapshot; entry ditahan | cek port/simbol EA; engine minta AUDIT lagi otomatis |
+| `EMERGENCY book matches broker SYM (N tickets)` | AUDIT periodik (S7) cocok dengan buku engine | tidak ada aksi |
+| `EMERGENCY missing/volume/side/unknown …` | AUDIT periodik berbeda dari buku engine; alasan ditulis per tiket | engine langsung menutup tiket broker + entry pause `emergency_resume_sec` |
+| `EMERGENCY close …` / `journal close …` / `book reset …` | flatten darurat dijalankan: tiket ditutup, journal ditutup, buku lokal di-reset | cek `ea audit` = 0 dan kedua jurnal sebelum entry lagi |
+| `EMERGENCY discard stale audit` | snapshot AUDIT datang setelah REPORT baru atau lewat 2× interval; tidak dipakai | tidak ada aksi |
 | `ALGO cancelled … entries gated` | STOP/Pause/Flatten membatalkan slice TWAP/VWAP yang belum terkirim | tidak ada aksi |
 | `CLOCK offset-ms=… limit=…` | jam host vs exchange melewati `max_clock_offset_ms` | sinkronkan waktu host (NTP) |
 

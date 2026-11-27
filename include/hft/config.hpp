@@ -184,6 +184,14 @@ struct AppConfig {
     // position once (WP7 Scheduler "Close All"). Default keeps exits running
     // on their own and only blocks new entries.
     bool          schedule_close_all = false;
+
+    // S7: periodic EA position reconciliation (Session Control). Every
+    // `emergency_reconciler_sec` the engine asks the terminal for its open
+    // tickets, compares them with the report-driven book and, on a
+    // mismatch, flattens all tickets on that symbol and gates new entries
+    // for `emergency_resume_sec`. 0 = disabled.
+    double        emergency_reconciler_sec = 5.0;
+    double        emergency_resume_sec     = 60.0;
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
     // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)
