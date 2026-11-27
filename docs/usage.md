@@ -144,9 +144,12 @@ eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
 berarti sepanjang hari pada hari yang diizinkan; window overnight milik hari
 start (Jumat 22:00-02:00 mencakup Sabtu 00:00-02:00). News blackout menimpa
 window open. Jadwal hanya menggate **entry baru** — exit, TP/SL dan watchdog
-tidak pernah digate. `schedule_enabled` dengan nilai tidak valid = fatal exit
-`2`; engine lama tanpa mapping schedule tampil `SCHEDULE MAPPING OFF` di UI.
-`--check-config` mencetak window/state efektif.
+tidak pernah digate. Dengan `schedule_close_all: true` (default `false`),
+engine juga menutup semua posisi sekali saat masuk `CLOSED`/`NEWS BLACKOUT`
+(WP7 Scheduler **Close All**). `schedule_enabled` dengan nilai tidak valid =
+fatal exit `2`; engine lama tanpa mapping schedule tampil
+`SCHEDULE MAPPING OFF` di UI. `--check-config` mencetak window/state efektif
+beserta `close_all=on|off`.
 
 ---
 

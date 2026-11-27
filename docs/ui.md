@@ -207,7 +207,8 @@ Keys (disabled by default; an enabled malformed schedule exits `2`):
 "schedule_start_utc": "07:00",
 "schedule_end_utc": "20:00",
 "schedule_days": "Mon,Tue,Wed,Thu,Fri",
-"schedule_news_blackouts": "2026-11-27T13:30:00Z/2026-11-27T14:30:00Z"
+"schedule_news_blackouts": "2026-11-27T13:30:00Z/2026-11-27T14:30:00Z",
+"schedule_close_all": false
 ```
 
 - Minutes are **UTC**; `start` inclusive, `end` exclusive.
@@ -221,6 +222,9 @@ Keys (disabled by default; an enabled malformed schedule exits `2`):
 - `CLOSED`/`NEWS BLACKOUT` gate **new entries only**. Exits, TP/SL,
   holding-time policies, reaper and watchdog keep running. A disabled
   schedule is always open.
+- `schedule_close_all`: `true` adds the WP7 **Close All** action: on entering
+  `CLOSED` or `NEWS BLACKOUT`, every open ticket is flattened once (reason
+  `schedule close all`). Default `false`; entries are still blocked either way.
 - Transitions are printed (`SCHEDULE ...`) and sent once to the audit ring
   with engine `scheduler`; diagnostics publish at 1 Hz on
   `hft_ui_schedule_v1_<namespace>` (absent in older engines).

@@ -180,6 +180,10 @@ struct AppConfig {
     // S20: UTC entry schedule (working hours + manual news blackouts).
     // Exits are never gated. Disabled by default; invalid + enabled is fatal.
     ScheduleConfig schedule;
+    // S22: on entering a closed/blackout window also flatten every open
+    // position once (WP7 Scheduler "Close All"). Default keeps exits running
+    // on their own and only blocks new entries.
+    bool          schedule_close_all = false;
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
     // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)

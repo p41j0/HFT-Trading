@@ -211,6 +211,11 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_str(s, "schedule_news_blackouts", ""));
     if (cfg.schedule.enabled && !cfg.schedule.valid)
         std::printf("config: INVALID schedule settings in %s\n", path.c_str());
+    const std::string sched_close =
+        get_str(s, "schedule_close_all", "0");
+    cfg.schedule_close_all =
+        sched_close == "1" || sched_close == "true" ||
+        sched_close == "yes" || sched_close == "on";
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
     cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);

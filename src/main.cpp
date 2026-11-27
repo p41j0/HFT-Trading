@@ -867,7 +867,7 @@ int main(int argc, char** argv) {
                     cfg.random_close_to_sec, cfg.max_clock_offset_ms);
         if (cfg.schedule.enabled) {
             std::printf("  schedule   : %s window=%02d:%02d-%02d:%02d UTC "
-                        "days=0x%02X news=%u\n",
+                        "days=0x%02X news=%u close_all=%s\n",
                         hft::schedule_state_text(hft::schedule_state_at(
                             cfg.schedule, hft::now_ns())),
                         cfg.schedule.start_min / 60,
@@ -875,7 +875,8 @@ int main(int argc, char** argv) {
                         cfg.schedule.end_min / 60,
                         cfg.schedule.end_min % 60,
                         static_cast<unsigned>(cfg.schedule.days_mask),
-                        static_cast<unsigned>(cfg.schedule.news_count));
+                        static_cast<unsigned>(cfg.schedule.news_count),
+                        cfg.schedule_close_all ? "on" : "off");
         } else {
             std::printf("  schedule   : off (entries only use the other gates)\n");
         }
@@ -1936,6 +1937,7 @@ int main(int argc, char** argv) {
     // The schedule gates NEW entries only; exits are never blocked.
     hft::ScheduleState last_schedule_state = hft::ScheduleState::Disabled;
     Nanos last_schedule_publish = 0;
+    bool schedule_close_pending = false;
     const auto schedule_publish = [&]() {
         const Nanos ns = now_ns();
         if (ns - last_schedule_publish < 1000000000LL) return;
@@ -1963,6 +1965,15 @@ int main(int argc, char** argv) {
                               nextbuf);
                 ui_audit(hft::UiAudit_System, "scheduler", text);
                 std::printf("SCHEDULE %s\n", text);
+                if (cfg.schedule.enabled && cfg.schedule_close_all &&
+                    (st == hft::ScheduleState::Closed ||
+                     st == hft::ScheduleState::Blackout) &&
+                    (prev == hft::ScheduleState::Open ||
+                     prev == hft::ScheduleState::Disabled ||
+                     prev == hft::ScheduleState::Invalid)) {
+                    schedule_close_pending = true;
+                    std::printf("SCHEDULE close all queued\n");
+                }
             }
         }
         hft::UiScheduleBlob blob{};
@@ -2130,6 +2141,12 @@ int main(int argc, char** argv) {
     while (true) {
         ui_publish();
         schedule_publish();
+        if (schedule_close_pending) {
+            schedule_close_pending = false;
+            for (const auto& e : engines)
+                if (!e->open_pos.empty())
+                    close_all_positions(e.get(), "schedule close all");
+        }
 
         // supervisor heartbeat (1 s cadence, atomic-ish rewrite)
         if (!cfg.heartbeat_path.empty()) {

@@ -169,6 +169,8 @@ optional `EA_AUTH_TOKEN`).
 - Entry hours (S20, UTC, off by default): `schedule_enabled`,
   `schedule_start_utc`/`schedule_end_utc` (`HH:MM`), `schedule_days` and
   `schedule_news_blackouts`. Gates **new entries only** (exits always run);
+  `schedule_close_all: true` additionally flattens every open position once
+  on entering `CLOSED`/`NEWS BLACKOUT` (WP7 Scheduler Close All);
   an enabled malformed block is fatal exit `2`. The UI Schedule view is
   read-only and the optional mapping is absent-safe.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable

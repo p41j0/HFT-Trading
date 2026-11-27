@@ -844,11 +844,13 @@ int main() {
             std::fputs("{\"symbols\":\"EURUSD,GBPUSD\","
                        "\"EURUSD.min_gap_points\":30,"
                        "\"GBPUSD.strategy\":\"meanrev\","
-                       "\"GBPUSD.entry_dev_points\":40}", f);
+                       "\"GBPUSD.entry_dev_points\":40,"
+                       "\"schedule_close_all\":\"1\"}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
         CHECK(cfg.symbols == "EURUSD,GBPUSD");
+        CHECK(cfg.schedule_close_all);
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
