@@ -202,6 +202,20 @@ struct AppConfig {
     double        smart_close_slippage_pct = 80.0;
     bool          smart_close_adjust_tpsl  = true;
 
+    // S8: broker-side Real TP/SL for single-leg entries (TwoLeg pairs keep
+    // their combined market exit so one leg can never close alone). The
+    // initial bracket is fill +/- (tp_points|sl_points + pad). Breakeven moves
+    // SL to the fill after `breakeven_points` of profit; trailing keeps SL
+    // `trailing_points` behind the best price and only moves it by at least
+    // `trailing_step_points`. Updates are throttled by protect_throttle_ms.
+    bool          broker_tp_sl_enabled    = false;
+    double        broker_tp_pad_points    = 0.0;
+    double        broker_sl_pad_points    = 0.0;
+    double        breakeven_points        = 0.0;
+    double        trailing_points         = 0.0;
+    double        trailing_step_points    = 1.0;
+    int           protect_throttle_ms     = 250;
+
     // S12: volume management. `lot` above is the fixed-mode size.
     // risk_pct > 0 sizes from equity and SL distance; equity_divider > 0
     // sizes equity/divider; both 0 keeps the fixed lot. `account_equity` is

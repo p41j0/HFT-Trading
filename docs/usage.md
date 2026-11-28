@@ -173,6 +173,17 @@ yang dianggap sebanding. Ringkasan di-refresh tiap 30 detik dan saat engine
 berhenti; semua file trace ada di luar repo bila `trace_dir` diarahkan ke
 `%LOCALAPPDATA%`.
 
+Broker-side Real TP/SL (S8, MT5 EA, default off): `broker_tp_sl_enabled: 1`
+memasang bracket SL/TP absolut pada setiap tiket **single-leg** yang terisi,
+memakai `tp_points`/`sl_points` + `broker_tp_pad_points`/`broker_sl_pad_points`.
+`breakeven_points` memindahkan SL ke harga fill, `trailing_points` mengikuti
+harga terbaik dengan jarak itu, dan `trailing_step_points` adalah perbaikan
+minimum agar tidak spam. Update dibatasi `protect_throttle_ms` (default `250`).
+Entry TwoLeg sengaja tidak diberi bracket per-leg: exit gabungan menutup kedua
+kaki sebagai satu unit, jadi SL/TP salah satu kaki bisa meninggalkan kaki lain
+telanjang. TP/SL internal engine tetap menjadi jalur cepat; bracket broker
+adalah pengaman bila engine berhenti atau macet.
+
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
@@ -259,7 +270,13 @@ session plain TCP, demo cFIX `5201`.
 6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
    value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
    menolak dan mengabaikan report palsu sampai token benar.
-7. Satu feeder + satu executor per terminal; EA kedua pada port yang sama
+7. Untuk broker-side TP/SL (S8), compile ulang `MqlTradeExecutor.mq5` di
+   MetaEditor lalu attach versi baru: perintah `PROTECT|ticket|sl|tp` hanya
+   dipahami EA yang memuat handler ini. EA lama akan mencatat
+   `unknown line from engine` di Experts log dan tidak memasang bracket;
+   engine tidak bisa membedakannya (TP/SL internal tetap aktif), jadi cek log
+   EA setelah entry pertama sebelum mengandalkan bracket broker.
+8. Satu feeder + satu executor per terminal; EA kedua pada port yang sama
    akan ditolak secara eksplisit (`SECOND EA rejected`).
 
 ---
@@ -437,6 +454,9 @@ Log yang perlu dikenal:
 | `SMART close …` | slippage entry menyerap ambang edge; posisi/pair langsung ditutup (S10) | tidak ada aksi; cek kualitas fill bila sering |
 | `VOLUME … equity=… -> …` | sizing S12 (risk%/divider) menghitung lot dari equity, dibatasi Min/Max dan LotStep | tidak ada aksi; throttle 5 s |
 | `OPEN sent … (split)` | NTrades memecah satu sinyal menjadi beberapa child pada grid lot yang sama | jumlah child = ntrades (atau lebih kecil bila volume kurang) |
+| `PROTECT … sl=… tp=…` | bracket SL/TP broker terpasang pada tiket single-leg (S8) | cek log EA `PROTECT <ticket> ... ret=` |
+| `PROTECT … unsupported/failed` | venue bukan EA atau EA belum terhubung; exit internal tetap aktif | pastikan `order_venue: "ea"` dan EA CONNECTED |
+| `PROTECT … trail sl=…` | SL broker digeser ke breakeven/trailing | tidak ada aksi; throttle `protect_throttle_ms` |
 | `ALGO cancelled … entries gated` | STOP/Pause/Flatten membatalkan slice TWAP/VWAP yang belum terkirim | tidak ada aksi |
 | `CLOCK offset-ms=… limit=…` | jam host vs exchange melewati `max_clock_offset_ms` | sinkronkan waktu host (NTP) |
 

@@ -860,7 +860,14 @@ int main() {
                        "\"volume_min_lots\":0.1,"
                        "\"volume_max_lots\":50,"
                        "\"volume_step_lots\":0.1,"
-                       "\"ntrades\":4}", f);
+                       "\"ntrades\":4,"
+                       "\"broker_tp_sl_enabled\":1,"
+                       "\"broker_tp_pad_points\":2.5,"
+                       "\"broker_sl_pad_points\":3.5,"
+                       "\"breakeven_points\":10,"
+                       "\"trailing_points\":20,"
+                       "\"trailing_step_points\":2,"
+                       "\"protect_throttle_ms\":300}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -877,6 +884,13 @@ int main() {
         CHECK(cfg.volume_max_lots == 50.0);
         CHECK(cfg.volume_step_lots == 0.1);
         CHECK(cfg.ntrades == 4);
+        CHECK(cfg.broker_tp_sl_enabled);
+        CHECK(cfg.broker_tp_pad_points == 2.5);
+        CHECK(cfg.broker_sl_pad_points == 3.5);
+        CHECK(cfg.breakeven_points == 10.0);
+        CHECK(cfg.trailing_points == 20.0);
+        CHECK(cfg.trailing_step_points == 2.0);
+        CHECK(cfg.protect_throttle_ms == 300);
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
@@ -1062,8 +1076,9 @@ int main() {
                             std::istreambuf_iterator<char>());
         CHECK(f.find("Fast,Slow,1,1,0,-1000.0,-1000.0") != std::string::npos);
 
-        std::filesystem::remove_all(dir, ec);
     }
+    std::error_code trace_cleanup_ec;
+    std::filesystem::remove_all("trace_test_dir", trace_cleanup_ec);
 
     // 25. MlModel load + MlAlphaStrategy scoring (baseline meanrev prior).
     {
@@ -1406,6 +1421,11 @@ int main() {
         buy.qty  = 15;              // 0.15 lot
         const auto cmd2 = build_ea_command(buy, 42);
         CHECK(cmd2 == "ORDER|42|BUY|XAUUSD|0.15|0\n");
+        CHECK(build_ea_protect(0, 100, 200).empty());
+        CHECK(build_ea_protect(55, 108450000, 108460000) ==
+              "PROTECT|55|1.0845|1.0846\n");
+        CHECK(build_ea_protect(56, 0, 235012000) ==
+              "PROTECT|56|0|2.35012\n");
 
         // EA fill report: lots @ 2 decimals, price @ 8 — both EXACT.
         ExecutionReport rep{};

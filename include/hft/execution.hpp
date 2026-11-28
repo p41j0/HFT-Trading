@@ -63,6 +63,14 @@ public:
     // position-ticket snapshot, then take it once every line arrived.
     virtual void request_audit(const char* symbol) { (void)symbol; }
     virtual bool take_audit(TerminalSnapshot& out) { (void)out; return false; }
+    // S8: broker-side protective bracket (absolute SL/TP prices). 0 leaves
+    // that side without a broker level. Only the MT5 EA bridge implements it;
+    // other venues return false and the engine exits stay authoritative.
+    virtual bool protect_position(std::uint32_t /*venue_id*/,
+                                  std::uint64_t /*ticket*/,
+                                  Px /*sl_px*/, Px /*tp_px*/) {
+        return false;
+    }
     // Cancel a still-working order id (limit/stop); false when unsupported.
     virtual bool cancel_order(std::uint64_t /*id*/) { return false; }
 };

@@ -34,6 +34,7 @@ namespace hft {
 
 // Wire helpers (public for unit tests).
 std::string build_ea_command(const OrderRequest& req, std::uint64_t id);
+std::string build_ea_protect(std::uint64_t ticket, Px sl_px, Px tp_px);
 bool parse_ea_report(const std::string& line, ExecutionReport& out);
 
 // AUDIT snapshot lines (crash-recovery ticket list):
@@ -66,6 +67,8 @@ public:
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
     bool cancel_order(std::uint64_t id) override;
+    bool protect_position(std::uint32_t venue_id, std::uint64_t ticket,
+                          Px sl_px, Px tp_px) override;
 
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }

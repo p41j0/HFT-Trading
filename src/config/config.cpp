@@ -227,6 +227,21 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_num(s, "smart_close_slippage_pct", cfg.smart_close_slippage_pct);
     cfg.smart_close_adjust_tpsl =
         get_int(s, "smart_close_adjust_tpsl", 1) != 0;
+    // S8 broker-side protective bracket.
+    cfg.broker_tp_sl_enabled =
+        get_int(s, "broker_tp_sl_enabled", 0) != 0;
+    cfg.broker_tp_pad_points =
+        get_num(s, "broker_tp_pad_points", cfg.broker_tp_pad_points);
+    cfg.broker_sl_pad_points =
+        get_num(s, "broker_sl_pad_points", cfg.broker_sl_pad_points);
+    cfg.breakeven_points =
+        get_num(s, "breakeven_points", cfg.breakeven_points);
+    cfg.trailing_points =
+        get_num(s, "trailing_points", cfg.trailing_points);
+    cfg.trailing_step_points =
+        get_num(s, "trailing_step_points", cfg.trailing_step_points);
+    cfg.protect_throttle_ms =
+        get_int(s, "protect_throttle_ms", cfg.protect_throttle_ms);
     // S12 volume management (WP7 MinLot/LotStep aliases accepted).
     cfg.volume_risk_pct =
         get_num(s, "volume_risk_pct", get_num(s, "risk_percent", 0.0));

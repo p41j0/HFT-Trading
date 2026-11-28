@@ -97,6 +97,22 @@ std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
     return cmd;
 }
 
+// S8: broker-side protective bracket. Absolute prices; 0 leaves that side
+// untouched (the EA keeps an existing level when 0 is sent).
+std::string build_ea_protect(std::uint64_t ticket, Px sl_px, Px tp_px) {
+    if (ticket == 0) return {};
+    std::string cmd;
+    cmd.reserve(64);
+    cmd += "PROTECT|";
+    cmd += std::to_string(ticket);
+    cmd += '|';
+    cmd += sl_px > 0 ? px_to_string(sl_px) : "0";
+    cmd += '|';
+    cmd += tp_px > 0 ? px_to_string(tp_px) : "0";
+    cmd += '\n';
+    return cmd;
+}
+
 // REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<position_ticket>
 bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     out = ExecutionReport{};
@@ -320,6 +336,18 @@ bool EaOrderVenue::take_audit(TerminalSnapshot& out) {
 bool EaOrderVenue::cancel_order(std::uint64_t id) {
     if (client_fd_ < 0) return false;
     send_line("CANCEL|" + std::to_string(id) + "\n");
+    return true;
+}
+
+bool EaOrderVenue::protect_position(std::uint32_t venue_id,
+                                   std::uint64_t ticket,
+                                   Px sl_px, Px tp_px) {
+    if (client_fd_ < 0) return false;
+    if (venue_id_ != 0 && venue_id != venue_id_) return false;
+    if (ticket == 0 || (sl_px <= 0 && tp_px <= 0)) return false;
+    const std::string cmd = build_ea_protect(ticket, sl_px, tp_px);
+    if (cmd.empty()) return false;
+    send_line(cmd);
     return true;
 }
 

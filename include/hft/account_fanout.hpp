@@ -40,6 +40,8 @@ public:
     std::uint64_t send_order(const OrderRequest& req) override;
     std::optional<ExecutionReport> poll_report() override;
     bool cancel_order(std::uint64_t id) override;
+    bool protect_position(std::uint32_t venue_id, std::uint64_t ticket,
+                          Px sl_px, Px tp_px) override;
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
 
@@ -153,6 +155,16 @@ inline bool AccountFanout::cancel_order(std::uint64_t id) {
             if (rec.primary_id == id) any = f.venue->cancel_order(fid) || any;
     }
     return any;
+}
+
+// S8: the primary book carries the protective bracket. Follower tickets have
+// their own broker-specific fills, so blindly copying the primary SL/TP price
+// could place a stop on the wrong side of their entry; the operator's follower
+// terminal keeps managing those manually.
+inline bool AccountFanout::protect_position(std::uint32_t venue_id,
+                                            std::uint64_t ticket,
+                                            Px sl_px, Px tp_px) {
+    return primary_->protect_position(venue_id, ticket, sl_px, tp_px);
 }
 
 inline void AccountFanout::request_audit(const char* symbol) {

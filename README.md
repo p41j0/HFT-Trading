@@ -202,6 +202,15 @@ optional `EA_AUTH_TOKEN`).
   win rate, toxic-loss share of the under-1 s trades) and Feed Speed Compare
   (paired provider updates on the host receive clock, window
   `trace_feed_window_ms`).
+- Broker-side Real TP/SL (S8, MT5 EA bridge, off by default):
+  `broker_tp_sl_enabled` sends an absolute `PROTECT` bracket for every filled
+  single-leg ticket (`tp_points`/`sl_points` plus `broker_tp_pad_points`/
+  `broker_sl_pad_points`). `breakeven_points` moves the SL to the fill,
+  `trailing_points` trails it at `trailing_step_points`, and updates are
+  throttled by `protect_throttle_ms`. TwoLeg pairs are deliberately excluded:
+  their combined exit closes both legs as one unit, so a per-leg bracket could
+  leave the sibling naked. The engine TP/SL remains the fast path; the broker
+  level is the disaster bracket.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

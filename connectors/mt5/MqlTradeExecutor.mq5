@@ -10,6 +10,10 @@
 //|    ORDER|7|BUY|EURUSD|0.01|0                        → market buy  |
 //|    ORDER|8|SELL|EURUSD|0.01|123456                  → close pos   |
 //|                                                                  |
+//|  PROTECT|<ticket>|<sl_price>|<tp_price>          broker bracket  |
+//|    PROTECT|123456|1.08350|1.08600      → set SL/TP on that ticket  |
+//|                                          (0 = leave that side)   |
+//|                                                                  |
 //|  And the EA answers, one line per deal:                          |
 //|                                                                  |
 //|    REPORT|<id>|status|lots|price|pos                           |
@@ -223,6 +227,57 @@ void ProcessBuffer()
 //  - Pending:  ORDER|id|BUY|EURUSD|0.01|0|LIMIT|1.08500
 //  - Cancel:   CANCEL|id
 //-------------------------------------------------------------------
+//-------------------------------------------------------------------
+// Broker-side protective bracket (engine S8):
+//   PROTECT|<position_ticket>|<sl_price>|<tp_price>
+// Absolute prices, 0 = no level on that side. This is a safety bracket;
+// the engine's own exit logic remains the fast path.
+//-------------------------------------------------------------------
+void HandleProtect(ulong ticket, double sl, double tp)
+  {
+   if(ticket == 0) return;
+   if(!PositionSelectByTicket(ticket))
+     {
+      PrintFormat("PROTECT %I64u: position not found", ticket);
+      return;
+     }
+   MqlTradeRequest req = {};
+   MqlTradeResult  res = {};
+   const string sym  = PositionGetString(POSITION_SYMBOL);
+   const int    digs = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   const long   type = PositionGetInteger(POSITION_TYPE);
+   const long   stop = SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   const double pt   = SymbolInfoDouble(sym, SYMBOL_POINT);
+   const double bid  = SymbolInfoDouble(sym, SYMBOL_BID);
+   const double ask  = SymbolInfoDouble(sym, SYMBOL_ASK);
+   req.action   = TRADE_ACTION_SLTP;
+   req.symbol   = sym;
+   req.position = ticket;
+   req.sl       = sl > 0 ? NormalizeDouble(sl, digs) : 0;
+   req.tp       = tp > 0 ? NormalizeDouble(tp, digs) : 0;
+   if(stop > 0 && req.sl > 0)
+     {
+      // keep the bracket outside the broker minimum distance
+      if(type == POSITION_TYPE_BUY && req.sl > bid - stop*pt)
+         req.sl = NormalizeDouble(bid - stop*pt, digs);
+      else if(type == POSITION_TYPE_SELL && req.sl < ask + stop*pt)
+         req.sl = NormalizeDouble(ask + stop*pt, digs);
+     }
+   if(stop > 0 && req.tp > 0)
+     {
+      if(type == POSITION_TYPE_BUY && req.tp < ask + stop*pt)
+         req.tp = NormalizeDouble(ask + stop*pt, digs);
+      else if(type == POSITION_TYPE_SELL && req.tp > bid - stop*pt)
+         req.tp = NormalizeDouble(bid - stop*pt, digs);
+     }
+   if(!OrderSend(req, res))
+      PrintFormat("PROTECT %I64u FAILED ret=%u err=%d",
+                  ticket, res.retcode, GetLastError());
+   else
+      PrintFormat("PROTECT %I64u sl=%.8f tp=%.8f ret=%u",
+                  ticket, req.sl, req.tp, res.retcode);
+  }
+
 void HandleCommand(string line)
   {
    string parts[];
