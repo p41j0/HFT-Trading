@@ -133,6 +133,11 @@ struct SymbolEngine {
     std::int64_t  combined_target = 30;    // gap-narrowing take-profit, points
     std::int64_t  leg_tp          = 3000;  // per-leg max take-profit, points (arms exit)
     std::int64_t  leg_sl          = 3000;  // per-leg max stop-loss, points (arms exit)
+    // S13 PairSpec basket money exit: aggregate unrealized P&L of BOTH hedge
+    // legs on the live mark, in account currency. 0 = disabled. TP closes at
+    // >= pair_tp_money, SL at <= -pair_sl_money; the SL is the hard floor.
+    double        pair_tp_money    = 0.0;
+    double        pair_sl_money    = 0.0;
     ExecutionGuard exec_guard;             // own-trades slow-fill pause
     SlippageGuard  slip_guard;             // own-trades excess-slip pause
     HoldPolicy     hold_policy;            // MinOrderTime + random close delay
@@ -283,6 +288,28 @@ std::string trim_space(std::string s) {
     return s;
 }
 
+// S13 PairSpec numeric keys are money/risk floors: an explicit malformed value
+// must fail startup, never silently fall back to the lookup_num default (which
+// would disable a stop or a confirmation). A missing key still takes `def`.
+bool strict_config_number(const std::string& cfg_text, const std::string& key,
+                          double def, double& out) {
+    const std::string absent = "\x01";
+    const std::string value  = lookup_str(cfg_text, key, absent);
+    if (value == absent) {
+        out = def;
+        return true;
+    }
+    if (value.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double d = std::strtod(value.c_str(), &end);
+    if (end == nullptr || *end != '\0' || errno == ERANGE ||
+        !std::isfinite(d))
+        return false;
+    out = d;
+    return true;
+}
+
 // Optional per-run strategy overrides from the desktop UI. The file is a flat
 // key=value list outside the repo, restricted to an allow-list of strategy
 // parameters (never ports, credentials, symbols or risk limits) and validated
@@ -399,6 +426,8 @@ bool apply_strategy_override_file(
             field == "min_gap_points" || field == "max_spread_points" ||
             field == "lot" || field == "combined_target_points" ||
             field == "leg_tp_points" || field == "leg_sl_points" ||
+            field == "pair_confirm_ms" || field == "pair_tp_money" ||
+            field == "pair_sl_money" ||
             field == "min_hold_sec" || field == "random_close_from_sec" ||
             field == "random_close_to_sec" || field == "signal_mode" ||
             field == "commission_points";
@@ -473,6 +502,17 @@ bool apply_strategy_override_file(
              field == "leg_sl_points") && (!ge0 || d > 1e6)) {
             if (error != nullptr) *error = "line " + std::to_string(line_no) +
                 ": points out of range";
+            return false;
+        }
+        if (field == "pair_confirm_ms" && (!ge0 || d > 600000.0)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": pair_confirm_ms out of range";
+            return false;
+        }
+        if ((field == "pair_tp_money" || field == "pair_sl_money") &&
+            (!ge0 || d > 1e12)) {
+            if (error != nullptr) *error = "line " + std::to_string(line_no) +
+                ": pair money limit out of range";
             return false;
         }
         if ((field == "min_hold_sec" || field == "random_close_from_sec" ||
@@ -1334,6 +1374,44 @@ int main(int argc, char** argv) {
         }
     }
 
+    // S13 PairSpec: confirmation persistence for classic TwoLeg plus the
+    // basket money TP/SL shared by TwoLeg and S14. Parsed before
+    // --check-config exits so a malformed risk floor cannot hide until the
+    // first order.
+    struct PairSettings {
+        Nanos  confirm_ns = 0;
+        double tp_money   = 0.0;
+        double sl_money   = 0.0;
+    };
+    std::map<std::string, PairSettings> pair_settings;
+    for (const auto& nm : symbol_names) {
+        const std::string pf = nm + ".";
+        double confirm_ms = 0.0;
+        double tp_money   = 0.0;
+        double sl_money   = 0.0;
+        if (!strict_config_number(cfg.raw, pf + "pair_confirm_ms", 0.0,
+                                  confirm_ms) ||
+            !strict_config_number(cfg.raw, pf + "pair_tp_money", 0.0,
+                                  tp_money) ||
+            !strict_config_number(cfg.raw, pf + "pair_sl_money", 0.0,
+                                  sl_money)) {
+            std::printf("FATAL config: %spair_confirm_ms/pair_tp_money/"
+                        "pair_sl_money must be finite numbers\n", pf.c_str());
+            return 2;
+        }
+        if (confirm_ms < 0.0 || confirm_ms > 600000.0 ||
+            tp_money < 0.0 || sl_money < 0.0) {
+            std::printf("FATAL config: %spair_confirm_ms must be 0..600000 "
+                        "and pair_tp_money/pair_sl_money >= 0\n", pf.c_str());
+            return 2;
+        }
+        PairSettings ps;
+        ps.confirm_ns = static_cast<Nanos>(std::llround(confirm_ms * 1e6));
+        ps.tp_money   = tp_money;
+        ps.sl_money   = sl_money;
+        pair_settings[nm] = ps;
+    }
+
     // --check-config: print the effective setup and exit before any socket,
     // thread or journal is opened. Never prints passwords.
     if (check_config) {
@@ -1433,6 +1511,16 @@ int main(int argc, char** argv) {
                         static_cast<unsigned>(hp.primary_venue),
                         static_cast<unsigned>(hp.hedge_venue),
                         static_cast<double>(hp.release_ns) / 1e6);
+        }
+        for (const auto& [nm, ps] : pair_settings) {
+            if (ps.confirm_ns == 0 && ps.tp_money == 0.0 &&
+                ps.sl_money == 0.0)
+                continue;
+            std::printf("  pair %-9s: confirm=%.0fms moneyTP=%.2f "
+                        "moneySL=%.2f\n",
+                        nm.c_str(),
+                        static_cast<double>(ps.confirm_ns) / 1e6,
+                        ps.tp_money, ps.sl_money);
         }
         if (!strategy_override_values.empty()) {
             std::printf("  override   : %zu key(s) from %s\n",
@@ -1696,6 +1784,7 @@ int main(int argc, char** argv) {
                 // (venue 3); the engine only executes the side matching its
                 // trade_venue (set via engine_venues).
                 const auto ml_it = multi_specs.find(nm);
+                const PairSettings& pair_cfg = pair_settings[nm];
                 if (ml_it != multi_specs.end()) {
                     e->strat = std::make_unique<MultiLegSpreadStrategy>(
                         ml_it->second, multi_books[nm], nm.c_str(), point_px,
@@ -1704,7 +1793,8 @@ int main(int argc, char** argv) {
                 } else {
                     e->strat = std::make_unique<TwoLegSpreadStrategy>(
                         cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(),
-                        point_px, gap_i, spread_i, lot_i);
+                        point_px, gap_i, spread_i, lot_i,
+                        pair_cfg.confirm_ns);
                 }
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
                                           "combined_gap");
@@ -1714,6 +1804,10 @@ int main(int argc, char** argv) {
                     lookup_num(cfg.raw, pf + "leg_tp_points", 3000.0)));
                 e->leg_sl = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "leg_sl_points", 3000.0)));
+                // S13 PairSpec basket money TP/SL, summed over BOTH legs in
+                // broker account currency on the live mark. 0 = disabled.
+                e->pair_tp_money = pair_cfg.tp_money;
+                e->pair_sl_money = pair_cfg.sl_money;
                 if (e->multi_leg) {
                     std::string legs;
                     for (const auto& s : ml_it->second) {
@@ -1722,7 +1816,8 @@ int main(int argc, char** argv) {
                     }
                     std::printf("strategy [%s] multileg venues=%s gap=%lld "
                                 "spread=%lld lot=%s trade=v%u exit=%s "
-                                "target=%lld legTP=%lld legSL=%lld\n",
+                                "target=%lld legTP=%lld legSL=%lld "
+                                "confirm=%.0fms moneyTP=%.2f moneySL=%.2f\n",
                                 e->name.c_str(), legs.c_str(),
                                 static_cast<long long>(gap_i),
                                 static_cast<long long>(spread_i),
@@ -1730,9 +1825,12 @@ int main(int argc, char** argv) {
                                 e->exit_mode.c_str(),
                                 static_cast<long long>(e->combined_target),
                                 static_cast<long long>(e->leg_tp),
-                                static_cast<long long>(e->leg_sl));
+                                static_cast<long long>(e->leg_sl),
+                                static_cast<double>(pair_cfg.confirm_ns) /
+                                    1e6,
+                                pair_cfg.tp_money, pair_cfg.sl_money);
                 } else {
-                    std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld legTP=%lld legSL=%lld\n",
+                    std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld legTP=%lld legSL=%lld confirm=%.0fms moneyTP=%.2f moneySL=%.2f\n",
                                 e->name.c_str(), cfg.slow_venue_id,
                                 cfg.legb_venue_id, static_cast<long long>(gap_i),
                                 static_cast<long long>(spread_i),
@@ -1740,7 +1838,10 @@ int main(int argc, char** argv) {
                                 e->exit_mode.c_str(),
                                 static_cast<long long>(e->combined_target),
                                 static_cast<long long>(e->leg_tp),
-                                static_cast<long long>(e->leg_sl));
+                                static_cast<long long>(e->leg_sl),
+                                static_cast<double>(pair_cfg.confirm_ns) /
+                                    1e6,
+                                pair_cfg.tp_money, pair_cfg.sl_money);
                 }
             } else if (stype == "meanrev") {
                 const std::int64_t dev_i = static_cast<std::int64_t>(std::llround(
@@ -4805,6 +4906,24 @@ int main(int argc, char** argv) {
                 }
                 bool              exit_now = false;
                 std::int64_t      pts = 0;
+                // S13 PairSpec basket money TP/SL: aggregate BOTH hedge legs
+                // on their live marks in account currency. This is evaluated
+                // independently of the points target and leg arming, so a
+                // widening (or already profitable) pair cannot run past the
+                // operator's hard money floor.
+                double pair_money_pnl = 0.0;
+                hft::PairMoneyExit pair_money_hit = hft::PairMoneyExit::None;
+                const bool pair_money_cfg = eng->pair_tp_money > 0.0 ||
+                                            eng->pair_sl_money > 0.0;
+                if (pair_money_cfg) {
+                    pair_money_pnl = eng->keeper.unrealized_pnl(px);
+                    if (twin != nullptr)
+                        pair_money_pnl += twin->keeper.unrealized_pnl(
+                            twin->last_trade_px);
+                    pair_money_hit = hft::pair_money_exit(
+                        pair_money_pnl, eng->pair_tp_money,
+                        eng->pair_sl_money);
+                }
                 if (eng->exit_mode == "combined_gap") {
                     // per-leg profit points arm the pair exit (MaxTP/SL —
                     // latch: once armed, the pair is held until the combined
@@ -4841,6 +4960,21 @@ int main(int argc, char** argv) {
                         eff_sl += eng->exit_slip_pts;
                     }
                     exit_now = pts >= eff_tp || pts <= -eff_sl;
+                }
+                if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {
+                    exit_now = true;
+                    static Nanos last_pair_money_log = 0;
+                    const Nanos money_now = now_ns();
+                    if (money_now - last_pair_money_log > 2000000000LL) {
+                        last_pair_money_log = money_now;
+                        std::printf(
+                            "PAIR  [%s] money %s pnl=%.2f tp=%.2f sl=%.2f\n",
+                            eng->name.c_str(),
+                            pair_money_hit == hft::PairMoneyExit::StopLoss
+                                ? "SL" : "TP",
+                            pair_money_pnl, eng->pair_tp_money,
+                            eng->pair_sl_money);
+                    }
                 }
                 // dedicated close test: force the exit N seconds after the
                 // entry fill, regardless of TP/SL

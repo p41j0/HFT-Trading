@@ -27,6 +27,18 @@
 
 namespace hft {
 
+// S13 PairSpec basket money exit. `pnl` is the aggregate unrealized P&L of
+// both hedge legs in account currency; each limit is a positive amount and
+// 0 disables it. The stop-loss wins if both are somehow true.
+enum class PairMoneyExit : std::uint8_t { None, TakeProfit, StopLoss };
+
+inline PairMoneyExit pair_money_exit(double pnl, double tp_money,
+                                     double sl_money) noexcept {
+    if (sl_money > 0.0 && pnl <= -sl_money) return PairMoneyExit::StopLoss;
+    if (tp_money > 0.0 && pnl >= tp_money) return PairMoneyExit::TakeProfit;
+    return PairMoneyExit::None;
+}
+
 class PositionKeeper {
 public:
     explicit PositionKeeper(double contract_size = 100000.0,

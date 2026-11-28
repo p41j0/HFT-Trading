@@ -283,7 +283,24 @@ optional `EA_AUTH_TOKEN`).
   Closure) gate every exit of that engine. All keys accept
   `<SYMBOL>.<key>` overrides.
 - TwoLeg: `hedge_mirror`, `exit_mode: "combined_gap"`, `combined_target_points`,
-  `leg_tp_points`, `leg_sl_points`.
+  `leg_tp_points`, `leg_sl_points`, `pair_confirm_ms` (the SAME cheap leg must
+  stay above `min_gap_points` for this long before entry; rotation to the other
+  leg restarts the timer, default 0 = immediate) and the S13 basket money exit
+  `pair_tp_money` / `pair_sl_money` (account currency, aggregated unrealized
+  P&L of BOTH legs; TP closes at `>= pair_tp_money`, SL at
+  `<= -pair_sl_money`, 0 = off). The money exit is evaluated on both legs'
+  live marks, bypasses the per-leg MaxTP arming latch and is not
+  shifted by `smart_close_adjust_tpsl`; it still honours MinOrderTime /
+  Randomized Closure, a retry after a rejected close, and an in-flight close.
+  Pair-slot/grid/basket semantics, stated honestly: one live pair per strategy
+  engine (the strategy's `pair_open` gate blocks a second entry until its
+  journaled pair is flat), each pair consumes two `max_open_positions` slots /
+  two broker tickets, and entry is event-driven - there is NO grid, martingale
+  or averaging-down mode. The exit is a basket exit: closing one leg closes its
+  twin in the same pass, and the combined-gap/money thresholds use both legs'
+  marks. `close_all_positions` still walks every open ticket because hedging
+  accounts can carry manual/orphan/recovered tickets; those are safety-closed,
+  not an entry mode.
 - Security: secrets ONLY via env (`CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`,
   `EA_AUTH_TOKEN`, `METRICS_TOKEN`, ...) or DPAPI profiles written by the UI
   Connections tab (`%LOCALAPPDATA%\hft-platform\profiles\`); the legacy

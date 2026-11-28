@@ -98,7 +98,8 @@ Contoh config siap pakai:
 Kunci penting: `point`, `lot`, `min_gap_points`, `max_spread_points`,
 `contract_size`, `engines`/`engine_venues` (TwoLeg), `exit_mode`,
 `tp_points`/`sl_points`, `combined_target_points`, `leg_tp_points`/
-`leg_sl_points`, `hedge_mirror`.
+`leg_sl_points`, `pair_confirm_ms`, `pair_tp_money`/`pair_sl_money`,
+`hedge_mirror`.
 
 Model biaya (parity WP7, Fase 0): `signal_mode` = 0 (mid/mid) atau 1
 (tradable: Buy = fast.bid - slow.ask, Sell = fast.ask - slow.bid);
@@ -134,6 +135,30 @@ pending order berlawanan arah membuka posisi baru di akun hedging, bukan close.
 `exec_ignore_wrong_side` harus 0 karena entry hanya dikirim saat flat.
 Compile ulang EA sekali agar parser POLICY aktif. `--check-config` mencetak
 baris `exec <SYM>` efektif (tanpa password).
+
+PairSpec TwoLeg (S13): `pair_confirm_ms` (0..600000, default `0`) menunda entry
+sampai kaki murah yang **sama** bertahan di atas `min_gap_points` selama waktu
+itu. Rotasi ke leg murah lainnya atau hilangnya gap me-reset timer; timer
+memakai tick yang memicu evaluasi, bukan quote lawan yang lebih tua.
+`pair_tp_money`/`pair_sl_money` (account currency, default `0` = off) mengukur
+P&L unrealized gabungan **kedua** kaki pada mark terakhir masing-masing venue.
+TP menutup pair saat P&L `>= pair_tp_money`; SL saat P&L `<= -pair_sl_money`.
+Money SL adalah floor keras: tidak menunggu leg `pair_armed`, dan tidak digeser
+oleh `smart_close_adjust_tpsl`. Ia tetap menghormati MinOrderTime / Randomized
+Closure, close-retry setelah broker menolak, dan close yang masih in-flight.
+Nilai eksplisit yang bukan angka atau negatif = fatal exit `2`, juga divalidasi
+atau dicetak di `--check-config` sebagai baris
+`pair <SYM>: confirm=...ms moneyTP=... moneySL=...`.
+
+Slot/grid/basket PairSpec, dinyatakan apa adanya: satu pair live per engine
+strategi (`pair_open` memblokir entry kedua sampai pair jurnalnya flat); satu
+pair memakai dua slot `max_open_positions` dan dua tiket broker, dan entry
+ditolak bila anggaran slot simbol < 2. Entry bersifat event-driven — **tidak
+ada** grid, martingale, atau averaging-down. Exit adalah basket exit: menutup
+satu kaki menutup twin-nya pada pass yang sama, dan target combined-gap/money
+memakai mark kedua kaki. `close_all_positions` tetap menutup **semua** tiket
+pada engine itu karena akun hedging dapat membawa tiket manual/orphan/hasil
+recovery; pembersihan itu adalah pengaman, bukan mode entry grid.
 
 Proteksi eksekusi (Fase 0; latch sampai engine restart, exit tetap jalan):
 `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
@@ -236,6 +261,8 @@ Keluar memakai `combined_target_points` seperti TwoLeg. Opsional:
 yang beda satuan harga, dan `<SYM>.multileg_confirm_ms` (persistence
 confirmation) agar pair yang sama harus bertahan di atas threshold sebelum
 entry. `--check-config` mencetak baris `multileg: ... venues=... confirm=...`.
+`pair_tp_money`/`pair_sl_money` juga berlaku pada S14; basket money exit dihitung
+dari P&L gabungan kedua kaki yang benar-benar terisi.
 
 OneLegHidden (S15, 2 slow + 1 fast): `<SYM>.engines` tepat `hidden,hidden`;
 `engine_venues` tepat dua slow broker; venue FAST referensi ditentukan
@@ -417,7 +444,8 @@ strategi per simbol tanpa mengubah file config di repo. Dengan
 `%LOCALAPPDATA%\hft-platform\strategy_override.ini` lalu menambahkan
 `--strategy-override=<path absolut>` ke argv engine. Engine hanya menerima
 allow-list (`min_gap_points`, `max_spread_points`, `lot`, `exit_mode`,
-`combined_target_points`, `leg_tp_points`, `leg_sl_points`, dan parameter hold
+`combined_target_points`, `leg_tp_points`, `leg_sl_points`,
+`pair_confirm_ms`, `pair_tp_money`, `pair_sl_money`, dan parameter hold
 terkait), memvalidasi lot terhadap `max_position_per_symbol`, lalu menaruh
 nilai sebagai overlay di memori sebelum config dibaca. File repo, port, dan
 password tidak disentuh. Nilai efektif juga terlihat di

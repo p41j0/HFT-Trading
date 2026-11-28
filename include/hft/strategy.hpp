@@ -339,7 +339,8 @@ public:
                          std::int64_t  point_px,
                          std::int64_t  min_gap_points,    // InpSelisih (0.80 -> pts)
                          std::int64_t  max_spread_points, // both legs
-                         Lots          lot_micro);
+                         Lots          lot_micro,
+                         Nanos         confirm_ns = 0);  // S13 GapConfirmation
 
     void on_tick(const TickData& tick) override;
     std::optional<Signal> poll_signal() override;
@@ -402,6 +403,14 @@ private:
     int         pair_kind_       = 0; // 0 = A cheap (buy A/sell B), 1 = B cheap
     Px          pair_entry_gap_  = 0; // locked entry gap in Px
     bool        use_microprice_ = false;
+
+    // S13 PairSpec GapConfirmation: the same cheap leg must stay above the
+    // threshold for confirm_ns_ before entry. Timed by the tick that triggers
+    // evaluation, not by the older quote of the opposite leg.
+    Nanos        confirm_ns_     = 0;
+    Nanos        eval_ns_        = 0;
+    Nanos        cand_since_ns_  = 0;
+    int          cand_kind_      = -1; // 0 = A cheap, 1 = B cheap
 };
 
 // Mean reversion on a single venue stream: rolling window of mid prices;

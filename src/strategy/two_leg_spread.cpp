@@ -17,13 +17,15 @@ TwoLegSpreadStrategy::TwoLegSpreadStrategy(std::uint32_t venue_a,
                                            std::int64_t  point_px,
                                            std::int64_t  min_gap_points,
                                            std::int64_t  max_spread_points,
-                                           Lots          lot_micro)
+                                           Lots          lot_micro,
+                                           Nanos         confirm_ns)
     : venue_a_(venue_a),
       venue_b_(venue_b),
       point_px_(point_px),
       min_gap_points_(min_gap_points),
       max_spread_points_(max_spread_points),
-      lot_micro_(lot_micro) {
+      lot_micro_(lot_micro),
+      confirm_ns_(confirm_ns > 0 ? confirm_ns : 0) {
     std::strncpy(symbol_, symbol, sizeof(symbol_) - 1);
     symbol_[sizeof(symbol_) - 1] = '\0';
 }
@@ -31,6 +33,10 @@ TwoLegSpreadStrategy::TwoLegSpreadStrategy(std::uint32_t venue_a,
 void TwoLegSpreadStrategy::on_tick(const TickData& tick) {
     if (!symbol_eq(tick.symbol, symbol_)) return;
     ++ticks_seen_;
+    // Confirmation is timed by the tick that triggers evaluation, not by the
+    // (possibly much older) opposite-leg quote that defines the spread.
+    const Nanos ts = tick.receive_ts_ns != 0 ? tick.receive_ts_ns : now_ns();
+    if (ts > eval_ns_) eval_ns_ = ts;
     if (tick.venue_id == venue_a_) {
         a_ = tick;
         have_a_ = true;
@@ -55,14 +61,45 @@ void TwoLegSpreadStrategy::evaluate() {
     const std::int64_t spread_a_points = (a_.ask - a_.bid) / point_px_;
     const std::int64_t spread_b_points = (b_.ask - b_.bid) / point_px_;
     if (spread_a_points > max_spread_points_ ||
-        spread_b_points > max_spread_points_) return; // one leg too wide
+        spread_b_points > max_spread_points_) {
+        // A widening book invalidates the candidate too: do not let the
+        // confirmation timer survive an execution-quality gap.
+        cand_since_ns_ = 0;
+        cand_kind_     = -1;
+        return;
+    }
+
+    const Px min_gap = min_gap_points_ * point_px_;
+    int kind = -1; // 0 = A cheap, 1 = B cheap
+    if (spread_b_gap >= min_gap) kind = 0;
+    else if (spread_a_gap >= min_gap) kind = 1;
+
+    // S13 GapConfirmation: the same cheap leg must stay above the threshold
+    // for confirm_ns_. Rotation to the other leg, or the edge disappearing,
+    // restarts the timer. The timer is stamped by eval_ns_ (the tick that
+    // triggered this evaluation), never by the stale opposite quote.
+    if (kind < 0) {
+        cand_since_ns_ = 0;
+        cand_kind_     = -1;
+        return;
+    }
+    const Nanos now = eval_ns_ != 0 ? eval_ns_ : now_ns();
+    if (confirm_ns_ > 0) {
+        if (cand_since_ns_ == 0 || cand_kind_ != kind) {
+            cand_kind_     = kind;
+            cand_since_ns_ = now;
+            return; // start (or restart) persistence
+        }
+        if (now - cand_since_ns_ < confirm_ns_) return;
+    }
+    cand_since_ns_ = 0;
+    cand_kind_     = -1;
 
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
     sig.qty = lot_micro_;
 
-    const Px min_gap = min_gap_points_ * point_px_;
-    if (spread_b_gap >= min_gap) {
+    if (kind == 0) {
         sig.venue_id        = venue_a_;       // A is the cheap leg
         sig.side            = Side::Buy;
         sig.reference_price = a_.ask;         // pay A's ask
@@ -74,7 +111,7 @@ void TwoLegSpreadStrategy::evaluate() {
         pending_ = sig;
         pair_kind_      = 0;                  // buy A / sell B
         pair_entry_gap_ = spread_b_gap;       // locked entry gap
-    } else if (spread_a_gap >= min_gap) {
+    } else {
         sig.venue_id        = venue_b_;       // B is the cheap leg
         sig.side            = Side::Buy;
         sig.reference_price = b_.ask;

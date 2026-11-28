@@ -2352,6 +2352,84 @@ int main() {
         CHECK(tl.dev_metric() == 0.0);                  // re-armed, no stale exit
     }
 
+    // 38b. S13 PairSpec GapConfirmation: the same cheap leg must persist for
+    //      pair_confirm_ms before entry; rotation to the other leg restarts
+    //      the timer, and the timer is driven by the evaluating tick.
+    {
+        const Nanos confirm_ns = 50LL * 1000000LL; // 50 ms
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 25 /*gap*/,
+                                20 /*spr*/, 1, confirm_ns);
+        auto a = make_tick(2, 108450000, 108452000);
+        auto b = make_tick(3, 108450000, 108452000);
+        a.receive_ts_ns = 1000000000;
+        b.receive_ts_ns = 1000000000;
+        tl.on_tick(a);
+        tl.on_tick(b);
+        CHECK(!tl.poll_signal().has_value()); // parity
+
+        // B bids 78pt above A's ask -> A cheap candidate starts at t=1.000s.
+        b.bid = 108530000;
+        b.ask = 108532000;
+        b.receive_ts_ns = 1000000000;
+        tl.on_tick(b);
+        CHECK(!tl.poll_signal().has_value()); // persistence < 50 ms
+
+        b.receive_ts_ns = 1040000000; // 40 ms
+        tl.on_tick(b);
+        CHECK(!tl.poll_signal().has_value());
+
+        b.receive_ts_ns = 1050000000; // 50 ms -> confirmed
+        tl.on_tick(b);
+        auto sig = tl.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) CHECK(sig->venue_id == 2);
+
+        // Rotation: a B-cheap candidate (a.bid - b.ask >= gap) must restart
+        // the timer instead of inheriting the A-cheap candidate's age.
+        TwoLegSpreadStrategy rot(2, 3, "EURUSD", 1000, 25 /*gap*/,
+                                 20 /*spr*/, 1, confirm_ns);
+        auto ra = make_tick(2, 108450000, 108452000);
+        auto rb = make_tick(3, 108450000, 108452000);
+        ra.receive_ts_ns = 1000000000;
+        rb.receive_ts_ns = 1000000000;
+        rot.on_tick(ra);
+        rot.on_tick(rb);
+
+        rb.bid = 108530000;
+        rb.ask = 108532000;
+        rb.receive_ts_ns = 2000000000; // A cheap candidate starts
+        rot.on_tick(rb);
+        CHECK(!rot.poll_signal().has_value());
+
+        ra.bid = 108560000;
+        ra.ask = 108562000; // A now rich: B cheap by 28 pt
+        ra.receive_ts_ns = 2020000000; // rotate 20 ms after start
+        rot.on_tick(ra);
+        CHECK(!rot.poll_signal().has_value());
+
+        ra.receive_ts_ns = 2045000000; // only 25 ms on the B-cheap leg
+        rot.on_tick(ra);
+        CHECK(!rot.poll_signal().has_value());
+
+        ra.receive_ts_ns = 2070000000; // 50 ms -> confirmed on venue 3
+        rot.on_tick(ra);
+        auto rsig = rot.poll_signal();
+        CHECK(rsig.has_value());
+        if (rsig) CHECK(rsig->venue_id == 3);
+    }
+
+    // 38c. S13 PairSpec basket money TP/SL: aggregate pair P&L (account
+    //      currency), each limit optional, stop-loss has precedence.
+    {
+        CHECK(pair_money_exit(0.0, 10.0, 5.0) == PairMoneyExit::None);
+        CHECK(pair_money_exit(9.99, 10.0, 5.0) == PairMoneyExit::None);
+        CHECK(pair_money_exit(10.0, 10.0, 5.0) == PairMoneyExit::TakeProfit);
+        CHECK(pair_money_exit(11.0, 10.0, 0.0) == PairMoneyExit::TakeProfit);
+        CHECK(pair_money_exit(-4.99, 10.0, 5.0) == PairMoneyExit::None);
+        CHECK(pair_money_exit(-5.0, 10.0, 5.0) == PairMoneyExit::StopLoss);
+        CHECK(pair_money_exit(-6.0, 0.0, 5.0) == PairMoneyExit::StopLoss);
+    }
+
     // 39. Trading schedule: UTC working hours, weekdays, overnight and news.
     {
         int minute = 0;
