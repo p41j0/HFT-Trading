@@ -186,6 +186,22 @@ optional `EA_AUTH_TOKEN`).
   `smart_close_slippage_pct` (default `80`) percent of the signal edge.
   `smart_close_adjust_tpsl` (default `true`) measures TP/SL from the fill,
   so the same slippage is not paid twice.
+- Volume management (S12): `volume_risk_pct` sizes from
+  `account_equity * pct/100 / (sl_points * point_value_per_lot)`;
+  `volume_equity_divider` sizes `equity / divider`; with both `0` the fixed
+  `lot` is used. Results floor to `volume_step_lots` (`lot_step` alias) and
+  clamp to `volume_min_lots`/`volume_max_lots` (`min_lot`/`max_volume`
+  aliases). `ntrades` sends one single-leg entry as N parallel children on
+  the same grid, summing exactly to the sized volume; a TwoLeg hedge stays
+  one pair per signal (stack with `max_open_positions`).
+- Provider trace (S20, off by default): `trace_enabled` writes
+  `settings_<session>.xml` (no credentials) plus a binary `<provider>.ticks`
+  per venue under `trace_dir`; `trace_quotes_csv` adds `qu_` quote CSVs and
+  every session writes `db_<engine>.csv` order events. Runtime summaries
+  carry Trades Discovery (order duration, fill under 1 s share, hold time,
+  win rate, toxic-loss share of the under-1 s trades) and Feed Speed Compare
+  (paired provider updates on the host receive clock, window
+  `trace_feed_window_ms`).
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

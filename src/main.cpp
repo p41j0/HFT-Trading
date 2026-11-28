@@ -37,6 +37,8 @@
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
+#include "hft/volume.hpp"
+#include "hft/trace.hpp"
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
 
@@ -619,6 +621,44 @@ int main(int argc, char** argv) {
                     "1..100\n");
         return 2;
     }
+    if (cfg.volume_risk_pct < 0.0 || cfg.volume_risk_pct > 100.0) {
+        std::printf("FATAL config: volume_risk_pct must be 0..100\n");
+        return 2;
+    }
+    if (cfg.volume_equity_divider < 0.0) {
+        std::printf("FATAL config: volume_equity_divider must be >= 0\n");
+        return 2;
+    }
+    if (cfg.volume_risk_pct > 0.0 && cfg.volume_equity_divider > 0.0) {
+        std::printf("FATAL config: set volume_risk_pct or "
+                    "volume_equity_divider, not both\n");
+        return 2;
+    }
+    if ((cfg.volume_risk_pct > 0.0 || cfg.volume_equity_divider > 0.0) &&
+        cfg.account_equity <= 0.0) {
+        std::printf("FATAL config: account_equity > 0 required for "
+                    "risk%%/equity-divider sizing\n");
+        return 2;
+    }
+    if (cfg.volume_min_lots < 0.01 ||
+        cfg.volume_max_lots < cfg.volume_min_lots ||
+        cfg.volume_step_lots < 0.01 ||
+        cfg.volume_step_lots > cfg.volume_min_lots) {
+        std::printf("FATAL config: volume_min_lots >= step >= 0.01 and "
+                    "volume_max_lots >= volume_min_lots required\n");
+        return 2;
+    }
+    if (cfg.ntrades < 1 || cfg.ntrades > 20) {
+        std::printf("FATAL config: ntrades must be 1..20\n");
+        return 2;
+    }
+    if (cfg.trace_enabled &&
+        (cfg.trace_dir.empty() || cfg.trace_feed_window_ms < 1.0 ||
+         cfg.trace_feed_window_ms > 60000.0)) {
+        std::printf("FATAL config: trace_enabled needs trace_dir and "
+                    "trace_feed_window_ms 1..60000\n");
+        return 2;
+    }
 
     if (cfg_explicit && !cfg_loaded) {
         std::error_code ec;
@@ -918,6 +958,25 @@ int main(int argc, char** argv) {
                     cfg.smart_close_enabled ? "on" : "off",
                     cfg.smart_close_slippage_pct,
                     cfg.smart_close_adjust_tpsl ? "on" : "off");
+        const char* volume_mode =
+            cfg.volume_risk_pct > 0.0
+                ? "risk"
+                : (cfg.volume_equity_divider > 0.0 ? "equity" : "fixed");
+        std::printf("  volume     : %s fixed=%.2f risk=%.2f%% "
+                    "divider=%.0f equity=%.2f min=%.2f max=%.2f "
+                    "step=%.2f ntrades=%d%s\n",
+                    volume_mode, cfg.lot, cfg.volume_risk_pct,
+                    cfg.volume_equity_divider, cfg.account_equity,
+                    cfg.volume_min_lots, cfg.volume_max_lots,
+                    cfg.volume_step_lots, cfg.ntrades,
+                    cfg.mode == "twoleg" && cfg.ntrades > 1
+                        ? " (twoleg keeps 1 pair/signal)"
+                        : "");
+        std::printf("  trace      : %s dir=%s quotes_csv=%s window=%.0fms\n",
+                    cfg.trace_enabled ? "on" : "off",
+                    cfg.trace_dir.c_str(),
+                    cfg.trace_quotes_csv ? "on" : "off",
+                    cfg.trace_feed_window_ms);
         std::printf("  risk       : daily=%.2f pos_micro=%lld orders/h=%d "
                     "spacing=%ds open=%d spread=%.1f\n",
                     limits.max_daily_loss,
@@ -1517,6 +1576,53 @@ int main(int argc, char** argv) {
             venue = fanout.get();
         }
     }
+    // S20: provider trace + Trades Discovery / Feed Speed Compare.
+    std::unique_ptr<hft::TraceRecorder> trace;
+    if (cfg.trace_enabled) {
+        std::map<std::uint32_t, std::string> labels;
+        labels[cfg.fast_venue_id] = cfg.fast_venue_name;
+        labels[cfg.slow_venue_id] = cfg.slow_venue_name;
+        if (cfg.mode == "twoleg")
+            labels[cfg.legb_venue_id] = cfg.legb_venue_name;
+        const auto extra_feeds = split_list(cfg.extra_feed_ports);
+        for (std::size_t i = 0; i < extra_feeds.size(); ++i) {
+            const auto vid = static_cast<std::uint32_t>(4 + i);
+            labels.emplace(vid, "Feed" + std::to_string(4 + i));
+        }
+        trace = std::make_unique<hft::TraceRecorder>(
+            cfg.trace_dir, labels, cfg.trace_quotes_csv,
+            static_cast<Nanos>(cfg.trace_feed_window_ms * 1e6));
+        if (trace->ok()) {
+            std::string syms;
+            for (const auto& s : symbol_names) {
+                if (!syms.empty()) syms.push_back(',');
+                syms += s;
+            }
+            trace->write_settings(
+                "hft_mvp",
+                {{"mode", cfg.mode},
+                 {"symbols", syms},
+                 {"order_venue", cfg.order_venue},
+                 {"fast_venue_id", std::to_string(cfg.fast_venue_id)},
+                 {"slow_venue_id", std::to_string(cfg.slow_venue_id)},
+                 {"legb_venue_id", std::to_string(cfg.legb_venue_id)},
+                 {"min_gap_points", std::to_string(cfg.min_gap_points)},
+                 {"lot", std::to_string(cfg.lot)},
+                 {"signal_mode", std::to_string(cfg.signal_mode)},
+                 {"schedule_enabled", cfg.schedule.enabled ? "1" : "0"},
+                 {"smart_close_enabled",
+                  cfg.smart_close_enabled ? "1" : "0"},
+                 {"volume_risk_pct",
+                  std::to_string(cfg.volume_risk_pct)},
+                 {"volume_equity_divider",
+                  std::to_string(cfg.volume_equity_divider)},
+                 {"ntrades", std::to_string(cfg.ntrades)}});
+            std::printf("TRACE settings: %s/settings_%s.xml\n",
+                        cfg.trace_dir.c_str(), trace->session().c_str());
+        } else {
+            trace.reset();
+        }
+    }
     // P0 crash recovery: journal + order watchdog
     const bool rec_active = (cfg.order_venue == "ea");
     hft::PositionJournal journal(rec_active ? "state/positions.journal" : "");
@@ -2107,6 +2213,7 @@ int main(int argc, char** argv) {
             order_side[id] = o.side;
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
+            if (trace) trace->on_order(id, e->name, o, now_ns());
             {
                 hft::ComplianceEvent ce{};
                 ce.ts_ns = now_ns();
@@ -2376,6 +2483,15 @@ int main(int argc, char** argv) {
     while (true) {
         ui_publish();
         schedule_publish();
+        if (trace) {
+            static Nanos last_trace_summary_ns = 0;
+            const Nanos tn = now_ns();
+            if (last_trace_summary_ns == 0 ||
+                tn - last_trace_summary_ns >= 30000000000LL) {
+                last_trace_summary_ns = tn;
+                trace->flush_summary();
+            }
+        }
         if (schedule_close_pending) {
             schedule_close_pending = false;
             for (const auto& e : engines)
@@ -2642,6 +2758,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 eng->keeper.on_report(*rep);
+                if (trace) trace->on_report(*rep, eng->name);
                 std::printf("EXEC  %-11s [%s] id=%llu filled=%s @ %s | pos=%s "
                             "realized=$%.2f\n",
                             rep->status, eng->name.c_str(),
@@ -3008,6 +3125,7 @@ int main(int argc, char** argv) {
             continue;
         }
         ++ticks_popped;
+        if (trace) trace->on_tick(tick);
         if (tick_writer) tick_writer->write(tick);
         vol_filters[tick.symbol].on_mid((tick.bid + tick.ask) / 2);
         venue_quotes[tick.venue_id] = hft::VenueQuote(tick.venue_id, tick.bid,
@@ -3500,6 +3618,46 @@ int main(int argc, char** argv) {
                 const double sig_edge_pts =
                     sig->edge_points > 0.0 ? sig->edge_points
                                            : cfg.min_gap_points;
+                // S12: size every entry through the same volume policy.
+                double equity_now = cfg.account_equity;
+                for (const auto& e2 : engines)
+                    equity_now += e2->keeper.realized_pnl() +
+                                  e2->keeper.unrealized_pnl(e2->last_trade_px);
+                const double contract_now = lookup_num(
+                    cfg.raw, eng->symbol + ".contract_size", 100000.0);
+                hft::VolumeSpec vspec{};
+                vspec.fixed_lots      = cfg.lot;
+                vspec.risk_pct        = cfg.volume_risk_pct;
+                vspec.equity          = equity_now;
+                vspec.stop_points     = cfg.sl_points;
+                vspec.point_value_lot = contract_now * cfg.point;
+                vspec.equity_divider  = cfg.volume_equity_divider;
+                vspec.min_lots        = cfg.volume_min_lots;
+                vspec.max_lots        = cfg.volume_max_lots;
+                vspec.lot_step        = cfg.volume_step_lots;
+                const Lots sized_qty = hft::size_volume(vspec);
+                if (sized_qty <= 0) {
+                    std::printf("SKIP  [%s] volume sizes to 0\n",
+                                eng->name.c_str());
+                    continue;
+                }
+                if (cfg.volume_risk_pct > 0.0 ||
+                    cfg.volume_equity_divider > 0.0) {
+                    static Nanos last_vol_log = 0;
+                    if (now_ns() - last_vol_log > 5000000000LL) {
+                        last_vol_log = now_ns();
+                        std::printf(
+                            "VOLUME [%s] %s equity=%.2f -> %s "
+                            "(min=%.2f max=%.2f step=%.2f)\n",
+                            eng->name.c_str(),
+                            cfg.volume_risk_pct > 0.0 ? "risk" : "divider",
+                            equity_now,
+                            lots_to_string(sized_qty).c_str(),
+                            cfg.volume_min_lots, cfg.volume_max_lots,
+                            cfg.volume_step_lots);
+                    }
+                }
+                sig->qty = sized_qty;
                 // startup readiness gate — no entries until everything wired
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
@@ -3780,20 +3938,40 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                const auto id = send_tracked(o, eng);
-                if (id == 0) {
-                    std::printf("OPEN rejected by venue (not connected?)\n");
-                    continue;
+                std::vector<Lots> entry_parts;
+                if (cfg.ntrades > 1 && eng->stg_type != "twoleg" &&
+                    !algo_enabled) {
+                    const Lots vol_step = hft::volume_step_micro(vspec);
+                    entry_parts = hft::split_volume(
+                        sig->qty, cfg.ntrades, vol_step,
+                        hft::volume_min_micro(vspec, vol_step));
                 }
-                bind_order(id, eng);
-                order_edge[id] = sig_edge_pts;
-                eng->keeper.register_order(id, /*is_exit=*/false, sig->side,
-                                           sig->qty, sig->reference_price);
-                std::printf("OPEN  sent [%s] %s ref=%s conf=%.2f id=%llu\n",
-                            eng->name.c_str(), lots_to_string(sig->qty).c_str(),
-                            px_to_string(sig->reference_price).c_str(),
-                            sig->confidence, static_cast<unsigned long long>(id));
-                            ui_audit(hft::UiAudit_Open, eng->name, "entry dispatched (parallel ORDER_INTENT)");
+                if (entry_parts.empty()) entry_parts.push_back(sig->qty);
+
+                std::uint64_t primary_id = 0;
+                for (std::size_t pi = 0; pi < entry_parts.size(); ++pi) {
+                    o.qty = entry_parts[pi];
+                    const auto id = send_tracked(o, eng);
+                    if (id == 0) {
+                        std::printf("OPEN rejected by venue (not connected?)\n");
+                        continue;
+                    }
+                    bind_order(id, eng);
+                    order_edge[id] = sig_edge_pts;
+                    eng->keeper.register_order(id, /*is_exit=*/false,
+                                               sig->side, o.qty,
+                                               sig->reference_price);
+                    if (pi == 0) primary_id = id;
+                    std::printf("OPEN  sent [%s] %s ref=%s conf=%.2f id=%llu%s\n",
+                                eng->name.c_str(), lots_to_string(o.qty).c_str(),
+                                px_to_string(sig->reference_price).c_str(),
+                                sig->confidence,
+                                static_cast<unsigned long long>(id),
+                                entry_parts.size() > 1 ? " (split)" : "");
+                    ui_audit(hft::UiAudit_Open, eng->name,
+                             "entry dispatched (parallel ORDER_INTENT)");
+                }
+                if (primary_id == 0) continue;
 
                 // TwoLeg hedge pair (parallel ORDER_INTENT): the OPPOSITE entry
                 // fires SIMULTANEOUSLY with the primary — zero wait for the
@@ -3811,7 +3989,7 @@ int main(int argc, char** argv) {
                     m.created_ns = now_ns();
                     std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
                     const auto mid = send_tracked(m, twin);
-                    hedge_pairs.push_back({id, mid, eng, twin, false, false,
+                    hedge_pairs.push_back({primary_id, mid, eng, twin, false, false,
                                            false, false});
                     if (mid != 0) {
                         bind_order(mid, twin);

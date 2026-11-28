@@ -121,6 +121,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.slow_tcp_port     = get_u16(s, "slow_tcp_port", cfg.slow_tcp_port);
     cfg.ea_port           = get_u16(s, "ea_port", cfg.ea_port);
     cfg.legb_venue_id     = get_u32(s, "legb_venue_id", cfg.legb_venue_id);
+    cfg.legb_venue_name   = get_str(s, "legb_venue_name", cfg.legb_venue_name);
     cfg.legb_tcp_port     = get_u16(s, "legb_tcp_port", cfg.legb_tcp_port);
     cfg.ea_port_b         = get_u16(s, "ea_port_b", cfg.ea_port_b);
     cfg.hftfeed_host      = get_str(s, "hftfeed_host", cfg.hftfeed_host);
@@ -226,6 +227,28 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_num(s, "smart_close_slippage_pct", cfg.smart_close_slippage_pct);
     cfg.smart_close_adjust_tpsl =
         get_int(s, "smart_close_adjust_tpsl", 1) != 0;
+    // S12 volume management (WP7 MinLot/LotStep aliases accepted).
+    cfg.volume_risk_pct =
+        get_num(s, "volume_risk_pct", get_num(s, "risk_percent", 0.0));
+    cfg.volume_equity_divider =
+        get_num(s, "volume_equity_divider",
+                get_num(s, "equity_divider", 0.0));
+    cfg.account_equity =
+        get_num(s, "account_equity", get_num(s, "equity", 0.0));
+    cfg.volume_min_lots =
+        get_num(s, "volume_min_lots", get_num(s, "min_lot", 0.01));
+    cfg.volume_max_lots =
+        get_num(s, "volume_max_lots", get_num(s, "max_volume", 100.0));
+    cfg.volume_step_lots =
+        get_num(s, "volume_step_lots", get_num(s, "lot_step", 0.01));
+    cfg.ntrades = get_int(s, "ntrades", 1);
+    cfg.trace_enabled =
+        get_int(s, "trace_enabled", 0) != 0;
+    cfg.trace_quotes_csv =
+        get_int(s, "trace_quotes_csv", 0) != 0;
+    cfg.trace_dir = get_str(s, "trace_dir", cfg.trace_dir);
+    cfg.trace_feed_window_ms =
+        get_num(s, "trace_feed_window_ms", cfg.trace_feed_window_ms);
     cfg.use_microprice = get_int(s, "use_microprice",
                                  cfg.use_microprice ? 1 : 0) != 0;
     cfg.algo_execution = get_str(s, "algo_execution", cfg.algo_execution);

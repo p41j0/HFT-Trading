@@ -35,6 +35,7 @@ struct AppConfig {
     // TwoLeg second MT5 broker (venue 3): feeder + executor pair. Venue 2 is
     // broker A (slow_tcp_port/ea_port), venue 3 broker B.
     std::uint32_t legb_venue_id    = 3;
+    std::string   legb_venue_name  = "BrokerB"; // trace/report label for venue 3
     std::uint16_t legb_tcp_port    = 20004; // TcpSource feeder for broker B
     std::uint16_t ea_port_b        = 21004; // EaOrderVenue executor for broker B
 
@@ -200,6 +201,31 @@ struct AppConfig {
     bool          smart_close_enabled      = false;
     double        smart_close_slippage_pct = 80.0;
     bool          smart_close_adjust_tpsl  = true;
+
+    // S12: volume management. `lot` above is the fixed-mode size.
+    // risk_pct > 0 sizes from equity and SL distance; equity_divider > 0
+    // sizes equity/divider; both 0 keeps the fixed lot. `account_equity` is
+    // the reference balance at startup (engine equity adds session P&L).
+    // volume_min/max/step map the WP7 MinVolume/MaxVolume/VolumeStep and
+    // MinLot/LotStep names; broker values must be entered in the config
+    // (the EA bridge does not expose symbol specs). ntrades = parallel
+    // child orders per signal (single-leg entries; a hedge pair stays 1).
+    double        volume_risk_pct      = 0.0;
+    double        volume_equity_divider = 0.0;
+    double        account_equity       = 0.0;
+    double        volume_min_lots      = 0.01;
+    double        volume_max_lots      = 100.0;
+    double        volume_step_lots     = 0.01;
+    int           ntrades              = 1;
+
+    // S20: provider trace. `trace_dir` receives the settings XML, one binary
+    // <provider>.ticks file per venue, and the Trades Discovery / Feed Speed
+    // Compare summaries. qu_/db_ CSV streams are opt-in (they are written per
+    // update/fill, the binary tick trace is the normal recording mode).
+    bool          trace_enabled        = false;
+    bool          trace_quotes_csv     = false;
+    std::string   trace_dir            = "state/trace";
+    double        trace_feed_window_ms = 250.0;
     // #7: use depth microprice (FIX L2) instead of plain mid in strategies
     bool        use_microprice = false;
     // #13 execution algos: "" | "twap" | "vwap" (child-order slicing)

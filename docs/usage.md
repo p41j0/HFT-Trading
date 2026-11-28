@@ -143,6 +143,36 @@ bila slippage entry yang merugikan mencapai `smart_close_slippage_pct`
 `true`) mengukur TP/SL dari harga fill, sehingga slippage tidak dibebankan dua
 kali (TP menyusut, SL melebar sebesar slippage).
 
+Volume management (S12, default fixed `lot`): `volume_risk_pct` menghitung lot
+dari `account_equity * risk% / (sl_points * nilai per point per lot)`;
+`volume_equity_divider` menghitung `equity / divider`. Keduanya diisi `0` untuk
+memakai lot tetap; jangan mengisi keduanya sekaligus. `account_equity` adalah
+saldo acuan saat start (engine menambahkan P&L sesi berjalan ke equity), wajib
+> 0 bila memakai risk%/divider. Hasil selalu dibulatkan **turun** ke
+`volume_step_lots` (alias `lot_step`) lalu dijepit oleh `volume_min_lots` /
+`volume_max_lots` (alias `min_lot` / `max_volume`). `ntrades` (1..20) memecah
+satu entry single-leg menjadi N order paralel pada grid lot yang sama dengan
+jumlah tepat; entry TwoLeg tetap satu pair per sinyal (stacking lewat
+`max_open_positions`), dan slice TWAP/VWAP atau rute SOR tidak dipecah lagi.
+`--check-config` mencetak mode/equity/grid/ntrades efektif.
+
+Trace per-provider (S20, default off): `trace_enabled: 1` menulis ke
+`trace_dir` (default `state/trace`) sebuah `settings_<session>.xml` tanpa
+password/token, satu `<provider>.ticks` binary per venue (header `HFTTICK1`
++ versi + venue, lalu record `TickRecord` 64 byte), dan `db_<engine>.csv`
+untuk event SEND/REPORT. `trace_quotes_csv: 1` menambah `qu_<provider>.csv`
+per update quote. `summary_trades.csv` berisi Trades Discovery per engine:
+orders, fills, rejects, avg fill ms, fast-fill %, closed, win %, fast closed,
+win < 1 s %, toxic %, avg hold ms. `summary_feed.csv` berisi Feed Speed
+Compare per pasangan provider: samples, a_lead, b_lead, avg/last
+`a_minus_b_us`; `summary.txt` adalah ringkasan yang mudah dibaca. Pasangan
+feed memakai **jam receive host yang sama** (bukan exchange), jadi skew jam
+antar broker tidak membalik hasil; delta positif berarti A datang setelah B
+(B memimpin). `trace_feed_window_ms` (default `250`) membatasi pasangan update
+yang dianggap sebanding. Ringkasan di-refresh tiap 30 detik dan saat engine
+berhenti; semua file trace ada di luar repo bila `trace_dir` diarahkan ke
+`%LOCALAPPDATA%`.
+
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
@@ -405,6 +435,8 @@ Log yang perlu dikenal:
 | `EMERGENCY close …` / `journal close …` / `book reset …` | flatten darurat dijalankan: tiket ditutup, journal ditutup, buku lokal di-reset | cek `ea audit` = 0 dan kedua jurnal sebelum entry lagi |
 | `EMERGENCY discard stale audit` | snapshot AUDIT datang setelah REPORT baru atau lewat 2× interval; tidak dipakai | tidak ada aksi |
 | `SMART close …` | slippage entry menyerap ambang edge; posisi/pair langsung ditutup (S10) | tidak ada aksi; cek kualitas fill bila sering |
+| `VOLUME … equity=… -> …` | sizing S12 (risk%/divider) menghitung lot dari equity, dibatasi Min/Max dan LotStep | tidak ada aksi; throttle 5 s |
+| `OPEN sent … (split)` | NTrades memecah satu sinyal menjadi beberapa child pada grid lot yang sama | jumlah child = ntrades (atau lebih kecil bila volume kurang) |
 | `ALGO cancelled … entries gated` | STOP/Pause/Flatten membatalkan slice TWAP/VWAP yang belum terkirim | tidak ada aksi |
 | `CLOCK offset-ms=… limit=…` | jam host vs exchange melewati `max_clock_offset_ms` | sinkronkan waktu host (NTP) |
 

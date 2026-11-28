@@ -18,6 +18,8 @@
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
+#include "hft/volume.hpp"
+#include "hft/trace.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
 #include "hft/trading_schedule.hpp"
@@ -852,7 +854,13 @@ int main() {
                        "\"emergency_resume_sec\":120,"
                        "\"smart_close_enabled\":1,"
                        "\"smart_close_slippage_pct\":75,"
-                       "\"smart_close_adjust_tpsl\":0}", f);
+                       "\"smart_close_adjust_tpsl\":0,"
+                       "\"volume_risk_pct\":2.5,"
+                       "\"account_equity\":10000,"
+                       "\"volume_min_lots\":0.1,"
+                       "\"volume_max_lots\":50,"
+                       "\"volume_step_lots\":0.1,"
+                       "\"ntrades\":4}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -863,6 +871,12 @@ int main() {
         CHECK(cfg.smart_close_enabled);
         CHECK(cfg.smart_close_slippage_pct == 75.0);
         CHECK(!cfg.smart_close_adjust_tpsl);
+        CHECK(cfg.volume_risk_pct == 2.5);
+        CHECK(cfg.account_equity == 10000.0);
+        CHECK(cfg.volume_min_lots == 0.1);
+        CHECK(cfg.volume_max_lots == 50.0);
+        CHECK(cfg.volume_step_lots == 0.1);
+        CHECK(cfg.ntrades == 4);
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
@@ -900,6 +914,156 @@ int main() {
         CHECK(mr.dev_metric() <= -30.0); // far below: exit_now false (|dev| > 5)
     }
 
+
+    // 24b. S12 volume management: risk% / equity divider / broker grid /
+    //      clamping / NTrades split (sum is preserved exactly).
+    {
+        hft::VolumeSpec v{};
+        v.fixed_lots = 0.013;
+        v.min_lots   = 0.01;
+        v.max_lots   = 1.0;
+        v.lot_step   = 0.01;
+        CHECK(hft::size_volume(v) == 1); // fixed 0.013 floors to the 0.01 grid
+
+        v.equity          = 10000.0;
+        v.risk_pct        = 1.0;
+        v.stop_points     = 500.0;
+        v.point_value_lot = 1.0;
+        CHECK(hft::size_volume(v) == 20); // $100 risk / $500 per lot = 0.20
+
+        v.stop_points = 300.0;
+        CHECK(hft::size_volume(v) == 33);
+        v.risk_pct    = 0.0;
+        v.equity_divider = 10000.0;
+        CHECK(hft::size_volume(v) == 100); // equity/divider = 1.00 lot
+
+        v.equity_divider = 0.0;
+        v.fixed_lots     = 500.0;
+        v.max_lots       = 100.0;
+        CHECK(hft::size_volume(v) == 10000); // MaxVolume clamp
+
+        v.fixed_lots = 0.13;
+        v.max_lots   = 1.0;
+        v.lot_step   = 0.05;
+        CHECK(hft::size_volume(v) == 10); // 0.10 lot on a 0.05 step
+
+        v.lot_step = 0.01;
+        v.min_lots = 0.01;
+        v.equity   = 0.0;
+        v.risk_pct = 1.0;
+        CHECK(hft::size_volume(v) == 1); // no equity feed -> MinVolume
+
+        const auto parts = hft::split_volume(5, 3, 1, 1);
+        CHECK(parts.size() == 3);
+        if (parts.size() == 3) {
+            CHECK(parts[0] == 1 && parts[1] == 1 && parts[2] == 3);
+        }
+        const auto too_small = hft::split_volume(1, 5, 1, 1);
+        CHECK(too_small.size() == 1 && too_small[0] == 1);
+        const auto stepped = hft::split_volume(10, 3, 2, 2);
+        CHECK(stepped.size() == 3);
+        if (stepped.size() == 3) {
+            CHECK(stepped[0] == 2 && stepped[1] == 2 && stepped[2] == 6);
+        }
+    }
+
+    // 24c. S20 TraceRecorder: settings XML, binary per-provider ticks,
+    //      quote/order CSV, Trades Discovery and Feed Speed Compare.
+    {
+        const std::string dir = "trace_test_dir";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+
+        hft::TraceRecorder tr(
+            dir, {{1, "Fast"}, {2, "Slow"}}, true, 250000000LL);
+        CHECK(tr.ok());
+        CHECK(!tr.session().empty());
+        tr.write_settings("hft_test", {{"mode", "test"}});
+
+        TickData a{};
+        a.venue_id       = 1;
+        a.receive_ts_ns = 1000000000LL;
+        a.exchange_ts_ns = 900000000LL;
+        a.bid            = 108450000;
+        a.ask            = 108452000;
+        std::strncpy(a.symbol, "EURUSD", sizeof(a.symbol) - 1);
+        tr.on_tick(a);
+
+        TickData b{};
+        b.venue_id          = 2;
+        b.receive_ts_ns     = 1001000000LL;
+        b.exchange_ts_ns    = 900100000LL;
+        b.bid               = 108450000;
+        b.ask               = 108452000;
+        std::strncpy(b.symbol, "EURUSD", sizeof(b.symbol) - 1);
+        tr.on_tick(b);
+
+        OrderRequest o{};
+        o.venue_id = 2;
+        o.side     = Side::Buy;
+        o.qty      = 1;
+        o.limit_price = 108452000;
+        o.created_ns  = 1100000000LL;
+        std::strncpy(o.symbol, "EURUSD", sizeof(o.symbol) - 1);
+        tr.on_order(7, "eng", o, 1100000000LL);
+
+        ExecutionReport fill{};
+        fill.client_order_id = 7;
+        std::strncpy(fill.status, "FILLED", sizeof(fill.status) - 1);
+        fill.filled_qty  = 1;
+        fill.avg_price   = 108452000;
+        fill.done_ns     = 1600000000LL;
+        fill.position_id = 55;
+        tr.on_report(fill, "eng");
+
+        OrderRequest c{};
+        c.venue_id    = 2;
+        c.side        = Side::Sell;
+        c.qty         = 1;
+        c.position_id = 55;
+        c.created_ns  = 1700000000LL;
+        std::strncpy(c.symbol, "EURUSD", sizeof(c.symbol) - 1);
+        tr.on_order(8, "eng", c, 1700000000LL);
+
+        ExecutionReport close{};
+        close.client_order_id = 8;
+        std::strncpy(close.status, "FILLED", sizeof(close.status) - 1);
+        close.filled_qty  = 1;
+        close.avg_price   = 108552000;
+        close.done_ns     = 2200000000LL;
+        close.position_id = 55;
+        tr.on_report(close, "eng");
+        tr.flush_summary();
+
+        CHECK(std::filesystem::exists(dir + "/Fast.ticks"));
+        CHECK(std::filesystem::exists(dir + "/qu_Fast.csv"));
+        CHECK(std::filesystem::exists(dir + "/db_eng.csv"));
+        CHECK(std::filesystem::exists(dir + "/summary_trades.csv"));
+        CHECK(std::filesystem::exists(dir + "/summary_feed.csv"));
+        CHECK(std::filesystem::exists(dir + "/summary.txt"));
+        CHECK(std::filesystem::exists(dir + "/settings_" + tr.session() + ".xml"));
+
+        std::ifstream xml(dir + "/settings_" + tr.session() + ".xml");
+        const std::string x((std::istreambuf_iterator<char>(xml)),
+                            std::istreambuf_iterator<char>());
+        CHECK(x.find("<hft_trace engine=\"hft_test\"") != std::string::npos);
+        CHECK(x.find("<mode>test</mode>") != std::string::npos);
+        CHECK(x.find("name=\"Fast\"") != std::string::npos);
+        CHECK(x.find("password") == std::string::npos);
+
+        std::ifstream trades(dir + "/summary_trades.csv");
+        const std::string t((std::istreambuf_iterator<char>(trades)),
+                            std::istreambuf_iterator<char>());
+        CHECK(t.find("eng,2,1,0,500.000,100.00,1,100.00,1,100.00,0.00,600.000")
+              != std::string::npos);
+
+        std::ifstream feed(dir + "/summary_feed.csv");
+        const std::string f((std::istreambuf_iterator<char>(feed)),
+                            std::istreambuf_iterator<char>());
+        CHECK(f.find("Fast,Slow,1,1,0,-1000.0,-1000.0") != std::string::npos);
+
+        std::filesystem::remove_all(dir, ec);
+    }
 
     // 25. MlModel load + MlAlphaStrategy scoring (baseline meanrev prior).
     {
