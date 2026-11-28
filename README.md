@@ -211,6 +211,13 @@ optional `EA_AUTH_TOKEN`).
   their combined exit closes both legs as one unit, so a per-leg bracket could
   leave the sibling naked. The engine TP/SL remains the fast path; the broker
   level is the disaster bracket.
+- Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
+  reference venue ids in addition to the primary `fast_venue_id`;
+  `signal_venues` adds reference-only SIGNAL providers that refresh the same
+  best-tick gap but never execute. Execution stays on `slow_venue_id`, and the
+  staleness gate needs every execution leg plus at least one reference
+  provider. Provider ids `4,5,...` map to `extra_feed_ports`; ids are rejected
+  in twoleg mode (the hedge owns both execution legs).
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

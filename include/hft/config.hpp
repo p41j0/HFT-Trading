@@ -20,6 +20,14 @@ struct AppConfig {
     std::string   fast_replay_path;        // replay mode
     std::uint16_t fast_udp_port    = 20001; // udp mode
     std::string   fast_udp_group;           // optional multicast group
+    // S16 OneLegMulti: extra FAST providers whose latest tick may reference
+    // the momentum gap. CSV venue ids; the primary fast_venue_id is always
+    // included. signal_venues are reference-only providers (SIGNAL role):
+    // they feed the same best-tick reference but never execute. Ids >= 4 map
+    // to extra_feed_ports (venue 4+i); those feeds start even without an
+    // extra_ea_ports executor because they are reference-only.
+    std::string   fast_venues;
+    std::string   signal_venues;
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
     std::string   dpdk_eal_args;           // overrides HFT_DPDK_EAL_ARGS
 

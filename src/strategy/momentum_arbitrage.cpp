@@ -18,6 +18,7 @@ MomentumArbitrageStrategy::MomentumArbitrageStrategy(std::uint32_t fast_venue,
                                                      double        commission_points)
     : fast_venue_(fast_venue),
       slow_venue_(slow_venue),
+      fast_venues_{fast_venue},
       point_px_(point_px),
       min_gap_points_(min_gap_points),
       max_spread_points_(max_spread_points),
@@ -28,10 +29,41 @@ MomentumArbitrageStrategy::MomentumArbitrageStrategy(std::uint32_t fast_venue,
     symbol_[sizeof(symbol_) - 1] = '\0';
 }
 
+void MomentumArbitrageStrategy::set_fast_venues(
+    std::vector<std::uint32_t> venues) {
+    fast_venues_.clear();
+    fast_venues_.push_back(fast_venue_);
+    for (const auto v : venues) {
+        if (v == 0 || v == slow_venue_ || v == fast_venue_) continue;
+        if (std::find(fast_venues_.begin(), fast_venues_.end(), v) ==
+            fast_venues_.end())
+            fast_venues_.push_back(v);
+    }
+}
+
+void MomentumArbitrageStrategy::set_signal_venues(
+    std::vector<std::uint32_t> venues) {
+    signal_venues_.clear();
+    for (const auto v : venues) {
+        if (v == 0 || v == slow_venue_) continue;
+        if (std::find(fast_venues_.begin(), fast_venues_.end(), v) !=
+            fast_venues_.end())
+            continue;
+        if (std::find(signal_venues_.begin(), signal_venues_.end(), v) ==
+            signal_venues_.end())
+            signal_venues_.push_back(v);
+    }
+}
+
 void MomentumArbitrageStrategy::on_tick(const TickData& tick) {
     if (!symbol_eq(tick.symbol, symbol_)) return;
     ++ticks_seen_;
-    if (tick.venue_id == fast_venue_) {
+    const bool fast_tick =
+        std::find(fast_venues_.begin(), fast_venues_.end(),
+                  tick.venue_id) != fast_venues_.end() ||
+        std::find(signal_venues_.begin(), signal_venues_.end(),
+                  tick.venue_id) != signal_venues_.end();
+    if (fast_tick) {
         fast_ = tick;
         have_fast_ = true;
         evaluate();

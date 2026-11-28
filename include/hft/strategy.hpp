@@ -85,6 +85,18 @@ public:
     // Use venue depth microprice instead of the simple mid when available.
     void set_microprice(bool v) noexcept { use_microprice_ = v; }
     bool uses_microprice() const noexcept { return use_microprice_; }
+    // S16 OneLegMulti: additional FAST reference providers. The primary fast
+    // venue always stays first; execution remains on the slow venue only.
+    void set_fast_venues(std::vector<std::uint32_t> venues);
+    const std::vector<std::uint32_t>& fast_venues() const noexcept {
+        return fast_venues_;
+    }
+    // Reference-only SIGNAL providers: they refresh the fast reference (and
+    // therefore the gap) but can never become the execution venue.
+    void set_signal_venues(std::vector<std::uint32_t> venues);
+    const std::vector<std::uint32_t>& signal_venues() const noexcept {
+        return signal_venues_;
+    }
     Px   last_fast_bid() const noexcept { return have_fast_ ? fast_.bid : 0; }
     Px   last_fast_ask() const noexcept { return have_fast_ ? fast_.ask : 0; }
     Px   last_slow_bid() const noexcept { return have_slow_ ? slow_.bid : 0; }
@@ -97,6 +109,8 @@ private:
 
     std::uint32_t fast_venue_;
     std::uint32_t slow_venue_;
+    std::vector<std::uint32_t> fast_venues_;
+    std::vector<std::uint32_t> signal_venues_;
     char          symbol_[12];
     std::int64_t  point_px_;
     std::int64_t  min_gap_points_;

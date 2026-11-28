@@ -157,6 +157,31 @@ int main() {
         CHECK(charged.last_threshold_points() == 30.0);
     }
 
+    // 3c-bis. S16 OneLegMulti: extra FAST and SIGNAL reference providers.
+    {
+        MomentumArbitrageStrategy m(1, 2, "EURUSD", 1000, 25, 120, 1);
+        m.set_fast_venues({1, 4, 4, 2});   // dedupe, skip primary/slow
+        m.set_signal_venues({5, 1, 4, 7});
+        CHECK(m.fast_venues().size() == 2);
+        CHECK(m.fast_venues()[0] == 1);
+        CHECK(m.fast_venues()[1] == 4);
+        CHECK(m.signal_venues().size() == 2);
+        CHECK(m.signal_venues()[0] == 5);
+        CHECK(m.signal_venues()[1] == 7);
+
+        m.on_tick(make_tick(2, 108450000, 108455000));
+        m.on_tick(make_tick(5, 108520000, 108523000)); // SIGNAL provider
+        const auto sig = m.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->venue_id == 2); // never executes on a reference
+            CHECK(sig->side == Side::Buy);
+            CHECK(sig->edge_points >= 60.0);
+        }
+        CHECK(m.ticks_seen() >= 2);
+        CHECK(m.last_fast_bid() == 108520000);
+    }
+
     // 3d. Execution Control: total and consecutive counters latch independently.
     {
         ExecutionGuard g;
@@ -867,7 +892,9 @@ int main() {
                        "\"breakeven_points\":10,"
                        "\"trailing_points\":20,"
                        "\"trailing_step_points\":2,"
-                       "\"protect_throttle_ms\":300}", f);
+                       "\"protect_throttle_ms\":300,"
+                       "\"fast_venues\":\"4\","
+                       "\"signal_venues\":\"5\"}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -891,6 +918,8 @@ int main() {
         CHECK(cfg.trailing_points == 20.0);
         CHECK(cfg.trailing_step_points == 2.0);
         CHECK(cfg.protect_throttle_ms == 300);
+        CHECK(cfg.fast_venues == "4");
+        CHECK(cfg.signal_venues == "5");
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");

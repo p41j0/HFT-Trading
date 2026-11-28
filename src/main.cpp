@@ -88,6 +88,10 @@ struct SymbolEngine {
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
+    // S16 OneLegMulti: reference providers (FAST + SIGNAL). Any one fresh
+    // reference is enough; every execution venue in fresh_venues must be
+    // fresh. Empty = legacy behaviour (fresh_venues only).
+    std::vector<std::uint32_t> fresh_any_venues;
     std::unique_ptr<IStrategy> strat;
     PositionKeeper keeper;
     RiskManager    risk;
@@ -650,6 +654,67 @@ int main(int argc, char** argv) {
                     ">= 0 and protect_throttle_ms 50..5000\n");
         return 2;
     }
+    // S16: reference-provider set for single-leg momentum (OneLegMulti).
+    const auto extra_feed_list = split_list(cfg.extra_feed_ports);
+    std::vector<std::uint32_t> multi_fast_ids{cfg.fast_venue_id};
+    std::vector<std::uint32_t> signal_ids;
+    if (cfg.mode == "twoleg" && (!cfg.fast_venues.empty() ||
+                                 !cfg.signal_venues.empty())) {
+        std::printf("FATAL config: fast_venues/signal_venues are single-leg "
+                    "only\n");
+        return 2;
+    }
+    const auto add_reference_venue =
+        [&](const std::string& csv, const char* key,
+            std::vector<std::uint32_t>* role_ids) -> bool {
+        for (const auto& item : split_list(csv)) {
+            char* end = nullptr;
+            const auto id = std::strtoul(item.c_str(), &end, 10);
+            if (end == nullptr || *end != '\0' || id == 0) {
+                std::printf("FATAL config: %s venue '%s' is not a number\n",
+                            key, item.c_str());
+                return false;
+            }
+            if (id == cfg.slow_venue_id ||
+                (cfg.mode == "twoleg" && id == cfg.legb_venue_id)) {
+                std::printf("FATAL config: %s venue %lu is an execution "
+                            "leg\n", key, id);
+                return false;
+            }
+            const bool known =
+                id == cfg.fast_venue_id ||
+                (id >= 4UL && id < 4UL + extra_feed_list.size());
+            if (!known) {
+                if (extra_feed_list.empty()) {
+                    std::printf("FATAL config: %s venue %lu has no feed source "
+                                "(primary fast=%u, extra_feed_ports empty)\n",
+                                key, id,
+                                static_cast<unsigned>(cfg.fast_venue_id));
+                } else {
+                    std::printf("FATAL config: %s venue %lu has no feed source "
+                                "(primary fast=%u, extra feeds=4..%zu)\n",
+                                key, id,
+                                static_cast<unsigned>(cfg.fast_venue_id),
+                                3u + extra_feed_list.size());
+                }
+                return false;
+            }
+            if (std::find(multi_fast_ids.begin(), multi_fast_ids.end(),
+                          static_cast<std::uint32_t>(id)) ==
+                multi_fast_ids.end())
+                multi_fast_ids.push_back(
+                    static_cast<std::uint32_t>(id));
+            if (role_ids != nullptr &&
+                std::find(role_ids->begin(), role_ids->end(),
+                          static_cast<std::uint32_t>(id)) == role_ids->end())
+                role_ids->push_back(static_cast<std::uint32_t>(id));
+        }
+        return true;
+    };
+    if (!add_reference_venue(cfg.fast_venues, "fast_venues", nullptr) ||
+        !add_reference_venue(cfg.signal_venues, "signal_venues",
+                            &signal_ids))
+        return 2;
     if (cfg.volume_risk_pct < 0.0 || cfg.volume_risk_pct > 100.0) {
         std::printf("FATAL config: volume_risk_pct must be 0..100\n");
         return 2;
@@ -993,6 +1058,22 @@ int main(int argc, char** argv) {
                     cfg.broker_tp_pad_points, cfg.broker_sl_pad_points,
                     cfg.breakeven_points, cfg.trailing_points,
                     cfg.trailing_step_points, cfg.protect_throttle_ms);
+        if (multi_fast_ids.size() > 1 || !signal_ids.empty()) {
+            std::string refs;
+            for (const auto v : multi_fast_ids) {
+                if (!refs.empty()) refs.push_back(',');
+                refs += std::to_string(v);
+            }
+            std::string sigs;
+            for (const auto v : signal_ids) {
+                if (!sigs.empty()) sigs.push_back(',');
+                sigs += std::to_string(v);
+            }
+            std::printf(
+                "  providers  : fast=%s signal=%s exec=%u\n",
+                refs.c_str(), sigs.empty() ? "-" : sigs.c_str(),
+                cfg.slow_venue_id);
+        }
         const char* volume_mode =
             cfg.volume_risk_pct > 0.0
                 ? "risk"
@@ -1213,12 +1294,24 @@ int main(int argc, char** argv) {
                 e->strat = std::make_unique<MomentumArbitrageStrategy>(
                     cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
                     gap_i, spread_i, lot_i, sig_mode, commission_pts);
+                if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                        e->strat.get())) {
+                    if (multi_fast_ids.size() > 1)
+                        mo->set_fast_venues(multi_fast_ids);
+                    if (!signal_ids.empty())
+                        mo->set_signal_venues(signal_ids);
+                }
                 std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s "
                             "sig_mode=%d commission=%.2fpt\n",
                             e->name.c_str(), static_cast<long long>(gap_i),
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str(), sig_mode,
                             commission_pts);
+                if (multi_fast_ids.size() > 1)
+                    std::printf("strategy [%s] reference providers=%zu "
+                                "primary=%u signal=%zu\n",
+                                e->name.c_str(), multi_fast_ids.size(),
+                                cfg.fast_venue_id, signal_ids.size());
             }
             // #7: optionally score gaps on the depth microprice
             if (cfg.use_microprice) {
@@ -1292,7 +1385,12 @@ int main(int argc, char** argv) {
             if (stype == "twoleg") {
                 e->fresh_venues = {cfg.slow_venue_id, cfg.legb_venue_id};
             } else if (stype == "momentum") {
-                e->fresh_venues = {cfg.fast_venue_id, cfg.slow_venue_id};
+                if (multi_fast_ids.size() > 1) {
+                    e->fresh_venues = {cfg.slow_venue_id};
+                    e->fresh_any_venues = multi_fast_ids;
+                } else {
+                    e->fresh_venues = {cfg.fast_venue_id, cfg.slow_venue_id};
+                }
             } else {
                 e->fresh_venues = {venue_i != 0 ? venue_i : cfg.slow_venue_id};
             }
@@ -1556,7 +1654,6 @@ int main(int argc, char** argv) {
     if (cfg.order_venue == "ea") {
         // Extra EA venues (#15): ids 4,5,... aligned with extra feeds.
         const auto ex_ports = split_list(cfg.extra_ea_ports);
-        const auto ex_feeds = split_list(cfg.extra_feed_ports);
         for (std::size_t i = 0; i < ex_ports.size(); ++i) {
             const int port = std::atoi(ex_ports[i].c_str());
             if (port <= 0) continue;
@@ -1569,14 +1666,21 @@ int main(int argc, char** argv) {
             multi.set_route(vid, extra_eas.back().get());
             extra_eas.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             extra_eas.back()->set_recovery_venue(vid);
-            if (i < ex_feeds.size()) {
-                const int fport = std::atoi(ex_feeds[i].c_str());
-                if (fport > 0)
-                    sources.push_back(std::make_unique<TcpSource>(
-                        static_cast<std::uint16_t>(fport), vid));
-            }
             std::printf("ea EXT%zu: port %d venue %u\n", i + 1, port, vid);
         }
+    }
+
+    // S16: extra reference feeds (venue 4+i) are always started, even when
+    // there is no EA executor for them: OneLegMulti uses them as FAST/SIGNAL
+    // references only. Execution stays on slow_venue_id (EA A / FIX).
+    for (std::size_t i = 0; i < extra_feed_list.size(); ++i) {
+        const int fport = std::atoi(extra_feed_list[i].c_str());
+        if (fport <= 0) continue;
+        const auto vid = static_cast<std::uint32_t>(4 + i);
+        sources.push_back(std::make_unique<TcpSource>(
+            static_cast<std::uint16_t>(fport), vid));
+        std::printf("feed EXT%zu: port %d venue %u (reference)\n",
+                    i + 1, fport, vid);
     }
 
     std::printf("order venue: %s\n", cfg.order_venue.c_str());
@@ -1640,6 +1744,8 @@ int main(int argc, char** argv) {
                  {"order_venue", cfg.order_venue},
                  {"fast_venue_id", std::to_string(cfg.fast_venue_id)},
                  {"slow_venue_id", std::to_string(cfg.slow_venue_id)},
+                 {"fast_venues", cfg.fast_venues},
+                 {"signal_venues", cfg.signal_venues},
                  {"legb_venue_id", std::to_string(cfg.legb_venue_id)},
                  {"min_gap_points", std::to_string(cfg.min_gap_points)},
                  {"lot", std::to_string(cfg.lot)},
@@ -3977,6 +4083,15 @@ int main(int argc, char** argv) {
                         // closed, so unconfigured venues never pass stale.
                         for (const std::uint32_t v : eng->fresh_venues)
                             if (!check(v)) return false;
+                        // S16: execution venues above must all be fresh;
+                        // reference providers only need one live source.
+                        if (!eng->fresh_any_venues.empty()) {
+                            bool any_fresh = false;
+                            for (const std::uint32_t v :
+                                 eng->fresh_any_venues)
+                                if (check(v)) { any_fresh = true; break; }
+                            if (!any_fresh) return false;
+                        }
                         return true;
                     })();
                 if (!both_fresh) {

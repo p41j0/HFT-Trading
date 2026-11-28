@@ -184,6 +184,17 @@ kaki sebagai satu unit, jadi SL/TP salah satu kaki bisa meninggalkan kaki lain
 telanjang. TP/SL internal engine tetap menjadi jalur cepat; bracket broker
 adalah pengaman bila engine berhenti atau macet.
 
+Multi provider / OneLegMulti (S16, single-leg): `fast_venues` menerima CSV id
+venue FAST referensi tambahan (venue utama `fast_venue_id` selalu ikut);
+`signal_venues` menerima CSV id provider SIGNAL yang hanya menyegarkan acuan
+harga/gap dan **tidak pernah** menjadi venue eksekusi. Eksekusi tetap di
+`slow_venue_id`. Gate staleness memerlukan semua venue eksekusi segar + minimal
+satu provider referensi segar. Venue `4,5,...` dipetakan ke `extra_feed_ports`
+(feed referensi tetap dibuka walau tidak ada `extra_ea_ports` pada slot itu);
+venue `slow_venue_id`/legB ditolak sebagai referensi, dan kedua kunci ini ditolak
+di mode `twoleg`. `--check-config` mencetak `providers: fast=... signal=...
+exec=...`.
+
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
