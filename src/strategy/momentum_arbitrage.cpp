@@ -58,28 +58,42 @@ void MomentumArbitrageStrategy::set_signal_venues(
 void MomentumArbitrageStrategy::on_tick(const TickData& tick) {
     if (!symbol_eq(tick.symbol, symbol_)) return;
     ++ticks_seen_;
+    const Nanos now =
+        tick.receive_ts_ns != 0 ? tick.receive_ts_ns : now_ns();
     const bool fast_tick =
         std::find(fast_venues_.begin(), fast_venues_.end(),
                   tick.venue_id) != fast_venues_.end() ||
         std::find(signal_venues_.begin(), signal_venues_.end(),
                   tick.venue_id) != signal_venues_.end();
+    bool updated = false;
     if (fast_tick) {
-        fast_ = tick;
-        have_fast_ = true;
-        evaluate();
+        if (gap_.accept_fast(tick, now, point_px_)) {
+            fast_ = tick;
+            have_fast_ = true;
+            updated = true;
+        }
     } else if (tick.venue_id == slow_venue_) {
-        slow_ = tick;
-        have_slow_ = true;
-        evaluate(); // slow ticks must also re-evaluate: the fast (replay)
-                    // leg can exhaust before the slow venue connects live
+        if (gap_.accept_slow(tick, now, point_px_)) {
+            slow_ = tick;
+            have_slow_ = true;
+            updated = true;
+        }
+    } else {
+        return;
+    }
+    if (updated) {
+        if (have_fast_ && have_slow_)
+            gap_.sample_shift(fast_, slow_, now);
+        evaluate(now);
     }
 }
 
-void MomentumArbitrageStrategy::evaluate() {
+void MomentumArbitrageStrategy::evaluate(Nanos now) {
     if (!have_fast_ || !have_slow_ || pending_) return;
 
     // EXACT integer mid-points: (bid + ask) / 2 in Px units - halved via one
-    // bit shift; 1e-8 scale keeps the LSB for odd sums.
+    // bit shift; 1e-8 scale keeps the LSB for odd sums. Raw (unshifted) mid
+    // stays the dashboard metric; the tradable gaps come from GapEngine.
     const Px fast_mid = use_microprice_ && fast_.micro_price > 0
                             ? fast_.micro_price
                             : (fast_.bid + fast_.ask) / 2;
@@ -90,36 +104,24 @@ void MomentumArbitrageStrategy::evaluate() {
     last_gap_points_ =
         static_cast<double>(mid_gap_px) / static_cast<double>(point_px_);
 
+    // Cost model: MinLevel + current slow spread + commission, then the S4
+    // feed filters apply (AutoShift, AvgSpread, FastCoef, MinGapFast, TPS,
+    // GapConfirmation, SlowJump, bad-data and freeze).
+    const GapEval g =
+        gap_.evaluate(fast_, slow_, point_px_, min_gap_points_,
+                      commission_points_, signal_mode_, use_microprice_,
+                      now);
+    last_buy_gap_points_ = g.buy_gap_points;
+    last_sell_gap_points_ = g.sell_gap_points;
+    last_threshold_points_ = g.threshold_points;
+
     // Liquidity filter: skip when the slow venue is already too wide
     // (main.xml MaxSpread) - execution there would eat the whole gap.
     const std::int64_t slow_spread_points =
         (slow_.ask - slow_.bid) / point_px_;
     if (slow_spread_points > max_spread_points_) return;
 
-    // Cost model: MinLevel + current slow spread + commission. With
-    // signal_mode 1 the gap itself is measured at the prices actually
-    // tradable (fast bid vs slow ask for a Buy, fast ask vs slow bid for a
-    // Sell), so a signal only fires when the edge covers execution cost.
-    std::int64_t threshold_px = 0;
-    std::int64_t buy_gap_px  = mid_gap_px;
-    std::int64_t sell_gap_px = mid_gap_px;
-    if (signal_mode_ == 1) {
-        buy_gap_px  = fast_.bid - slow_.ask;
-        sell_gap_px = fast_.ask - slow_.bid;
-    } else {
-        buy_gap_px  = mid_gap_px;
-        sell_gap_px = mid_gap_px;
-    }
-    last_buy_gap_points_ =
-        static_cast<double>(buy_gap_px) / static_cast<double>(point_px_);
-    last_sell_gap_points_ =
-        static_cast<double>(sell_gap_px) / static_cast<double>(point_px_);
-    threshold_px =
-        (min_gap_points_ + slow_spread_points) * point_px_ +
-        std::llround(commission_points_ * static_cast<double>(point_px_));
-    if (threshold_px < point_px_) threshold_px = point_px_; // never free
-    last_threshold_points_ =
-        static_cast<double>(threshold_px) / static_cast<double>(point_px_);
+    if (!g.buy_ok && !g.sell_ok) return;
 
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
@@ -128,23 +130,21 @@ void MomentumArbitrageStrategy::evaluate() {
 
     const auto conf_for = [&](std::int64_t edge_px) {
         const double n = static_cast<double>(edge_px) /
-                         static_cast<double>(2 * threshold_px);
+                         static_cast<double>(2 * g.threshold_px);
         return n < 0.0 ? 0.0 : (n > 1.0 ? 1.0 : n);
     };
 
-    if (buy_gap_px >= threshold_px) {
+    if (g.buy_ok) {
         sig.side            = Side::Buy;  // fast leading up: slow should catch up
         sig.reference_price = slow_.ask;
-        sig.confidence      = conf_for(buy_gap_px);
-        sig.edge_points     = static_cast<double>(buy_gap_px) /
-                              static_cast<double>(point_px_);
+        sig.confidence      = conf_for(g.buy_gap_px);
+        sig.edge_points     = g.buy_gap_points;
         pending_ = sig;
-    } else if (sell_gap_px <= -threshold_px) {
+    } else {
         sig.side            = Side::Sell; // fast leading down
         sig.reference_price = slow_.bid;
-        sig.confidence      = conf_for(-sell_gap_px);
-        sig.edge_points     = static_cast<double>(-sell_gap_px) /
-                              static_cast<double>(point_px_);
+        sig.confidence      = conf_for(-g.sell_gap_px);
+        sig.edge_points     = -g.sell_gap_points;
         pending_ = sig;
     }
     // NOTE: no side effect beyond pending_ - poll_signal() is consumed per tick.

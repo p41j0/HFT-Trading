@@ -5,6 +5,7 @@
 //   TwoLegSpreadStrategy      — 2LEG cross-broker spread (buy at the cheap leg)
 // All price math is exact fixed-point (Px @ 1e-8, points = Px units).
 #include "types.hpp"
+#include "hft/gap_engine.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -108,8 +109,35 @@ public:
     double dev_metric() const override { return last_gap_points_; }
     const char* symbol_name() const override { return symbol_; }
 
+    // S4 cost-aware gap engine. Defaults reproduce the legacy threshold
+    // (min gap + slow spread + commission); every extra filter is opt-in.
+    void configure_gap(const GapEngineConfig& config) {
+        gap_.configure(config);
+    }
+    void reset_gap() { gap_.reset(); }
+    const GapEngine& gap_engine() const noexcept { return gap_; }
+    GapBlock gap_block() const noexcept { return gap_.last_block(); }
+    double gap_fast_coef() const noexcept { return gap_.fast_coef(); }
+    double gap_avg_fast_spread_points() const noexcept {
+        return gap_.avg_fast_spread_points(point_px_);
+    }
+    double gap_avg_slow_spread_points() const noexcept {
+        return gap_.avg_slow_spread_points(point_px_);
+    }
+    std::int64_t gap_shift_bid_px() const noexcept {
+        return gap_.shift_bid_px();
+    }
+    std::int64_t gap_shift_ask_px() const noexcept {
+        return gap_.shift_ask_px();
+    }
+    // S4 exit filter: false while a spread limit is breached (entry filters
+    // and feed health never block exits).
+    bool exit_spread_ok() const noexcept {
+        return gap_.exit_allowed(fast_, slow_, point_px_);
+    }
+
 private:
-    void evaluate();
+    void evaluate(Nanos now);
 
     std::uint32_t fast_venue_;
     std::uint32_t slow_venue_;
@@ -121,6 +149,7 @@ private:
     std::int64_t  max_spread_points_;
     Lots          lot_micro_;
     bool          use_microprice_ = false;
+    GapEngine     gap_;
 
     bool     have_fast_ = false;
     bool     have_slow_ = false;

@@ -254,6 +254,14 @@ optional `EA_AUTH_TOKEN`).
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.
+- S4 gap engine (momentum): `gap_auto_shift` (`off|ticks|time|both`, Median or
+  BidAsk, `gap_shift_wait_filled`), manual `gap_shift_bid_points`/
+  `gap_shift_ask_points`, spread filters (current/average, fast/slow) plus
+  exit-side `gap_exit_max_*`, `gap_fast_coef_period`/`gap_min_fast_coef`,
+  `gap_min_gap_fast_points`/`gap_fast_ticks`, `gap_min_tps`/`gap_tps_window_ms`,
+  `gap_confirm_ms`/`gap_confirm_points`, `gap_slow_jump_points` (with ms and
+  cooldown), `gap_bad_data_limit`/`gap_bad_data_max_spread_points` and
+  `gap_freeze_ms`. Defaults are off; malformed values fail startup.
 - Protective guards (own-trades mode, latch until engine restart):
   `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
   `exec_guard_max_consecutive` pause new entries on slow fills;

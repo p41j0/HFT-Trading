@@ -268,6 +268,392 @@ int main() {
         CHECK(h.poll_signal().has_value());
     }
 
+    // 3c-quinquies. S4 cost-aware gap engine.
+    // (a) AutoShift median cancels a constant 12 pt venue offset.
+    {
+        GapEngineConfig gc{};
+        gc.auto_shift = GapEngineConfig::AutoShiftMode::Ticks;
+        gc.auto_shift_method = GapEngineConfig::ShiftMethod::Median;
+        gc.auto_shift_ticks = 5;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = px;
+            t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+
+        s.on_tick(quote(2, 108450000, 1000000000));
+        for (int i = 1; i <= 5; ++i) {
+            s.on_tick(quote(1, 108462000, 1000000000 + i * 1000000));
+            CHECK(!s.poll_signal().has_value());
+        }
+        CHECK(s.gap_shift_bid_px() == 12000); // 12 pt offset
+        CHECK(s.last_buy_gap_points() == 0.0);
+        CHECK(s.last_sell_gap_points() == 0.0);
+    }
+
+    // (b) Manual ShiftBid/ShiftAsk is the same offset without a window.
+    {
+        GapEngineConfig gc{};
+        gc.shift_bid_points = 12.0;
+        gc.shift_ask_points = 12.0;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        TickData slow{};
+        slow.venue_id = 2;
+        std::strncpy(slow.symbol, "EURUSD", sizeof(slow.symbol) - 1);
+        slow.bid = slow.ask = 108450000;
+        slow.receive_ts_ns = 2000000000;
+        TickData fast = slow;
+        fast.venue_id = 1;
+        fast.bid = fast.ask = 108462000;
+        fast.receive_ts_ns = 2000100000;
+        s.on_tick(slow);
+        s.on_tick(fast);
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_shift_bid_px() == 12000);
+        CHECK(s.gap_shift_ask_px() == 12000);
+    }
+
+    // (c) GapConfirmation rejects a one-tick fake gap; the edge must persist
+    //     for the configured period before it becomes tradable.
+    {
+        GapEngineConfig gc{};
+        gc.gap_confirm_ms = 1000;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px bid, Px ask, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = bid;
+            t.ask = ask;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+
+        s.on_tick(quote(2, 108450000, 108450000, t0));
+        s.on_tick(quote(1, 108480500, 108480500, t0 + 10000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::Confirm);
+        s.on_tick(quote(1, 108480500, 108480500, t0 + 500000000));
+        CHECK(!s.poll_signal().has_value());
+        s.on_tick(quote(1, 108480500, 108480500, t0 + 1100000000));
+        CHECK(s.poll_signal().has_value());
+
+        // Fake burst resets the latch, so the next burst must persist again.
+        s.on_tick(quote(1, 108450000, 108450000, t0 + 1200000000));
+        s.on_tick(quote(1, 108480500, 108480500, t0 + 1250000000));
+        CHECK(!s.poll_signal().has_value());
+        s.on_tick(quote(1, 108480500, 108480500, t0 + 2400000000));
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (d) Cost-aware threshold: slow spread widening consumes the raw gap,
+    //     so the same fast price no longer trades until the edge covers it.
+    {
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 5.0);
+        auto quote = [](std::uint32_t venue, Px bid, Px ask, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = bid;
+            t.ask = ask;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, 108450000, t0));
+        s.on_tick(quote(1, 108480000, 108480000, t0 + 1000000));
+        CHECK(s.poll_signal().has_value()); // 30 pt vs 25+0+5
+
+        // Slow ask falls by 10 pt (spread widens): raw gap is 22 pt, but the
+        // cost-aware threshold grows to 25+10+5 = 40 pt.
+        s.on_tick(quote(2, 108448000, 108458000, t0 + 2000000));
+        s.on_tick(quote(1, 108480000, 108480000, t0 + 3000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.last_buy_gap_points() == 22.0);
+        CHECK(s.last_threshold_points() == 40.0);
+
+        // Fast must move a further 18 pt before the edge pays for the spread.
+        s.on_tick(quote(1, 108498000, 108498000, t0 + 4000000));
+        const auto sig = s.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) CHECK(sig->edge_points == 40.0);
+    }
+
+    // (e) SlowJumpFilter pauses entries after a sudden slow-quote jump.
+    {
+        GapEngineConfig gc{};
+        gc.slow_jump_points = 50.0;
+        gc.slow_jump_ms = 100;
+        gc.slow_jump_cooldown_ms = 500;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, t0));
+        s.on_tick(quote(1, 108450000, t0 + 10000000));
+        s.on_tick(quote(2, 108500000, t0 + 20000000)); // 50 pt jump
+        s.on_tick(quote(1, 108550000, t0 + 30000000)); // gap 50, paused
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::SlowJump);
+        s.on_tick(quote(1, 108550000, t0 + 600000000)); // cooldown expired
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (f) Configurable freeze timeout: a silent fast or slow feed pauses entries.
+    {
+        GapEngineConfig gc{};
+        gc.freeze_ms = 100;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, t0));
+        s.on_tick(quote(1, 108450000, t0 + 10000000));
+        s.on_tick(quote(1, 108500000, t0 + 20000000));
+        CHECK(s.poll_signal().has_value()); // warm edge, fast fresh
+
+        s.on_tick(quote(2, 108450000, t0 + 300000000)); // fast silent 280 ms
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::FrozenFast);
+
+        s.on_tick(quote(2, 108450000, t0 + 390000000)); // refresh slow
+        s.on_tick(quote(1, 108500000, t0 + 420000000)); // fast live again
+        CHECK(s.poll_signal().has_value());
+        s.on_tick(quote(1, 108500000, t0 + 800000000)); // slow silent 500 ms
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::FrozenSlow);
+        s.on_tick(quote(2, 108450000, t0 + 820000000));
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (g) Bad-data 3x (configurable): a crossed book is not trusted; the
+    //     venue needs as many good quotes to recover, and while blocked no
+    //     signal can use its stale last-good price.
+    {
+        GapEngineConfig gc{};
+        gc.bad_data_limit = 2;
+        gc.bad_data_max_spread_points = 0.0;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px bid, Px ask, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = bid;
+            t.ask = ask;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(1, 108450000, 108450000, t0));
+        s.on_tick(quote(2, 108450000, 108450000, t0 + 1000000));
+        s.on_tick(quote(2, 108460000, 108450000, t0 + 2000000)); // crossed
+        CHECK(!s.gap_engine().slow_blocked());
+        s.on_tick(quote(2, 108460000, 108450000, t0 + 3000000)); // 2nd bad
+        CHECK(s.gap_engine().slow_blocked());
+
+        s.on_tick(quote(2, 108450000, 108450000, t0 + 4000000)); // 1/2 good
+        CHECK(s.gap_engine().slow_blocked());
+        s.on_tick(quote(1, 108480000, 108480000, t0 + 5000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::BadSlow);
+
+        s.on_tick(quote(2, 108450000, 108450000, t0 + 6000000)); // recovered
+        CHECK(!s.gap_engine().slow_blocked());
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (h) AvgSpread: the rolling average (not just the current spread) can
+    //     veto an entry, and the exit-side spread filter re-enables closes.
+    {
+        GapEngineConfig gc{};
+        gc.avg_spread_ticks = 3;
+        gc.max_avg_slow_spread_points = 5.0;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px bid, Px ask, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = bid;
+            t.ask = ask;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, 108460000, t0));
+        s.on_tick(quote(2, 108451000, 108461000, t0 + 10000000));
+        s.on_tick(quote(2, 108452000, 108462000, t0 + 20000000));
+        s.on_tick(quote(1, 108500000, 108500000, t0 + 30000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::AvgSlowSpread);
+        CHECK(s.gap_avg_slow_spread_points() == 10.0);
+
+        s.on_tick(quote(2, 108500000, 108500000, t0 + 40000000));
+        s.on_tick(quote(2, 108500000, 108500000, t0 + 50000000));
+        s.on_tick(quote(2, 108500000, 108500000, t0 + 60000000));
+        CHECK(s.gap_avg_slow_spread_points() == 0.0);
+        s.on_tick(quote(1, 108540000, 108540000, t0 + 70000000));
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (i) Exit-side spread filter is exposed and only uses current spreads.
+    {
+        GapEngineConfig gc{};
+        gc.exit_max_slow_spread_points = 5.0;
+        gc.exit_max_fast_spread_points = 5.0;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px bid, Px ask, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = bid;
+            t.ask = ask;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, 108451000, t0));
+        s.on_tick(quote(1, 108450000, 108451000, t0 + 10000000));
+        CHECK(s.exit_spread_ok());
+        s.on_tick(quote(1, 108450000, 108460000, t0 + 20000000));
+        CHECK(!s.exit_spread_ok());
+        s.on_tick(quote(1, 108450000, 108451000, t0 + 30000000));
+        CHECK(s.exit_spread_ok());
+        s.poll_signal();
+    }
+
+    // (j) MinFastCoef: a gap that came only from the slow feed is not
+    //     tradable until the fast feed contributes its share.
+    {
+        GapEngineConfig gc{};
+        gc.fast_coef_period = 3;
+        gc.min_fast_coef = 0.8;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, t0));
+        s.on_tick(quote(1, 108450000, t0 + 10000000));
+        s.on_tick(quote(2, 108440000, t0 + 20000000));
+        s.on_tick(quote(2, 108430000, t0 + 30000000));
+        s.on_tick(quote(2, 108420000, t0 + 40000000));
+        CHECK(!s.poll_signal().has_value()); // coef 0: slow-only gap
+        CHECK(s.gap_block() == GapBlock::FastCoef);
+        s.on_tick(quote(1, 108500000, t0 + 50000000));
+        CHECK(s.gap_fast_coef() > 0.8);
+        const auto sig = s.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->side == Side::Buy);
+            CHECK(sig->edge_points == 80.0);
+        }
+    }
+
+    // (k) MinGapFast: the fast feed must have moved over GapFastTicks, not
+    //     merely the slow feed.
+    {
+        GapEngineConfig gc{};
+        gc.min_gap_fast_points = 5.0;
+        gc.gap_fast_ticks = 2;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, t0));
+        s.on_tick(quote(1, 108450000, t0 + 10000000));
+        s.on_tick(quote(1, 108450000, t0 + 20000000));
+        s.on_tick(quote(2, 108425000, t0 + 30000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::GapFastWaiting);
+        s.on_tick(quote(1, 108450000, t0 + 40000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::GapFast);
+        s.on_tick(quote(1, 108455000, t0 + 50000000));
+        CHECK(s.poll_signal().has_value());
+    }
+
+    // (l) Minimum TPS: a quiet reference feed pauses entries even when a
+    //     price gap exists; the signal returns once the tick rate recovers.
+    {
+        GapEngineConfig gc{};
+        gc.min_tps = 4.0;
+        gc.tps_window_ms = 1000;
+        MomentumArbitrageStrategy s(
+            1, 2, "EURUSD", 1000, 25, 1000000, 1, 1, 0.0);
+        s.configure_gap(gc);
+        auto quote = [](std::uint32_t venue, Px px, Nanos ts) {
+            TickData t{};
+            t.venue_id = venue;
+            std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+            t.bid = t.ask = px;
+            t.receive_ts_ns = ts;
+            return t;
+        };
+        const Nanos t0 = 1000000000;
+        s.on_tick(quote(2, 108450000, t0));
+        s.on_tick(quote(1, 108450000, t0 + 10000000));
+        s.on_tick(quote(1, 108480000, t0 + 100000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_block() == GapBlock::Tps);
+        s.on_tick(quote(1, 108480000, t0 + 300000000));
+        CHECK(!s.poll_signal().has_value());
+        CHECK(s.gap_engine().tps(t0 + 300000000) == 3.0);
+        s.on_tick(quote(1, 108480000, t0 + 500000000));
+        CHECK(s.poll_signal().has_value());
+        CHECK(s.gap_engine().tps(t0 + 500000000) == 4.0);
+    }
+
     // 3d. Execution Control: total and consecutive counters latch independently.
     {
         ExecutionGuard g;
@@ -990,7 +1376,41 @@ int main() {
                        "\"orderfix_ssl\":1,"
                        "\"orderfix_tls\":\"TLS12\","
                        "\"fix_log_enabled\":\"1\","
-                       "\"fix_log_dir\":\"state/testfixlog\"}", f);
+                       "\"fix_log_dir\":\"state/testfixlog\","
+                       "\"gap_auto_shift\":\"ticks\","
+                       "\"gap_auto_shift_method\":\"bidask\","
+                       "\"gap_auto_shift_ticks\":50,"
+                       "\"gap_shift_wait_filled\":0,"
+                       "\"gap_shift_bid_points\":1.5,"
+                       "\"gap_shift_ask_points\":-2.5,"
+                       "\"gap_avg_spread_ticks\":20,"
+                       "\"gap_max_fast_spread_points\":8,"
+                       "\"gap_max_slow_spread_points\":12,"
+                       "\"gap_max_avg_fast_spread_points\":6,"
+                       "\"gap_max_avg_slow_spread_points\":9,"
+                       "\"gap_exit_max_fast_spread_points\":4,"
+                       "\"gap_exit_max_slow_spread_points\":5,"
+                       "\"gap_exit_max_avg_fast_spread_points\":3,"
+                       "\"gap_exit_max_avg_slow_spread_points\":4,"
+                       "\"gap_fast_coef_period\":40,"
+                       "\"gap_min_fast_coef\":0.5,"
+                       "\"gap_min_gap_fast_points\":6,"
+                       "\"gap_fast_ticks\":2,"
+                       "\"gap_min_tps\":3,"
+                       "\"gap_tps_window_ms\":800,"
+                       "\"gap_confirm_ms\":250,"
+                       "\"gap_confirm_points\":15,"
+                       "\"gap_slow_jump_points\":40,"
+                       "\"gap_slow_jump_ms\":120,"
+                       "\"gap_slow_jump_cooldown_ms\":900,"
+                       "\"gap_bad_data_limit\":5,"
+                       "\"gap_bad_data_max_spread_points\":50,"
+                       "\"gap_freeze_ms\":2000,"
+                       "\"EURUSD.gap_min_fast_coef\":0.6,"
+                       "\"EURUSD.gap_min_gap_fast_points\":7,"
+                       "\"GBPUSD.gap_auto_shift\":\"time\","
+                       "\"GBPUSD.gap_auto_shift_method\":\"median\","
+                       "\"GBPUSD.gap_auto_shift_ms\":3000}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -1026,6 +1446,68 @@ int main() {
         CHECK(cfg.orderfix_tls == "TLS12");
         CHECK(cfg.fix_log_enabled);
         CHECK(cfg.fix_log_dir == "state/testfixlog");
+
+        // S4: gap-engine settings load/validate per symbol and inherit global.
+        GapEngineConfig global_gap{};
+        std::string gap_error;
+        CHECK(load_gap_engine_config(cfg.raw, "", GapEngineConfig{},
+                                     global_gap, &gap_error));
+        CHECK(gap_error.empty());
+        CHECK(global_gap.auto_shift ==
+              GapEngineConfig::AutoShiftMode::Ticks);
+        CHECK(global_gap.auto_shift_method ==
+              GapEngineConfig::ShiftMethod::BidAsk);
+        CHECK(global_gap.auto_shift_ticks == 50);
+        CHECK(!global_gap.shift_wait_filled);
+        CHECK(global_gap.shift_bid_points == 1.5);
+        CHECK(global_gap.shift_ask_points == -2.5);
+        CHECK(global_gap.avg_spread_ticks == 20);
+        CHECK(global_gap.max_fast_spread_points == 8.0);
+        CHECK(global_gap.max_slow_spread_points == 12.0);
+        CHECK(global_gap.exit_max_fast_spread_points == 4.0);
+        CHECK(global_gap.exit_max_slow_spread_points == 5.0);
+        CHECK(global_gap.exit_max_avg_fast_spread_points == 3.0);
+        CHECK(global_gap.exit_max_avg_slow_spread_points == 4.0);
+        CHECK(global_gap.fast_coef_period == 40);
+        CHECK(global_gap.min_fast_coef == 0.5);
+        CHECK(global_gap.min_gap_fast_points == 6.0);
+        CHECK(global_gap.gap_fast_ticks == 2);
+        CHECK(global_gap.min_tps == 3.0);
+        CHECK(global_gap.tps_window_ms == 800);
+        CHECK(global_gap.gap_confirm_ms == 250);
+        CHECK(global_gap.gap_confirm_points == 15.0);
+        CHECK(global_gap.slow_jump_points == 40.0);
+        CHECK(global_gap.slow_jump_cooldown_ms == 900);
+        CHECK(global_gap.bad_data_limit == 5);
+        CHECK(global_gap.freeze_ms == 2000);
+
+        GapEngineConfig eur_gap{};
+        CHECK(load_gap_engine_config(cfg.raw, "EURUSD.", global_gap,
+                                     eur_gap, &gap_error));
+        CHECK(eur_gap.min_fast_coef == 0.6);       // symbol override
+        CHECK(eur_gap.min_gap_fast_points == 7.0); // symbol override
+        CHECK(eur_gap.auto_shift ==
+              GapEngineConfig::AutoShiftMode::Ticks); // global inherited
+
+        GapEngineConfig gbp_gap{};
+        CHECK(load_gap_engine_config(cfg.raw, "GBPUSD.", global_gap,
+                                     gbp_gap, &gap_error));
+        CHECK(gbp_gap.auto_shift ==
+              GapEngineConfig::AutoShiftMode::Time); // symbol override
+        CHECK(gbp_gap.auto_shift_ms == 3000);         // symbol override
+        CHECK(gbp_gap.auto_shift_ticks == 50);        // global inherited
+        CHECK(gbp_gap.auto_shift_method ==
+              GapEngineConfig::ShiftMethod::Median);
+
+        GapEngineConfig bad_gap{};
+        CHECK(!load_gap_engine_config(
+            "{\"gap_min_tps\":\"banana\"}", "", GapEngineConfig{},
+            bad_gap, &gap_error));
+        gap_error.clear();
+        CHECK(!load_gap_engine_config(
+            "{\"gap_auto_shift\":\"sideways\"}", "", GapEngineConfig{},
+            bad_gap, &gap_error));
+        CHECK(!gap_error.empty());
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");

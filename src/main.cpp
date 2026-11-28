@@ -991,6 +991,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // S4: cost-aware gap engine settings (process-wide gap_* plus optional
+    // <SYMBOL>.gap_* overrides). Fail closed on malformed values.
+    std::map<std::string, GapEngineConfig> gap_configs;
+    {
+        GapEngineConfig global_gap{};
+        std::string gap_error;
+        if (!load_gap_engine_config(cfg.raw, std::string(),
+                                    GapEngineConfig{}, global_gap,
+                                    &gap_error)) {
+            std::printf("FATAL gap config: %s\n", gap_error.c_str());
+            return 2;
+        }
+        for (const auto& sym : symbol_names) {
+            GapEngineConfig symbol_gap{};
+            if (!load_gap_engine_config(cfg.raw, sym + ".", global_gap,
+                                        symbol_gap, &gap_error)) {
+                std::printf("FATAL gap config %s: %s\n", sym.c_str(),
+                            gap_error.c_str());
+                return 2;
+            }
+            gap_configs[sym] = symbol_gap;
+        }
+    }
+
     // S14 MultiLegSpread: per-symbol N-broker spread. The list names the
     // execution venues that receive quotes and may take either leg; the
     // strategy picks the cheapest ask vs the richest bid each event.
@@ -1441,6 +1465,37 @@ int main(int argc, char** argv) {
                 refs.c_str(), sigs.empty() ? "-" : sigs.c_str(),
                 cfg.slow_venue_id);
         }
+        for (const auto& [sym, gc] : gap_configs) {
+            std::printf(
+                "  gap %-7s: autoshift=%d method=%d win=%d/%dms "
+                "wait=%d shift=%+0.1f/%+0.1f avg=%d "
+                "fast<=%.1f slow<=%.1f avgFast<=%.1f avgSlow<=%.1f "
+                "exit=%.1f/%.1f avgExit=%.1f/%.1f\n",
+                sym.c_str(), static_cast<int>(gc.auto_shift),
+                static_cast<int>(gc.auto_shift_method),
+                gc.auto_shift_ticks, gc.auto_shift_ms,
+                gc.shift_wait_filled ? 1 : 0,
+                gc.shift_bid_points, gc.shift_ask_points,
+                gc.avg_spread_ticks,
+                gc.max_fast_spread_points,
+                gc.max_slow_spread_points,
+                gc.max_avg_fast_spread_points,
+                gc.max_avg_slow_spread_points,
+                gc.exit_max_fast_spread_points,
+                gc.exit_max_slow_spread_points,
+                gc.exit_max_avg_fast_spread_points,
+                gc.exit_max_avg_slow_spread_points);
+            std::printf(
+                "              coef>=%.2f/%d gapFast>=%.1f/%d "
+                "tps>=%.2f/%dms confirm=%dms/%.1f "
+                "slowJump=%.1f/%dms bad=%d freeze=%dms\n",
+                gc.min_fast_coef, gc.fast_coef_period,
+                gc.min_gap_fast_points, gc.gap_fast_ticks,
+                gc.min_tps, gc.tps_window_ms,
+                gc.gap_confirm_ms, gc.gap_confirm_points,
+                gc.slow_jump_points, gc.slow_jump_ms,
+                gc.bad_data_limit, gc.freeze_ms);
+        }
         const char* volume_mode =
             cfg.volume_risk_pct > 0.0
                 ? "risk"
@@ -1714,6 +1769,9 @@ int main(int argc, char** argv) {
                         mo->set_fast_venues(multi_fast_ids);
                     if (!signal_ids.empty())
                         mo->set_signal_venues(signal_ids);
+                    const auto git = gap_configs.find(nm);
+                    if (git != gap_configs.end())
+                        mo->configure_gap(git->second);
                 }
                 std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s "
                             "sig_mode=%d commission=%.2fpt\n",
@@ -4506,6 +4564,30 @@ int main(int argc, char** argv) {
                     exit_now = true;
                     pts = pside == Side::Buy ? (px - pent) / point_px
                                              : (pent - px) / point_px;
+                }
+                // S4 exit-side spread filter: hold the exit while the fast
+                // or slow book is abnormally wide. Feed health / bad-data
+                // never traps a position, and the forced close test is
+                // exempt.
+                if (exit_now && cfg.close_after_sec <= 0) {
+                    auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                        eng->strat.get());
+                    if (mo != nullptr && !mo->exit_spread_ok()) {
+                        exit_now = false;
+                        static Nanos last_gap_hold_log = 0;
+                        const Nanos gap_now = now_ns();
+                        if (gap_now - last_gap_hold_log >
+                            2000000000LL) {
+                            last_gap_hold_log = gap_now;
+                            std::printf(
+                                "HOLD  [%s] exit gated: gap spread "
+                                "%.1f pt avgSlow=%.1f\n",
+                                eng->name.c_str(),
+                                static_cast<double>(tick.ask - tick.bid) /
+                                    static_cast<double>(point_px),
+                                mo->gap_avg_slow_spread_points());
+                        }
+                    }
                 }
                 if (exit_now) {
                     // WP7 MinOrderTime + Randomized Closure: exits (TP/SL,

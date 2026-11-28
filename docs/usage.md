@@ -105,6 +105,22 @@ Model biaya (parity WP7, Fase 0): `signal_mode` = 0 (mid/mid) atau 1
 `commission_points` ditambahkan ke threshold entry bersama spread slow saat ini.
 Threshold efektif = `min_gap_points + slow_spread + commission_points`.
 
+S4 Gap Engine (semua opsional; default nonaktif kecuali bad-data struktural 3x):
+`gap_auto_shift` = `off|ticks|time|both` dengan `gap_auto_shift_ticks` (100),
+`gap_auto_shift_ms` (5000), `gap_auto_shift_method` = `median|bidask` dan
+`gap_shift_wait_filled`; shift manual `gap_shift_bid_points`/`gap_shift_ask_points`.
+Filter spread `gap_max_fast_spread_points`, `gap_max_slow_spread_points`,
+`gap_max_avg_fast_spread_points`, `gap_max_avg_slow_spread_points` (window
+`gap_avg_spread_ticks`) plus exit `gap_exit_max_fast_spread_points`/
+`gap_exit_max_slow_spread_points` dan rata-rata exit
+`gap_exit_max_avg_fast_spread_points`/`gap_exit_max_avg_slow_spread_points`.
+Filter momentum: `gap_fast_coef_period`/
+`gap_min_fast_coef`, `gap_min_gap_fast_points`/`gap_fast_ticks`, `gap_min_tps`/
+`gap_tps_window_ms`, `gap_confirm_ms`/`gap_confirm_points`, `gap_slow_jump_points`/
+`gap_slow_jump_ms`/`gap_slow_jump_cooldown_ms`, `gap_bad_data_limit`/
+`gap_bad_data_max_spread_points`, `gap_freeze_ms`. Nilai tidak valid = fatal
+exit 2 (juga di `--check-config`); password tidak pernah dibaca/dicetak di sini.
+
 Proteksi eksekusi (Fase 0; latch sampai engine restart, exit tetap jalan):
 `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
 `exec_guard_max_consecutive` (pause entry bila fill lambat);
