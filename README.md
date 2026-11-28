@@ -349,8 +349,12 @@ with stdout/stderr captured under `%LOCALAPPDATA%\hft-platform`, shows PID/
 exit status and a read-only output pane, and has STOP for that child only.
 Workspace adds a read-only UTC Schedule view plus Options presets persisted in
 `ui_prefs.ini`. S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not
-included. The CLI `hft_backtest <config.json> <file.tfx> ...` remains
-equivalent.
+included. The CLI `hft_backtest <config.json> <file_or_dir> ...` replays
+TFW1 `.tfx` archives and S20 per-provider `.ticks` traces (or a directory of
+them); provider traces are merged on the host receive clock. It simulates
+momentum/meanrev one-leg books plus `twoleg`, `oneleghidden` and S14
+`multileg` pairs with the same latency/slippage/fee model and writes a
+per-leg trade CSV.
 The engine never blocks on the UI; a UI crash has zero trading impact.
 
 ## Roadmap status (27-item plan)
@@ -379,7 +383,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
 | 21 | Tick archive reader | DONE — `tools/read_tfx.cpp` (`hft_read_tfx`): TFW1/TFWE v2 → CSV, per-record HMAC verification |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (host-dependent: parse 24ns, lots 33ns, strategy 40ns, risk 230ns, EA order 510ns; all CPU KPIs within budget) |
-| 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` (momentum/meanrev, latency/slippage/fees, JSON+CSV). TwoLeg not simulated |
+| 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` replays TFW1 plus S20 per-provider `.ticks` (merged on the host receive clock); momentum/meanrev one-leg and `twoleg`/`oneleghidden`/`multileg` pairs with latency/slippage/fees, per-leg CSV and JSON summary |
 | 24 | Synthetic tick generator | DONE — `tools/make_ticks.py` (TFW1, 2 venues + lag) |
 | 25 | Fuzz FIX parser/parse_px | DONE — fuzz/fuzz_fix.cpp libFuzzer + corpus; hostile-input corpus test in roadmap suite |
 | 26 | README current | DONE |

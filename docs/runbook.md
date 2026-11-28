@@ -206,7 +206,8 @@ un_supervisor.ps1 ^
 - **Backtester** — `RUN ISOLATED BACKTEST` spawns `hft_backtest.exe` (separate
   hidden process, no UI bridge, no second `hft_mvp`) with stdout/stderr captured
   to `%LOCALAPPDATA%\hft-platform\backtest_last.log`. Inputs: config + one or
-  more `.tfx` separated by `;`. The child's CWD is
+  more `.tfx`, S20 provider `.ticks`, or directories of them, separated by
+  `;`. Trace inputs are merged on the host receive clock. The child's CWD is
   `%LOCALAPPDATA%\hft-platform\backtest` (reports in `state\reports\`). STOP
   kills only that child.
 - **Options** — UI presets Trade/Analyse/Debug, default start tab, Workspace
@@ -264,7 +265,7 @@ Log lines and actions:
 | `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
 | audit `schedule CLOSED` / `NEWS BLACKOUT` | S20 entry gate is working: new entries are blocked, exits continue. Check `schedule_*` and UTC; not an incident unless the window is wrong |
 | UI `SCHEDULE MAPPING OFF` | engine build predates the S20 diagnostics mapping, or no engine is attached. It does not mean entries are open; check the engine log/`--check-config` |
-| Backtester exits non-zero | captured output in the tab and `%LOCALAPPDATA%\hft-platform\backtest_last.log`; validate config/`.tfx` paths (TFW1) |
+| Backtester exits non-zero | captured output in the tab and `%LOCALAPPDATA%\hft-platform\backtest_last.log`; validate config and tick paths (TFW1 `.tfx` or S20 HFTTICK1 `.ticks`; directories are scanned non-recursively). Exit `1` = no usable ticks matched `symbols`, exit `2` = config/input/report error. Zero trades with a clean exit is a valid result |
 | AUDIT count != engine book | run recovery: restart the engine (journal + AUDIT reconcile) |
 
 ## 8. Metrics & logs
@@ -332,7 +333,11 @@ bring-up still requires a bare-metal host; nothing in the repo needs changing:
 - EA bridge TLS is NOT possible with MQL5 sockets (client-only plaintext
   API). Compensating controls: 127.0.0.1 bind + EA_AUTH_TOKEN; for stronger
   isolation use OS-level IPsec/firewall or a TLS-capable bridge.
-- Backtester: `hft_backtest <config> <ticks/*.tfx>` supports momentum/meanrev;
-  TwoLeg hedge pairs still require a live/demo run.
+- Backtester: `hft_backtest <config> <file_or_dir> ...` supports momentum/meanrev
+  one-leg and `twoleg` / `oneleghidden` / S14 `multileg` pairs. Inputs are TFW1
+  `.tfx`, S20 provider `.ticks`, or a directory of them; trace input is merged
+  on the host receive clock. It is a research simulator, not a live-feed
+  substitute: S12 broker specs, fill modes/partial fills, S7 reconciler and the
+  S20 entry gate are not modelled.
 - Multi-venue execution limited to configured EA venues (2 in twoleg +
   cFIX/cTrader paths); SOR/VaR/MiFID tooling are roadmap items.

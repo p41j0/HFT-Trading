@@ -499,7 +499,7 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
 | Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
-| Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, path config/`.tfx` backtester, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
+| Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, path config/tick input backtester, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
 
 **Connections / START TRADING**: profil di `%LOCALAPPDATA%\hft-platform\profiles\` (di luar repo).
 Engine membaca profil saat start; mengubah profil tidak mengubah engine yang sedang hidup. START
@@ -660,24 +660,59 @@ rem replay
 hft_backtest.exe config\oneleg_xauusd.json ticks\synth_xau.tfx
 ```
 
-Output: ringkasan konsol (trades, win rate, gross/fees/net, max DD, Sharpe
-per-trade, avg points), `state/reports/backtest_trades.csv` (agregat per
-simbol), `state/reports/backtest_summary.json`.
+Output: ringkasan konsol (trades, pairs, win rate, gross/fees/net, max DD,
+Sharpe per-trade, avg points), `state/reports/backtest_trades.csv` berisi
+**satu baris per leg round-trip** (entry/exit ns, symbol, side, lots, entry/exit
+Px, points, pnl, fees, net, venue, engine, leg, reason), dan
+`state/reports/backtest_summary.json` berisi agregat, per-symbol, daftar
+`sources`, serta `open_positions`/`pending_entries`.
 
-**Dari UI**: tab **Backtester** → isi `Config` dan `Tick files` (beberapa
-`.tfx` dipisahkan `;`) → **RUN ISOLATED BACKTEST**. UI menjalankan
-`hft_backtest.exe` sebagai proses terpisah (bukan `hft_mvp`), menangkap
-stdout/stderr ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, dan
-menampilkan ringkasannya read-only. Working directory proses anak adalah
+**Input trace**: selain `.tfx` (TFW1), backtester menerima trace per-provider
+`.ticks` (header HFTTICK1, output S20 `trace_enabled`) atau direktori
+non-recursive berisi `*.tfx` + `*.ticks` (urutan nama). Bila ada `.ticks`, semua
+record di-merge dan di-stable-sort berdasarkan `receive_ns` host — jam recv yang
+sama untuk tiap provider. Input TFX murni tetap di-append sesuai urutan argumen
+(semantik sesi). Ekor record < 64 byte diabaikan dan ditandai
+`truncated_tail`; arsip TFWE terenkripsi ditolak (dekripsi/export dulu dengan
+`hft_read_tfx`).
+
+**Mode pair** mengikuti `<SYM>.engines`:
+
+- `twoleg,twoleg` + `engine_venues` 2 venue: exit `combined_gap` (leg arm
+  `leg_tp_points`/`leg_sl_points`, lalu target `combined_target_points`),
+  `at_mean` (`exit_dev_points`), atau `tpsl`; `pair_confirm_ms`,
+  `pair_tp_money`/`pair_sl_money` ikut disimulasikan. Kedua leg dikirim bersamaan
+  dan pair baru hidup setelah keduanya fill.
+- `hidden,hidden` + venue fast/primary/hedge: hold sampai
+  `hidden_release_ms` sejak fill kedua, tutup hedge, lalu primary jalan tpsl.
+- `multileg_venues` >= 3 venue + satu engine `twoleg` per venue
+  (`multileg_multipliers`, `multileg_confirm_ms`): entry beli venue termurah +
+  jual venue termahal, exit S14 yang sama.
+
+Hanya satu pair live per symbol (semantik engine), dan pair butuh
+`max_open_positions >= 2` di `risk_limits.json`.
+
+**Dari UI**: tab **Backtester** → isi `Config` dan `Tick files` (satu atau
+beberapa `.tfx`, `.ticks`, atau direktori dipisahkan `;`) → **RUN ISOLATED
+BACKTEST**. UI menjalankan `hft_backtest.exe` sebagai proses terpisah (bukan
+`hft_mvp`), menangkap stdout/stderr ke
+`%LOCALAPPDATA%\hft-platform\backtest_last.log`, dan menampilkan ringkasannya
+read-only. Working directory proses anak adalah
 `%LOCALAPPDATA%\hft-platform\backtest`, jadi report UI mendarat di
 `...\backtest\state\reports\`; CLI tetap memakai CWD shell. **STOP**
 menghentikan hanya proses anak itu; menutup UI juga menghentikannya.
 
-Model eksekusi: entry diisi pada tick pertama setelah `backtest_latency_ms`
-(default 150 ms) di sisi BBO + `backtest_slippage_points` (default 2), exit TP/SL
-jika titik ≥ tp atau ≤ −sl, komisi `backtest_fee_per_lot` per sisi. Batas:
-hanya strategi momentum/meanrev; TwoLeg tidak disimulasikan; Mark‑to‑market
-memakai harga trade venue terakhir; jurnal tidak di-replay dari TFWE terenkripsi.
+Model eksekusi: entry diisi pada tick venue leg pertama setelah
+`backtest_latency_ms` (default 150 ms) di sisi BBO + `backtest_slippage_points`
+(default 2); exit memakai mark BBO venue → bid−slip (buy) / ask+slip (sell).
+Komisi `backtest_fee_per_lot` per sisi. Bila leg kedua belum fill dalam
+`backtest_orphan_timeout_ms` (default 5000, 0 = off), leg yang sudah terbuka
+di-revert dengan reason `orphan`. Batas: satu-leg hanya momentum/meanrev
+(`ml_alpha` dan family lain ditolak); tidak ada S12 SPEC/volume-grid,
+fill-mode/partial/reject, depth impact, S7 emergency reconciler, gate S20,
+atau replay jurnal; posisi terbuka di akhir tidak di-mark dan dilaporkan WARN;
+max DD per exit-group (dua leg pair = satu langkah) sedangkan Sharpe per leg;
+TFWE terenkripsi tidak dibaca.
 
 ---
 

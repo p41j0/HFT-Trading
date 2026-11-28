@@ -1011,8 +1011,14 @@ bool bt_paths_ok(const std::string& cfg, const std::string& ticks,
         while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
             item.pop_back();
         if (!item.empty()) {
-            if (!std::filesystem::is_regular_file(item, ec)) {
-                err = "tick file not found: " + item;
+            std::error_code item_ec;
+            const bool regular =
+                std::filesystem::is_regular_file(item, item_ec);
+            if (!regular) item_ec.clear();
+            const bool directory =
+                !regular && std::filesystem::is_directory(item, item_ec);
+            if (!regular && !directory) {
+                err = "tick input not found: " + item;
                 return false;
             }
             any = true;
@@ -1021,7 +1027,7 @@ bool bt_paths_ok(const std::string& cfg, const std::string& ticks,
         start = semi + 1;
     }
     if (!any) {
-        err = "no .tfx file in the list";
+        err = "no .tfx/.ticks input in the list";
         return false;
     }
     return true;
@@ -2178,8 +2184,9 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::SetNextItemWidth(560);
     ImGui::InputText("Tick files", g_opts.bt_ticks,
                      sizeof(g_opts.bt_ticks));
-    ImGui::TextDisabled("Separate multiple .tfx files with ';'. Paths resolve "
-                        "from the hft_ui working directory.");
+    ImGui::TextDisabled("Separate inputs with ';'. Each may be a .tfx, an S20 "
+                        "provider .ticks trace, or a directory of them. "
+                        "Paths resolve from the hft_ui working directory.");
     ImGui::TextDisabled("The isolated runner keeps its own log and never "
                         "writes the live UI bridge.");
     ImGui::TextDisabled("Reports: %s\\state\\reports", bt_work_dir().c_str());
@@ -2259,7 +2266,8 @@ void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
     ImGui::SetNextItemWidth(560);
     ImGui::InputText("Tick files", g_opts.bt_ticks,
                      sizeof(g_opts.bt_ticks));
-    ImGui::TextDisabled("One or more TFW1 .tfx files, separated by ';'.");
+    ImGui::TextDisabled("TFW1 .tfx files, S20 provider .ticks traces, or "
+                        "directories; separate multiple inputs with ';'.");
 
     ImGui::Spacing();
     ImGui::BeginDisabled(g_bt.running);

@@ -354,9 +354,11 @@ Profile manager plus the only engine launcher in the UI.
 `hft_mvp`: the runner does not open the UI bridge, does not touch the live
 snapshot and cannot write the command ring.
 
-- Inputs: engine config JSON and one or more TFW1 `.tfx` files separated by
-  `;`. Both are validated before spawn; relative paths resolve from the UI
-  working directory and are passed to the child as absolute paths.
+- Inputs: engine config JSON and one or more TFW1 `.tfx`, S20 provider
+  `.ticks`, or directories of them, separated by `;`. Both are validated
+  before spawn; relative paths resolve from the UI working directory and are
+  passed to the child as absolute paths. Trace inputs share the host receive
+  clock, so the CLI merges them chronologically.
 - Working directory `%LOCALAPPDATA%\hft-platform\backtest`; stdout+stderr go
   to `backtest_last.log` in the UI state directory (read-only captured view
   in the tab). Reports are produced under
@@ -365,8 +367,8 @@ snapshot and cannot write the command ring.
   terminates only the spawned child. Closing the UI stops it too.
 - Paths are persisted by **Options**, not in engine config.
 - The CLI remains equivalent:
-  `hft_backtest <config.json> <file.tfx> [file2.tfx ...]` (reports then land
-  under the CLI working directory's `state\reports`).
+  `hft_backtest <config.json> <file_or_dir> [file_or_dir ...]` (reports then
+  land under the CLI working directory's `state\reports`).
 
 ## Bridge protocol
 
@@ -534,8 +536,10 @@ and similar ASCII are expected (the name is appended verbatim).
   those in the repo config/profile store.
 - The Backtester runner simulates the config's strategies and writes reports
   under its own state directory; it is not a tick-by-tick reconstruction of
-  the live session and does not replay encrypted TFWE journals. TwoLeg is not
-  simulated by `hft_backtest`.
+  the live session and does not replay encrypted TFWE journals. It supports
+  one-leg momentum/meanrev and `twoleg`/`oneleghidden`/`multileg` pairs, but
+  not S12 broker specs, fill modes/partial rejects, S7 reconciliation or the
+  S20 entry gate.
 - S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally out of
   scope for this UI. There is no remote control surface beyond the local
   shared-memory command ring.

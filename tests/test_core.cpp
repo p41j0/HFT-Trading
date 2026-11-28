@@ -13,6 +13,7 @@
 #include "hft/online_learner.hpp"
 #include "hft/tls_socket.hpp"
 #include "hft/tick_writer.hpp"
+#include "hft/trace_replay.hpp"
 #include "hft/fix_order_session.hpp"
 #include "hft/fix_session.hpp"
 #include "hft/fix_log.hpp"
@@ -2669,6 +2670,134 @@ int main() {
         CHECK(seen == 1);
     }
 #endif
+
+    // 42. S21 replay input: TFW1 and S20 HFTTICK1 detection, deterministic
+    // provider merge by receive clock, truncated-tail handling, and header
+    // fail-closed.
+    {
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() /
+            ("hft_replay_test_" + std::to_string(
+                 static_cast<unsigned long long>(now_ns())));
+        std::error_code dir_ec;
+        std::filesystem::create_directories(root, dir_ec);
+        CHECK(!dir_ec);
+
+        const auto write_tfx = [](const std::filesystem::path& path,
+                                  Nanos receive, std::uint32_t venue,
+                                  const char* symbol, Px bid, Px ask) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write("TFW1", 4);
+            const std::uint32_t version = 1;
+            out.write(reinterpret_cast<const char*>(&version),
+                      sizeof(version));
+            const Nanos start_ns = 1771000000000000000LL;
+            out.write(reinterpret_cast<const char*>(&start_ns),
+                      sizeof(start_ns));
+            TickRecord rec{};
+            rec.receive_ns = static_cast<std::uint64_t>(receive);
+            rec.exchange_ns = rec.receive_ns;
+            rec.venue_id = venue;
+            std::strncpy(rec.symbol, symbol, sizeof(rec.symbol) - 1);
+            rec.bid = bid;
+            rec.ask = ask;
+            out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+            return static_cast<bool>(out);
+        };
+        const auto write_trace = [](const std::filesystem::path& path,
+                                    std::uint32_t venue, Nanos receive,
+                                    const char* symbol, Px bid, Px ask) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            const char magic[8] = {'H', 'F', 'T', 'T', 'I', 'C', 'K', '1'};
+            out.write(magic, sizeof(magic));
+            const std::uint32_t version = 1;
+            out.write(reinterpret_cast<const char*>(&version),
+                      sizeof(version));
+            out.write(reinterpret_cast<const char*>(&venue), sizeof(venue));
+            TickRecord rec{};
+            rec.receive_ns = static_cast<std::uint64_t>(receive);
+            rec.exchange_ns = rec.receive_ns;
+            rec.venue_id = venue;
+            std::strncpy(rec.symbol, symbol, sizeof(rec.symbol) - 1);
+            rec.bid = bid;
+            rec.ask = ask;
+            out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+            return static_cast<bool>(out);
+        };
+
+        const auto tfx_a  = root / "a.tfx";
+        const auto tfx_b  = root / "b.tfx";
+        const auto trace  = root / "provider.ticks";
+        const auto notes  = root / "notes.txt";
+        const auto bad    = root / "bad.bin";
+        CHECK(write_tfx(tfx_a, 300, 2, "XAUUSDs", 2000, 2001));
+        CHECK(write_tfx(tfx_b, 200, 2, "XAUUSDs", 1900, 1901));
+        CHECK(write_trace(trace, 7, 250, "EURUSD", 110000000,
+                          110100000));
+        {
+            std::ofstream out(notes, std::ios::binary | std::ios::trunc);
+            out << "ignored";
+        }
+        {
+            std::ofstream out(trace,
+                              std::ios::binary | std::ios::app);
+            const char tail[7] = {'x', 'x', 'x', 'x', 'x', 'x', 'x'};
+            out.write(tail, sizeof(tail));
+        }
+        {
+            std::ofstream out(bad, std::ios::binary | std::ios::trunc);
+            out << "NOPE1234";
+        }
+
+        std::vector<TickData> ticks;
+        std::vector<TickSource> sources;
+        std::string error;
+        CHECK(load_tick_sources({root.string()}, ticks, sources,
+                                &error, 0));
+        CHECK(error.empty());
+        CHECK(sources.size() == 3);
+        CHECK(ticks.size() == 3);
+        CHECK(ticks[0].receive_ts_ns == 200);
+        CHECK(ticks[1].receive_ts_ns == 250);
+        CHECK(ticks[1].venue_id == 7);
+        CHECK(std::strcmp(ticks[1].symbol, "EURUSD") == 0);
+        CHECK(ticks[2].receive_ts_ns == 300);
+
+        std::size_t trace_rows = 0;
+        std::size_t tfx_rows = 0;
+        for (const TickSource& source : sources) {
+            CHECK(source.info.records == 1);
+            CHECK(source.info.available_records == 1);
+            if (source.info.kind == TickFileKind::Trace) {
+                ++trace_rows;
+                CHECK(source.info.venue_id == 7);
+                CHECK(source.info.truncated_tail);
+            } else if (source.info.kind == TickFileKind::Tfx) {
+                ++tfx_rows;
+                CHECK(!source.info.truncated_tail);
+            }
+        }
+        CHECK(trace_rows == 1);
+        CHECK(tfx_rows == 2);
+
+        std::vector<TickData> tfx_ticks;
+        std::vector<TickSource> tfx_sources;
+        CHECK(load_tick_sources({tfx_a.string(), tfx_b.string()},
+                                tfx_ticks, tfx_sources, &error, 0));
+        CHECK(tfx_ticks.size() == 2);
+        CHECK(tfx_ticks[0].receive_ts_ns == 300); // TFX append order
+        CHECK(tfx_ticks[1].receive_ts_ns == 200);
+
+        std::vector<TickData> bad_ticks;
+        std::vector<TickSource> bad_sources;
+        error.clear();
+        CHECK(!load_tick_sources({bad.string()}, bad_ticks, bad_sources,
+                                &error, 0));
+        CHECK(!error.empty());
+
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(root, cleanup_error);
+    }
 
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");
