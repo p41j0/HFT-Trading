@@ -34,6 +34,14 @@ public:
     bool validate(const Signal& sig, Lots net_position_micro, double realized_pnl,
                   Nanos now);
 
+    // Pair preflight: check without consuming an acceptance slot at either
+    // manager. Order-rate/spacing state only rolls forward in record_accept(),
+    // so a hedge pair that fails the SECOND check leaves the first manager
+    // untouched. A failed check still bumps rejected() and last_rejection().
+    bool check(const Signal& sig, Lots net_position_micro, double realized_pnl,
+               Nanos now);
+    void record_accept(Nanos now);
+
     const std::optional<Rejection>& last_rejection() const noexcept { return last_rejection_; }
     std::uint64_t accepted() const noexcept { return accepted_; }
     std::uint64_t rejected() const noexcept { return rejected_; }

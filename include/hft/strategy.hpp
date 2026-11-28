@@ -246,6 +246,7 @@ private:
     std::size_t   cand_cheap_ = 0;
     std::size_t   cand_rich_  = 0;
     Nanos         cand_since_ns_ = 0;
+    Nanos         eval_ns_ = 0; // timestamp of the tick that triggered evaluate()
     double        last_gap_points_ = 0.0;
     std::uint64_t ticks_seen_ = 0;
     std::optional<Signal> pending_;

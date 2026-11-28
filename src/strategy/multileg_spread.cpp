@@ -49,6 +49,13 @@ void MultiLegSpreadStrategy::on_tick(const TickData& tick) {
             legs_[i].norm_bid = normalize(tick.bid, venues_[i].price_multiplier);
             legs_[i].norm_ask = normalize(tick.ask, venues_[i].price_multiplier);
             legs_[i].have     = true;
+            // Confirmation is timed by the tick that triggers evaluation,
+            // not by the (possibly much older) cheap quote that defines the
+            // spread. Otherwise a stale cheap feed could satisfy the timer.
+            const Nanos ts = tick.receive_ts_ns != 0
+                                 ? tick.receive_ts_ns
+                                 : now_ns();
+            if (ts > eval_ns_) eval_ns_ = ts;
             evaluate();
             return;
         }
@@ -110,7 +117,7 @@ void MultiLegSpreadStrategy::evaluate() {
     // pair must stay above the threshold for confirm_ns_ before entry. The
     // engine receives a new tick for every quote update, so a disappearing
     // or rotating edge resets the timer.
-    const Nanos now = legs_[cheap].quote.receive_ts_ns;
+    const Nanos now = eval_ns_ != 0 ? eval_ns_ : now_ns();
     if (confirm_ns_ > 0) {
         if (cand_since_ns_ == 0 || cand_cheap_ != cheap || cand_rich_ != rich) {
             cand_cheap_ = cheap;
@@ -234,8 +241,13 @@ void OneLegHiddenStrategy::on_tick(const TickData& tick) {
 void OneLegHiddenStrategy::evaluate() {
     if (!state_ || state_->active || pending_) return;
     if (!have_fast_ || !have_primary_ || !have_hedge_) return;
-    if (primary_.ask <= primary_.bid || hedge_.ask <= hedge_.bid) return;
-
+    if (fast_.bid <= 0 || fast_.ask <= 0) return;
+    if (fast_.ask < fast_.bid) return;
+    if (primary_.ask <= primary_.bid || primary_.bid <= 0) return;
+    if (hedge_.ask <= hedge_.bid || hedge_.bid <= 0) return;
+    const Px fast_spread_pts =
+        (fast_.ask - fast_.bid) / static_cast<Px>(point_px_);
+    if (fast_spread_pts > max_spread_points_) return;
     const Px min_trigger_px = static_cast<Px>(trigger_points_) *
                               static_cast<Px>(point_px_);
     if (min_trigger_px <= 0) return;

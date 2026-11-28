@@ -20,8 +20,8 @@ Lots abs_lots(Lots v) noexcept { return v < 0 ? -v : v; }
 
 RiskManager::RiskManager(RiskLimits limits) : limits_(limits) {}
 
-bool RiskManager::validate(const Signal& sig, Lots net_position_micro,
-                           double realized_pnl, Nanos now) {
+bool RiskManager::check(const Signal& sig, Lots net_position_micro,
+                        double realized_pnl, Nanos now) {
     last_rejection_.reset();
 
     // 1. Daily loss circuit breaker.
@@ -63,9 +63,20 @@ bool RiskManager::validate(const Signal& sig, Lots net_position_micro,
         return false;
     }
 
+    return true;
+}
+
+void RiskManager::record_accept(Nanos now) {
     ++orders_in_window_;
     last_order_ns_ = now;
     ++accepted_;
+}
+
+bool RiskManager::validate(const Signal& sig, Lots net_position_micro,
+                           double realized_pnl, Nanos now) {
+    if (!check(sig, net_position_micro, realized_pnl, now))
+        return false;
+    record_accept(now);
     return true;
 }
 

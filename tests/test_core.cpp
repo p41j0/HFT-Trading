@@ -222,6 +222,29 @@ int main() {
         CHECK(!ml.pair_open());
     }
 
+    // 3c-ter.1 S14 GapConfirmation is timed by the tick that evaluates the
+    // spread, not by the (older) cheap quote that carries the price.
+    {
+        auto book = std::make_shared<MultiLegPairBook>();
+        MultiLegSpreadStrategy ml(
+            {{2, 1.0}, {4, 1.0}}, book, "EURUSD", 1000,
+            10, 100, 1, 50LL * 1000000LL);
+        auto cheap = make_tick(2, 108450000, 108455000);
+        auto rich  = make_tick(4, 108500000, 108505000);
+        cheap.receive_ts_ns = 1000;
+        rich.receive_ts_ns  = 2000000000; // gap 45 pt, candidate starts here
+        ml.on_tick(cheap);
+        CHECK(!ml.poll_signal().has_value());
+        ml.on_tick(rich);
+        CHECK(!ml.poll_signal().has_value());
+        rich.receive_ts_ns = 2040000000; // 40 ms persistence, not enough
+        ml.on_tick(rich);
+        CHECK(!ml.poll_signal().has_value());
+        rich.receive_ts_ns = 2050000000; // 50 ms -> confirmation fires
+        ml.on_tick(rich);
+        CHECK(ml.poll_signal().has_value());
+    }
+
     // 3c-quater. S15 OneLegHidden: fast trigger, two slow legs, release hedge.
     {
         auto state = std::make_shared<HiddenPairState>();
@@ -265,6 +288,15 @@ int main() {
         h.on_tick(make_tick(3, 108450000, 108500000));
         CHECK(!h.poll_signal().has_value());
         h.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(h.poll_signal().has_value());
+
+        // Crossed or abnormally wide FAST quotes are not a trigger.
+        h.end_pair();
+        h.on_tick(make_tick(1, 108500001, 108500000));
+        CHECK(!h.poll_signal().has_value());
+        h.on_tick(make_tick(1, 108500000, 108600000)); // 100 pt spread
+        CHECK(!h.poll_signal().has_value());
+        h.on_tick(make_tick(1, 108500000, 108500000));
         CHECK(h.poll_signal().has_value());
     }
 
@@ -775,6 +807,21 @@ int main() {
                             t0 + 1000LL * 1000000000LL));
         CHECK(risk.accepted() == 2);
         CHECK(risk.rejected() == 4);
+
+        // Pair preflight: check() never consumes the rate/spacing slot, so
+        // both accounts are checked first and only then committed.
+        RiskLimits plim = lim;
+        plim.max_orders_per_hour  = 1;
+        plim.min_order_spacing_sec = 0;
+        RiskManager pair_risk(plim);
+        const Nanos pt = t0 + 5000LL * 1000000000LL;
+        CHECK(pair_risk.check(buy(3), 0, 0.0, pt));
+        CHECK(pair_risk.check(buy(3), 0, 0.0, pt)); // still unconsumed
+        pair_risk.record_accept(pt);
+        CHECK(pair_risk.accepted() == 1);
+        CHECK(!pair_risk.check(buy(3), 0, 0.0, pt));
+        CHECK(pair_risk.rejected() == 1);
+        CHECK(pair_risk.accepted() == 1); // failed check consumed nothing
     }
 
     // 5. Execution stub: send + report round trip (Px / micro-lots).

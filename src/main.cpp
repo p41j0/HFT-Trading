@@ -87,6 +87,7 @@ struct SymbolEngine {
     bool         stopped = false;      // UI control: stop entries (exits continue)
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
+    double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
     std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
     // S16 OneLegMulti: reference providers (FAST + SIGNAL). Any one fresh
     // reference is enough; every execution venue in fresh_venues must be
@@ -177,6 +178,7 @@ struct HedgePair {
     bool prim_done = false, mir_done = false;
     bool prim_filled = false, mir_filled = false;
     std::uint64_t prim_ticket = 0, mir_ticket = 0; // R-01 position tickets
+    Px entry_gap = 0; // frozen when the ORDER_INTENT was sent, not after fills
 };
 
 class MultiVenueExecutor final : public IOrderVenue {public:
@@ -1863,6 +1865,12 @@ int main(int argc, char** argv) {
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
             e->trade_venue = venue_i;
+            if (e->multi_leg && multi_specs.count(nm) != 0) {
+                for (const auto& s : multi_specs[nm]) {
+                    if (s.venue_id == e->trade_venue)
+                        e->price_multiplier = s.price_multiplier;
+                }
+            }
             if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->fresh_venues = {hp.fast_venue, hp.primary_venue,
@@ -2457,6 +2465,11 @@ int main(int argc, char** argv) {
     std::map<std::uint32_t, hft::VenueStats> venue_stats;
     hft::load_venue_stats(cfg.venue_stats_path, venue_stats);
     std::unordered_map<std::uint64_t, std::uint32_t> order_venue_of;
+    struct CloseOrderRef {
+        SymbolEngine* eng = nullptr;
+        std::uint64_t ticket = 0;
+    };
+    std::unordered_map<std::uint64_t, CloseOrderRef> close_orders;
     std::unordered_map<std::uint64_t, std::uint32_t> ticket_venue;
     std::vector<std::uint32_t> sor_ids;
     hft::SorConfig sor_cfg;
@@ -2943,6 +2956,7 @@ int main(int argc, char** argv) {
                 eng->keeper.register_order(id, /*is_exit=*/true, o.side,
                                            o.qty, px);
                 eng->closing_tickets.push_back(ticket);
+                close_orders[id] = {eng, ticket};
                 eng->closes++;
                 metrics_snap.sym_closes[eng->slot].fetch_add(
                     1, std::memory_order_relaxed);
@@ -2986,6 +3000,7 @@ int main(int argc, char** argv) {
         eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
                                    eng->last_trade_px);
         eng->closing_tickets.push_back(ticket);
+        close_orders[id] = {eng, ticket};
         eng->closes++;
         metrics_snap.sym_closes[eng->slot].fetch_add(1, std::memory_order_relaxed);
         std::printf("REVERT sent [%s] %s pos=%llu id=%llu (%s)\n",
@@ -3013,7 +3028,10 @@ int main(int argc, char** argv) {
                  std::pair<Lots, SymbolEngine*>> expected;
         for (const auto& e : engines) {
             if (e->symbol != snap.symbol) continue;
-            if (!e->closing_tickets.empty()) return false;
+            // A complete AUDIT snapshot is broker truth. A close marker that
+            // is still unconfirmed is reconciled by emergency_flatten below
+            // (stale ticket dropped, live ticket re-closed), not by hiding the
+            // mismatch until the marker disappears.
             if (e->keeper.busy(now)) return false;
             for (const auto& op : e->open_pos)
                 expected.emplace(op.first, std::make_pair(op.second, e.get()));
@@ -3311,11 +3329,17 @@ int main(int argc, char** argv) {
                     }
                     for (const auto& e : engines) {
                         if (e->open_pos.empty()) continue;
-                        // A twoleg hedge is one position: flattening a single
-                        // leg would leave the book naked. Target = symbol.
+                        // Any paired strategy is one unit: flattening a
+                        // single leg would leave the book naked.
+                        const bool pair_scope =
+                            target != nullptr &&
+                            (target->stg_type == "twoleg" ||
+                             target->hidden_mode || target->multi_leg ||
+                             target->hidden_primary ||
+                             target->hidden_hedge);
                         const bool selected =
                             target == nullptr || e.get() == target ||
-                            (cfg.mode == "twoleg" &&
+                            (pair_scope &&
                              e->symbol == target->symbol);
                         if (!selected) continue;
                         close_all_positions(e.get(), target == nullptr
@@ -3384,6 +3408,34 @@ int main(int argc, char** argv) {
                 const auto it = order_owner_.find(rep->client_order_id);
                 if (it != order_owner_.end()) eng = it->second;
             }
+            // A broker rejection may come back with position_id=0 (async
+            // ORDER_DELETE). The close-order map still identifies the exact
+            // position, so release its in-flight marker and retry instead of
+            // leaving the ticket stuck "closing" forever.
+            if (std::strcmp(rep->status, "REJECTED") == 0 ||
+                std::strcmp(rep->status, "CANCELLED") == 0) {
+                const auto cot = close_orders.find(rep->client_order_id);
+                if (cot != close_orders.end()) {
+                    SymbolEngine* co = cot->second.eng;
+                    const std::uint64_t ticket = cot->second.ticket;
+                    if (co != nullptr) {
+                        const auto ct = std::find(
+                            co->closing_tickets.begin(),
+                            co->closing_tickets.end(), ticket);
+                        if (ct != co->closing_tickets.end())
+                            co->closing_tickets.erase(ct);
+                        co->close_retry_ns = now_ns() + 1000000000LL;
+                        std::printf(
+                            "CLOSE FAIL [%s] pos=%llu REJECTED - "
+                            "position kept\n",
+                            co->name.c_str(),
+                            static_cast<unsigned long long>(ticket));
+                        ui_audit(hft::UiAudit_Revert, co->name,
+                                 "close rejected - position kept");
+                    }
+                    close_orders.erase(cot);
+                }
+            }
             if (eng) {
                 // Store pre-update state for online learning feedback
                 const double pre_realized = eng->keeper.realized_pnl();
@@ -3391,13 +3443,17 @@ int main(int argc, char** argv) {
 
                 reaper.disarm(rep->client_order_id);
                 resting_orders.erase(rep->client_order_id);
-                if (std::strcmp(rep->status, "NEW") == 0) {
-                    // resting limit/stop acknowledged: keep the watchdog
-                    // armed so an unfilled order is probed/cancelled
+                const bool is_new =
+                    std::strcmp(rep->status, "NEW") == 0;
+                const bool is_partial =
+                    std::strcmp(rep->status, "PARTIAL_FILL") == 0;
+                if (is_new || is_partial) {
+                    // acknowledged / partially filled: keep the watchdog
+                    // armed so an unfilled order is probed or cancelled
                     reaper.arm(rep->client_order_id, now_ns(),
                                eng->symbol.c_str());
-                    resting_orders[rep->client_order_id] = true;
                 }
+                if (is_new) resting_orders[rep->client_order_id] = true;
                 const auto oref = order_ref.find(rep->client_order_id);
                 const auto oside = order_side.find(rep->client_order_id);
                 const Side osd = oside != order_side.end() ? oside->second : eng->keeper.side();
@@ -3671,13 +3727,12 @@ int main(int argc, char** argv) {
                                 // hedge locked: freeze the entry gap on BOTH
                                 // strategy instances for the combined exit
                                 int pair_kind = 0;
-                                Px  entry_gap = 0;
+                                const Px entry_gap = pit->entry_gap;
                                 if (auto* oh = dynamic_cast<
                                         OneLegHiddenStrategy*>(
                                         pit->prim_eng->strat.get())) {
                                     // S15: primary + hedge filled together;
                                     // the hedge leg is released on its timer.
-                                    entry_gap = oh->pair_entry_gap();
                                     pair_kind = 2;
                                     oh->begin_pair(entry_gap);
                                     pit->prim_eng->hidden_primary = true;
@@ -3701,7 +3756,6 @@ int main(int argc, char** argv) {
                                         pit->prim_eng->strat.get())) {
                                     // S14: the journal keeps the semantic
                                     // long leg in venue_a (pair_kind 0).
-                                    entry_gap = ml->pair_entry_gap();
                                     pair_kind = 0;
                                     if (pit->mir_eng != nullptr)
                                         ml->begin_pair_venues(
@@ -3712,7 +3766,6 @@ int main(int argc, char** argv) {
                                                TwoLegSpreadStrategy*>(
                                                pit->prim_eng->strat.get())) {
                                     pair_kind = tl->pair_kind();
-                                    entry_gap = tl->pair_entry_gap();
                                     tl->begin_pair(pair_kind, entry_gap);
                                     if (pit->mir_eng != nullptr)
                                         if (auto* tl2 = dynamic_cast<
@@ -3776,6 +3829,7 @@ int main(int argc, char** argv) {
                             // Broker kept the position (async reject or
                             // cancel): keep the ticket in the book and retry.
                             cl.erase(cit);
+                            close_orders.erase(rep->client_order_id);
                             eng->close_retry_ns = now_ns() + 1000000000LL;
                             std::printf(
                                 "CLOSE FAIL [%s] pos=%llu %s — position kept\n",
@@ -3808,6 +3862,7 @@ int main(int argc, char** argv) {
                                     it->second -= done;
                                 }
                             }
+                            close_orders.erase(rep->client_order_id);
                             const bool flat = it == op.end();
                             if (flat) {
                                 cl.erase(cit);
@@ -3858,10 +3913,12 @@ int main(int argc, char** argv) {
                                                           report_ref_px)
                                     : static_cast<double>(report_ref_px -
                                                           rep->avg_price);
+                            const double adverse_norm =
+                                adverse * eng->price_multiplier;
                             eng->entry_slip_pts =
-                                adverse > 0.0
+                                adverse_norm > 0.0
                                     ? static_cast<std::int64_t>(
-                                          std::llround(adverse / point_px))
+                                          std::llround(adverse_norm / point_px))
                                     : 0;
                             eng->entry_edge_pts =
                                 report_edge_pts > 0.0
@@ -3874,7 +3931,8 @@ int main(int argc, char** argv) {
                                             eng->keeper.side(), rep->filled_qty,
                                             rep->avg_price, now_ns());
                         if (cfg.smart_close_adjust_tpsl &&
-                            eng->stg_type != "twoleg")
+                            eng->stg_type != "twoleg" &&
+                            eng->stg_type != "hidden")
                             eng->exit_slip_pts = eng->entry_slip_pts;
                         if (cfg.broker_tp_sl_enabled &&
                             eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
@@ -4318,6 +4376,24 @@ int main(int argc, char** argv) {
                 order_ref.erase(ev.order_id);
                 order_side.erase(ev.order_id);
                 resting_orders.erase(ev.order_id);
+                const auto cot = close_orders.find(ev.order_id);
+                if (cot != close_orders.end()) {
+                    SymbolEngine* co = cot->second.eng;
+                    const std::uint64_t ticket = cot->second.ticket;
+                    if (co != nullptr) {
+                        const auto ct = std::find(co->closing_tickets.begin(),
+                                                  co->closing_tickets.end(),
+                                                  ticket);
+                        if (ct != co->closing_tickets.end())
+                            co->closing_tickets.erase(ct);
+                        co->close_retry_ns = now_ns() + 1000000000LL;
+                        std::printf(
+                            "REVERT close no-report [%s] pos=%llu\n",
+                            co->name.c_str(),
+                            static_cast<unsigned long long>(ticket));
+                    }
+                    close_orders.erase(cot);
+                }
                 // a hedge leg whose REPORT was lost must still be resolved:
                 // if its sibling filled, close the unhedged leg (orphan revert)
                 for (auto hit = hedge_pairs.begin(); hit != hedge_pairs.end();) {
@@ -4985,6 +5061,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
+                const bool pair_entry = twin != nullptr;
 
                 // Rule #2 — on a new gap event:
                 //   any leg met its MaxTP/SL  -> HOLD (combined target running)
@@ -5061,12 +5138,148 @@ int main(int argc, char** argv) {
                                 eng->name.c_str());
                     continue;
                 }
-                if (!eng->risk.validate(*sig, eng->keeper.net_lots(),
-                                        eng->keeper.realized_pnl(), now_ns())) {
+                // The mirror leg is a real entry on another account: it must
+                // pass the same account gates BEFORE the primary is sent,
+                // otherwise a rejected mirror leaves an unhedged primary.
+                Signal msig{};
+                if (pair_entry) {
+                    // A pair is one position on each of two venues. S14 may
+                    // carry N reference legs, but only the cheap/rich two
+                    // actually hold a position.
+                    const int pair_slots = 2;
+                    if (limits.max_open_positions < pair_slots) {
+                        std::printf("REJECT [%s] hedge pair needs %d open "
+                                    "slots (max_open_positions=%d)\n",
+                                    eng->name.c_str(), pair_slots,
+                                    limits.max_open_positions);
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (twin->stopped) {
+                        std::printf("REJECT [%s] twin %s is stopped\n",
+                                    eng->name.c_str(), twin->name.c_str());
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (twin->keeper.busy(now_ns())) {
+                        std::printf("SKIP  [%s] twin %s has an order in "
+                                    "flight\n", eng->name.c_str(),
+                                    twin->name.c_str());
+                        continue;
+                    }
+                    if (twin->exec_guard.blocked() ||
+                        twin->slip_guard.blocked()) {
+                        std::printf(
+                            "GUARD [%s] hedge blocked (%s)\n",
+                            twin->name.c_str(),
+                            twin->exec_guard.blocked()
+                                ? "execution control"
+                                : "slippage control");
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    msig = *sig;
+                    msig.venue_id = twin->trade_venue;
+                    msig.side = sig->side == Side::Buy ? Side::Sell
+                                                      : Side::Buy;
+                    msig.hedge_venue_id = 0;
+                    msig.reference_price =
+                        twin->last_trade_px != 0 ? twin->last_trade_px
+                                                : sig->reference_price;
+                    if (cfg.account_leverage > 0.0 &&
+                        cfg.max_margin > 0.0) {
+                        double used = 0.0;
+                        for (const auto& e2 : engines) {
+                            if (e2->open_pos.empty()) continue;
+                            const double c2 = lookup_num(
+                                cfg.raw, e2->symbol + ".contract_size",
+                                100000.0);
+                            const Lots nl = e2->keeper.net_lots() < 0
+                                                ? -e2->keeper.net_lots()
+                                                : e2->keeper.net_lots();
+                            used += hft::MarginModel::required(
+                                nl, c2, e2->keeper.avg_entry(),
+                                cfg.account_leverage);
+                        }
+                        const double c2 = lookup_num(
+                            cfg.raw, eng->symbol + ".contract_size",
+                            100000.0);
+                        const double need =
+                            used +
+                            hft::MarginModel::required(
+                                sig->qty, c2, sig->reference_price,
+                                cfg.account_leverage) +
+                            hft::MarginModel::required(
+                                msig.qty, c2, msig.reference_price,
+                                cfg.account_leverage);
+                        if (need > cfg.max_margin) {
+                            std::printf(
+                                "REJECT [%s] hedge pair margin %.2f > "
+                                "%.2f\n", eng->name.c_str(), need,
+                                cfg.max_margin);
+                            metrics_snap.risk_rejected.fetch_add(
+                                1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
+                    if (cfg.max_notional > 0.0) {
+                        const double c2 = lookup_num(
+                            cfg.raw, eng->symbol + ".contract_size",
+                            100000.0);
+                        const double mirror_notional =
+                            hft::CreditLimit::notional(
+                                msig.qty, c2, msig.reference_price);
+                        if (!hft::CreditLimit::allow(
+                                mirror_notional, cfg.max_notional)) {
+                            std::printf(
+                                "REJECT [%s] mirror notional %.2f > "
+                                "%.2f\n", twin->name.c_str(),
+                                mirror_notional, cfg.max_notional);
+                            metrics_snap.risk_rejected.fetch_add(
+                                1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
+                }
+                // Account risk gates run last, after every non-mutating
+                // preflight. A pair consumes one acceptance at EACH account
+                // only when both checks pass.
+                const Nanos risk_now = now_ns();
+                if (pair_entry) {
+                    if (!eng->risk.check(*sig, eng->keeper.net_lots(),
+                                         eng->keeper.realized_pnl(),
+                                         risk_now)) {
+                        const auto& rej = eng->risk.last_rejection();
+                        std::printf("REJECT [%s] %s\n", eng->name.c_str(),
+                                    rej ? rej->detail : "?");
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!twin->risk.check(msig, twin->keeper.net_lots(),
+                                          twin->keeper.realized_pnl(),
+                                          risk_now)) {
+                        const auto& rej = twin->risk.last_rejection();
+                        std::printf("REJECT [%s] mirror: %s\n",
+                                    twin->name.c_str(),
+                                    rej ? rej->detail : "?");
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    eng->risk.record_accept(risk_now);
+                    twin->risk.record_accept(risk_now);
+                } else if (!eng->risk.validate(
+                               *sig, eng->keeper.net_lots(),
+                               eng->keeper.realized_pnl(), risk_now)) {
                     const auto& rej = eng->risk.last_rejection();
                     std::printf("REJECT [%s] %s\n", eng->name.c_str(),
                                 rej ? rej->detail : "?");
-                    metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
+                    metrics_snap.risk_rejected.fetch_add(
+                        1, std::memory_order_relaxed);
                     continue;
                 }
                 bool sor_routed = false;
@@ -5148,7 +5361,8 @@ int main(int argc, char** argv) {
                         if (aq.engine == eng->name) algo_pending = true;
                     if (algo_pending) continue;
                 }
-                if (algo_enabled && sig->qty >= cfg.algo_min_qty_micro) {
+                if (algo_enabled && !pair_entry &&
+                    sig->qty >= cfg.algo_min_qty_micro) {
                     AlgoPending ap{};
                     ap.slices = hft::plan_algo(algo_kind, sig->qty,
                                                cfg.algo_slices,
@@ -5187,6 +5401,23 @@ int main(int argc, char** argv) {
                 }
                 if (entry_parts.empty()) entry_parts.push_back(sig->qty);
 
+                // Freeze the entry gap on the SIGNAL tick. Reading it back
+                // after the fills would pick up a newer evaluate() result.
+                Px pair_gap = 0;
+                if (eng->multi_leg) {
+                    if (auto* ml = dynamic_cast<MultiLegSpreadStrategy*>(
+                            eng->strat.get()))
+                        pair_gap = ml->pair_entry_gap();
+                } else if (eng->hidden_mode) {
+                    if (auto* oh = dynamic_cast<OneLegHiddenStrategy*>(
+                            eng->strat.get()))
+                        pair_gap = oh->pair_entry_gap();
+                } else if (eng->stg_type == "twoleg") {
+                    if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                            eng->strat.get()))
+                        pair_gap = tl->pair_entry_gap();
+                }
+
                 std::uint64_t primary_id = 0;
                 for (std::size_t pi = 0; pi < entry_parts.size(); ++pi) {
                     o.qty = entry_parts[pi];
@@ -5217,9 +5448,7 @@ int main(int argc, char** argv) {
                 // primary's broker RTT. Orphan protection lives in the report
                 // handler: one leg filled + sibling rejected = the filled leg
                 // is reverted immediately.
-                if ((eng->stg_type == "twoleg" ||
-                     eng->stg_type == "hidden") && eng->hedge_mirror &&
-                    twin != nullptr) {
+                if (pair_entry) {
                     OrderRequest m{};
                     m.venue_id = twin->trade_venue;
                     m.side = sig->side == Side::Buy ? Side::Sell : Side::Buy;
@@ -5229,8 +5458,14 @@ int main(int argc, char** argv) {
                     m.created_ns = now_ns();
                     std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
                     const auto mid = send_tracked(m, twin);
-                    hedge_pairs.push_back({primary_id, mid, eng, twin, false, false,
-                                           false, false});
+                    hedge_pairs.push_back(
+                        {primary_id, mid, eng, twin, false, false,
+                         false, false});
+                    hedge_pairs.back().entry_gap = pair_gap;
+                    // A failed mirror dispatch is already terminal, not
+                    // "pending forever": when the primary fills, the orphan
+                    // branch will close it immediately.
+                    if (mid == 0) hedge_pairs.back().mir_done = true;
                     if (mid != 0) {
                         bind_order(mid, twin);
                         order_edge[mid] = sig_edge_pts;
