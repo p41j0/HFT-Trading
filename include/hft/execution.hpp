@@ -28,6 +28,46 @@ enum class TimeInForce : std::uint8_t { IOC, FOK, Day, GTC };
 // mode it chose at OnInit; the others are sent to MT5 verbatim.
 enum class FillPolicy : std::uint8_t { Auto = 0, Fok, Ioc, Return };
 
+// S12: broker symbol contract spec, fetched from the MT5 EA on attach.
+// Volumes are exact micro-lots (0.01 lot); prices are exact Px. `fill_modes`
+// is a bitmask of the fill modes the terminal reports for this symbol.
+enum class FillModeBit : std::uint32_t {
+    Fok    = 1u << 0,
+    Ioc    = 1u << 1,
+    Return = 1u << 2,
+    Boc    = 1u << 3
+};
+
+struct SymbolSpec {
+    char          symbol[32]      = {}; // canonical engine symbol
+    std::uint32_t venue_id        = 0;  // executor venue that answered
+    int           digits          = 0;
+    Px            point           = 0;
+    Lots          min_lots        = 0;
+    Lots          max_lots        = 0;
+    Lots          lot_step        = 1;
+    int           stops_points    = 0;  // SYMBOL_TRADE_STOPS_LEVEL
+    int           freeze_points   = 0;  // SYMBOL_TRADE_FREEZE_LEVEL
+    std::uint32_t fill_modes      = 0;  // FillModeBit mask
+
+    bool valid() const noexcept {
+        return symbol[0] != '\0' && point > 0 && min_lots > 0 &&
+               max_lots >= min_lots && lot_step > 0 && lot_step <= max_lots &&
+               digits >= 0 && digits <= 12 && stops_points >= 0 &&
+               freeze_points >= 0;
+    }
+    bool supports_fill(FillPolicy p) const noexcept {
+        switch (p) {
+            case FillPolicy::Auto:   return true;
+            case FillPolicy::Fok:    return (fill_modes & (1u << 0)) != 0;
+            case FillPolicy::Ioc:    return (fill_modes & (1u << 1)) != 0;
+            case FillPolicy::Return: return (fill_modes & (1u << 2)) != 0;
+        }
+        return false;
+    }
+};
+
+
 struct OrderRequest {
     std::uint64_t client_order_id = 0;
     std::uint32_t venue_id        = 0;
@@ -79,6 +119,18 @@ public:
     // position-ticket snapshot, then take it once every line arrived.
     virtual void request_audit(const char* symbol) { (void)symbol; }
     virtual bool take_audit(TerminalSnapshot& out) { (void)out; return false; }
+    // S12: broker symbol contract specs (min/max/step, digits, point,
+    // supported fill modes, stops/freeze). Requested once on attach; ignored
+    // by venues that have no broker-side spec.
+    virtual void request_symbol_spec(const char* symbol) { (void)symbol; }
+    virtual bool take_symbol_spec(SymbolSpec& out) { (void)out; return false; }
+    // Read-only lookup used by the account fan-out to size follower copies on
+    // the follower's own broker grid (the primary cannot know that terminal).
+    virtual bool query_symbol_spec(const char* symbol, SymbolSpec& out) const {
+        (void)symbol;
+        (void)out;
+        return false;
+    }
     // S8: broker-side protective bracket (absolute SL/TP prices). 0 leaves
     // that side without a broker level. Only the MT5 EA bridge implements it;
     // other venues return false and the engine exits stay authoritative.

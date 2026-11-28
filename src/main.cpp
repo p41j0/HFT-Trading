@@ -90,6 +90,18 @@ struct SymbolEngine {
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
     hft::ExecutionPolicy exec_policy;            // S11: magic/comment/fill/ttl
+    // S12: last broker contract spec reported by this engine's MT5 EA. The
+    // spec is per terminal/account, so keep it on the engine, keyed by venue.
+    bool          spec_known          = false;
+    int           spec_digits         = 0;
+    Px            spec_point          = 0;
+    Lots          spec_min_lots       = 0;
+    Lots          spec_max_lots       = 0;
+    Lots          spec_lot_step       = 0;
+    int           spec_stops_points   = 0;
+    int           spec_freeze_points  = 0;
+    std::uint32_t spec_fill_modes     = 0;
+    bool          spec_fill_blocked   = false;
     std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
     // S16 OneLegMulti: reference providers (FAST + SIGNAL). Any one fresh
     // reference is enough; every execution venue in fresh_venues must be
@@ -200,6 +212,25 @@ class MultiVenueExecutor final : public IOrderVenue {public:
     std::uint64_t send_order(const OrderRequest& o) override {
         const auto it = by_venue_.find(o.venue_id);
         return (it != by_venue_.end() ? it->second : fallback_)->send_order(o);
+    }
+
+    void request_symbol_spec(const char* symbol) override {
+        for (IOrderVenue* m : members_)
+            if (dynamic_cast<EaOrderVenue*>(m) != nullptr)
+                m->request_symbol_spec(symbol);
+    }
+
+    bool take_symbol_spec(SymbolSpec& out) override {
+        for (IOrderVenue* m : members_)
+            if (m->take_symbol_spec(out)) return true;
+        return false;
+    }
+
+    bool query_symbol_spec(const char* symbol,
+                           SymbolSpec& out) const override {
+        for (IOrderVenue* m : members_)
+            if (m->query_symbol_spec(symbol, out)) return true;
+        return false;
     }
 
     std::optional<ExecutionReport> poll_report() override {
@@ -2388,6 +2419,13 @@ int main(int argc, char** argv) {
             venue = fanout.get();
         }
     }
+
+    // S12: ask every executor for its real contract spec, after the fan-out
+    // wrapper exists so follower EAs receive the request too. EaOrderVenue
+    // keeps it queued while the terminal is detached and re-sends on attach.
+    for (const auto& e : engines)
+        venue->request_symbol_spec(e->symbol.c_str());
+
     // S20: provider trace + Trades Discovery / Feed Speed Compare.
     std::unique_ptr<hft::TraceRecorder> trace;
     if (cfg.trace_enabled) {
@@ -3025,6 +3063,21 @@ int main(int argc, char** argv) {
         OrderRequest o = in;
         if (e != nullptr)
             hft::apply_execution_policy(e->exec_policy, o);
+        if (e != nullptr && o.position_id != 0 && e->spec_fill_blocked &&
+            o.fill_policy != hft::FillPolicy::Auto) {
+            // S12 fail-safe: never let GC/market movement be trapped because
+            // the configured ENTRY fill mode is absent on the close path.
+            o.fill_policy = hft::FillPolicy::Auto;
+            static Nanos last_spec_fill_warn = 0;
+            const Nanos warn_now = now_ns();
+            if (warn_now - last_spec_fill_warn > 2000000000LL) {
+                last_spec_fill_warn = warn_now;
+                std::printf("SPEC  [%s] close fill fallback Auto "
+                            "(exec_fill=%s unsupported)\n",
+                            e->name.c_str(),
+                            hft::fill_policy_name(e->exec_policy.fill));
+            }
+        }
         const auto id = venue->send_order(o);
         if (id != 0 && e != nullptr) {
             last_order_activity_ns = now_ns();
@@ -3424,6 +3477,58 @@ int main(int argc, char** argv) {
                                  static_cast<long long>(hb_now),
                                  static_cast<long long>(hb_now - t_start_ns));
                     std::fclose(hb);
+                }
+            }
+        }
+
+        // S12: apply broker contract specs as each EA reports them. Volume
+        // sizing below uses these exact min/max/step values; an explicitly
+        // configured S11 fill mode the terminal does not support blocks NEW
+        // entries instead of firing orders the broker must reject.
+        hft::SymbolSpec broker_spec{};
+        while (venue->take_symbol_spec(broker_spec)) {
+            if (!broker_spec.valid()) continue;
+            for (const auto& e : engines) {
+                if (e->symbol != broker_spec.symbol ||
+                    e->trade_venue != broker_spec.venue_id)
+                    continue;
+                e->spec_known         = true;
+                e->spec_digits        = broker_spec.digits;
+                e->spec_point         = broker_spec.point;
+                e->spec_min_lots      = broker_spec.min_lots;
+                e->spec_max_lots      = broker_spec.max_lots;
+                e->spec_lot_step      = broker_spec.lot_step;
+                e->spec_stops_points  = broker_spec.stops_points;
+                e->spec_freeze_points = broker_spec.freeze_points;
+                e->spec_fill_modes    = broker_spec.fill_modes;
+                e->spec_fill_blocked =
+                    e->exec_policy.fill != hft::FillPolicy::Auto &&
+                    !broker_spec.supports_fill(e->exec_policy.fill);
+                std::printf(
+                    "SPEC  [%s] digits=%d point=%s lots=%s..%s step=%s "
+                    "stops=%d freeze=%d fills=0x%x exec_fill=%s%s\n",
+                    e->name.c_str(), broker_spec.digits,
+                    px_to_string(broker_spec.point).c_str(),
+                    lots_to_string(broker_spec.min_lots).c_str(),
+                    lots_to_string(broker_spec.max_lots).c_str(),
+                    lots_to_string(broker_spec.lot_step).c_str(),
+                    broker_spec.stops_points,
+                    broker_spec.freeze_points,
+                    static_cast<unsigned>(broker_spec.fill_modes),
+                    fill_policy_name(e->exec_policy.fill),
+                    e->spec_fill_blocked ? " | entries BLOCKED" : "");
+                if (e->spec_fill_blocked) {
+                    ui_audit(hft::UiAudit_System, e->name,
+                             "S12 broker fill mode unsupported - entries blocked");
+                }
+                const Px cfg_point = static_cast<Px>(std::llround(
+                    cfg.point * static_cast<double>(PX_SCALE)));
+                if (cfg_point != broker_spec.point) {
+                    std::printf(
+                        "WARN  [%s] config point=%s broker point=%s — "
+                        "gap/SL units keep the config value\n",
+                        e->name.c_str(), px_to_string(cfg_point).c_str(),
+                        px_to_string(broker_spec.point).c_str());
                 }
             }
         }
@@ -5073,6 +5178,15 @@ int main(int argc, char** argv) {
                 vspec.min_lots        = cfg.volume_min_lots;
                 vspec.max_lots        = cfg.volume_max_lots;
                 vspec.lot_step        = cfg.volume_step_lots;
+                if (eng->spec_known) {
+                    // S12: broker truth replaces the copied config values.
+                    vspec.min_lots = static_cast<double>(eng->spec_min_lots) /
+                                     static_cast<double>(LOT_SCALE);
+                    vspec.max_lots = static_cast<double>(eng->spec_max_lots) /
+                                     static_cast<double>(LOT_SCALE);
+                    vspec.lot_step = static_cast<double>(eng->spec_lot_step) /
+                                     static_cast<double>(LOT_SCALE);
+                }
                 const Lots sized_qty = hft::size_volume(vspec);
                 if (sized_qty <= 0) {
                     std::printf("SKIP  [%s] volume sizes to 0\n",
@@ -5100,6 +5214,9 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                // S12: configured S11 fill is not offered by this terminal's
+                // symbol -> no new entries; exits still run with Auto fill.
+                if (eng->spec_fill_blocked) continue;
                 // S7: after a broker/book mismatch, keep entries off for the
                 // resume window; exits and risk management continue.
                 if (now_ns() < eng->emergency_resume_ns) continue;
@@ -5342,6 +5459,35 @@ int main(int argc, char** argv) {
                     if (twin->stopped) {
                         std::printf("REJECT [%s] twin %s is stopped\n",
                                     eng->name.c_str(), twin->name.c_str());
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (twin->spec_fill_blocked) {
+                        std::printf("REJECT [%s] twin %s fill mode "
+                                    "unsupported by broker\n",
+                                    eng->name.c_str(), twin->name.c_str());
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    // S12: both legs must be legal on the twin's real broker
+                    // grid. Reject rather than silently growing the hedge
+                    // above the sized/config risk.
+                    if (twin->spec_known &&
+                        (sig->qty < twin->spec_min_lots ||
+                         sig->qty > twin->spec_max_lots ||
+                         (twin->spec_lot_step > 0 &&
+                          sig->qty % twin->spec_lot_step != 0))) {
+                        std::printf(
+                            "REJECT [%s] hedge qty=%s outside twin %s "
+                            "broker grid %s..%s step=%s\n",
+                            eng->name.c_str(),
+                            lots_to_string(sig->qty).c_str(),
+                            twin->name.c_str(),
+                            lots_to_string(twin->spec_min_lots).c_str(),
+                            lots_to_string(twin->spec_max_lots).c_str(),
+                            lots_to_string(twin->spec_lot_step).c_str());
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
                         continue;

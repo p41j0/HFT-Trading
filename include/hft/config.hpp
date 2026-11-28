@@ -247,9 +247,11 @@ struct AppConfig {
     // sizes equity/divider; both 0 keeps the fixed lot. `account_equity` is
     // the reference balance at startup (engine equity adds session P&L).
     // volume_min/max/step map the WP7 MinVolume/MaxVolume/VolumeStep and
-    // MinLot/LotStep names; broker values must be entered in the config
-    // (the EA bridge does not expose symbol specs). ntrades = parallel
-    // child orders per signal (single-leg entries; a hedge pair stays 1).
+    // MinLot/LotStep names. They are the FALLBACK: on attach the MT5 EA
+    // reports its real SYMBOL_VOLUME_MIN/MAX/STEP (S12 SPEC) and the engine
+    // uses those values for sizing and order validation instead. ntrades =
+    // parallel child orders per signal (single-leg entries; a hedge pair
+    // stays 1).
     double        volume_risk_pct      = 0.0;
     double        volume_equity_divider = 0.0;
     double        account_equity       = 0.0;

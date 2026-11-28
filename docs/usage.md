@@ -136,6 +136,20 @@ pending order berlawanan arah membuka posisi baru di akun hedging, bukan close.
 Compile ulang EA sekali agar parser POLICY aktif. `--check-config` mencetak
 baris `exec <SYM>` efektif (tanpa password).
 
+Broker symbol spec (S12, MT5 EA): setelah tiap EA attach, engine mengirim
+`SPEC|<symbol>`. EA menjawab
+`SPEC|<symbol>|<digits>|<point>|<min_lots>|<max_lots>|<lot_step>|<stops>|<freeze>|<fok,ioc,return,boc|->`
+(stops/freeze dalam points) atau `SPECERR|<symbol>|<alasan>`. Engine mencetak
+`SPEC  [<engine>] ...` dan memakai min/max/step terminal untuk sizing S12;
+setiap lot ORDER juga divalidasi terhadap grid itu oleh executor. Bila
+`exec_fill` eksplisit tidak ada di mask broker, entry baru diblokir (exit
+tetap jalan dengan fallback Auto agar risiko tidak terjebak). Bila `point`
+broker berbeda dari config, engine hanya memberi `WARN` dan gap/SL tetap
+memakai `point` config yang sudah di-review. Follower fan-out juga ditanya dan
+lot mirror-nya dibulatkan ke grid follower masing-masing. EA lama yang tidak
+menjawab `SPEC` tetap memakai nilai `volume_*` di config. Compile ulang EA sekali
+(bersamaan dengan dukungan POLICY S11).
+
 PairSpec TwoLeg (S13): `pair_confirm_ms` (0..600000, default `0`) menunda entry
 sampai kaki murah yang **sama** bertahan di atas `min_gap_points` selama waktu
 itu. Rotasi ke leg murah lainnya atau hilangnya gap me-reset timer; timer
@@ -205,7 +219,10 @@ memakai lot tetap; jangan mengisi keduanya sekaligus. `account_equity` adalah
 saldo acuan saat start (engine menambahkan P&L sesi berjalan ke equity), wajib
 > 0 bila memakai risk%/divider. Hasil selalu dibulatkan **turun** ke
 `volume_step_lots` (alias `lot_step`) lalu dijepit oleh `volume_min_lots` /
-`volume_max_lots` (alias `min_lot` / `max_volume`). `ntrades` (1..20) memecah
+`volume_max_lots` (alias `min_lot` / `max_volume`). Nilai `volume_*` ini adalah
+fallback: setelah EA menjawab `SPEC`, sizing dan validasi ORDER memakai grid
+terminal yang sebenarnya (lihat paragraf Broker symbol spec S12).
+`ntrades` (1..20) memecah
 satu entry single-leg menjadi N order paralel pada grid lot yang sama dengan
 jumlah tepat; entry TwoLeg tetap satu pair per sinyal (stacking lewat
 `max_open_positions`), dan slice TWAP/VWAP atau rute SOR tidak dipecah lagi.

@@ -13,6 +13,7 @@
 // follower too, and any follower ticket the fan-out does not own is logged
 // loudly for manual flattening (R-02: followers are never auto-adopted).
 #include "execution.hpp"
+#include "volume.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,14 @@ public:
                           Px sl_px, Px tp_px) override;
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
+    // S12: the primary owns sizing; followers still receive SPEC requests so
+    // their own EaOrderVenue can validate the multiplied child lots. Their
+    // spec events are drained (not returned) to keep queue memory bounded.
+    void request_symbol_spec(const char* symbol) override;
+    bool take_symbol_spec(SymbolSpec& out) override;
+    bool query_symbol_spec(const char* symbol, SymbolSpec& out) const override {
+        return primary_->query_symbol_spec(symbol, out);
+    }
 
     std::uint64_t skipped_followers() const noexcept { return skipped_; }
     std::uint64_t follower_orphans() const noexcept { return follower_orphans_; }
@@ -97,6 +106,32 @@ inline std::uint64_t AccountFanout::send_order(const OrderRequest& req) {
         const double scaled = static_cast<double>(req.qty) * followers_[i].multiplier;
         Lots lots = static_cast<Lots>(scaled < 1.0 ? 1.0 : scaled + 0.5);
         if (lots < 1) lots = 1;
+        // S12: the follower terminal may have a coarser lot grid than the
+        // primary. Size the mirror to the follower's real spec instead of
+        // sending smoke the follower EA would reject.
+        SymbolSpec fs{};
+        if (followers_[i].venue->query_symbol_spec(req.symbol, fs) &&
+            fs.valid()) {
+            hft::VolumeSpec vspec{};
+            vspec.fixed_lots = static_cast<double>(lots) /
+                               static_cast<double>(LOT_SCALE);
+            vspec.min_lots = static_cast<double>(fs.min_lots) /
+                             static_cast<double>(LOT_SCALE);
+            vspec.max_lots = static_cast<double>(fs.max_lots) /
+                             static_cast<double>(LOT_SCALE);
+            vspec.lot_step = static_cast<double>(fs.lot_step) /
+                             static_cast<double>(LOT_SCALE);
+            const Lots rounded = volume_from_lots(vspec.fixed_lots, vspec);
+            if (rounded != lots) {
+                std::printf("FANOUT follower %zu %s lots=%s -> %s "
+                            "(broker grid %.2f/%.2f/%.2f)\n",
+                            i + 1, req.symbol,
+                            lots_to_string(lots).c_str(),
+                            lots_to_string(rounded).c_str(),
+                            vspec.min_lots, vspec.max_lots, vspec.lot_step);
+                lots = rounded;
+            }
+        }
         c.qty = lots;
         c.position_id = 0;
         const auto fid = followers_[i].venue->send_order(c);
@@ -173,6 +208,20 @@ inline void AccountFanout::request_audit(const char* symbol) {
     // an unmanageable leftover position is reported instead of silently lost.
     for (auto& f : followers_)
         f.venue->request_audit(symbol);
+}
+
+inline void AccountFanout::request_symbol_spec(const char* symbol) {
+    primary_->request_symbol_spec(symbol);
+    for (auto& f : followers_)
+        f.venue->request_symbol_spec(symbol);
+}
+
+inline bool AccountFanout::take_symbol_spec(SymbolSpec& out) {
+    for (auto& f : followers_) {
+        SymbolSpec ignored{};
+        while (f.venue->take_symbol_spec(ignored)) {}
+    }
+    return primary_->take_symbol_spec(out);
 }
 
 inline bool AccountFanout::take_audit(TerminalSnapshot& out) {

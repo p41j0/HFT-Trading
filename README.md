@@ -272,6 +272,20 @@ optional `EA_AUTH_TOKEN`).
   accepts `expert|auto|any` (MT5 always reports Expert);
   `exec_ignore_wrong_side` must be 0 (entries are only sent when flat).
   Recompile the EA once to pick up POLICY parsing.
+- S12 broker symbol specs (MT5 EA, additive): after each EA attach the engine
+  sends `SPEC|<symbol>`; the EA answers
+  `SPEC|sym|digits|point|min_lots|max_lots|lot_step|stops|freeze|fills`
+  (`fills` = `fok,ioc,return,boc` subset or `-`; stops/freeze in points) or
+  `SPECERR|sym|reason`. The engine logs the reply and replaces the copied
+  `volume_min_lots`/`volume_max_lots`/`volume_step_lots` with the terminal's
+  real grid for S12 sizing; every ORDER lot is also checked against that grid
+  by the executor. If `exec_fill` names a mode absent from `fills`, NEW entries
+  are blocked while closes fall back to Auto so risk cannot be trapped. A
+  broker point different from config is reported as a warning (gap/SL units
+  stay on the reviewed config). Follower accounts in the fan-out are asked too
+  and their mirrored lots are rounded to the follower's own reported grid. An
+  older EA that never answers keeps the config fallback. Recompile the EA once
+  (same build as S11).
 - Protective guards (own-trades mode, latch until engine restart):
   `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
   `exec_guard_max_consecutive` pause new entries on slow fills;

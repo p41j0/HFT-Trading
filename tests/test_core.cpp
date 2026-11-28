@@ -2178,6 +2178,55 @@ int main() {
         CHECK(!parse_ea_report("REPORT|1|FILLED|0.011|1|1", bad)); // sub-micro lot
     }
 
+    // 36a. S12 broker symbol spec: exact looks, fill-mode mask, fail closed.
+    {
+        SymbolSpec sp{};
+        CHECK(parse_ea_symbol_spec(
+            "SPEC|XAUUSDs|2|0.01000000|0.01000000|100.00000000|0.01000000"
+            "|0|0|fok,ioc,return", sp));
+        CHECK(std::strcmp(sp.symbol, "XAUUSDs") == 0);
+        CHECK(sp.digits == 2);
+        CHECK(sp.point == 1000000);       // 0.01000000 exact
+        CHECK(sp.min_lots == 1);         // 0.01 lot
+        CHECK(sp.max_lots == 10000);     // 100.00 lot
+        CHECK(sp.lot_step == 1);         // 0.01 lot
+        CHECK(sp.stops_points == 0);
+        CHECK(sp.freeze_points == 0);
+        CHECK(sp.fill_modes == 7);       // fok | ioc | return
+        CHECK(sp.valid());
+        CHECK(sp.supports_fill(FillPolicy::Fok));
+        CHECK(sp.supports_fill(FillPolicy::Ioc));
+        CHECK(sp.supports_fill(FillPolicy::Return));
+        CHECK(sp.supports_fill(FillPolicy::Auto));
+
+        // A symbol with no broker fill flags + non-zero distance levels.
+        SymbolSpec nur{};
+        CHECK(parse_ea_symbol_spec(
+            "SPEC|EURUSD|5|0.00001000|0.01|100.00|0.01|10|5|-", nur));
+        CHECK(nur.point == 1000);
+        CHECK(nur.stops_points == 10);
+        CHECK(nur.freeze_points == 5);
+        CHECK(nur.fill_modes == 0);
+        CHECK(!nur.supports_fill(FillPolicy::Fok));
+        CHECK(nur.supports_fill(FillPolicy::Auto));
+
+        // A zero min/point or a broken grid must never be accepted.
+        auto bad_spec = [](const char* line) {
+            SymbolSpec out{};
+            return !parse_ea_symbol_spec(line, out);
+        };
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00001000|0.01|100.00|0.01|10|5"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00000000|0.01|100.00|0.01|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|13|0.00010000|0.01|100.00|0.01|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|0.00|100.00|0.01|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|2.00|1.00|0.01|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|0.01|100.00|0.00|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|0.01|0.01|1.00|10|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|0.01|1.00|0.01|-1|5|-"));
+        CHECK(bad_spec("SPEC|EURUSD|5|0.00010000|0.01|1.00|0.01|10|5|banana"));
+        CHECK(bad_spec("SPEC|EUR USD|5|0.00010000|0.01|1.00|0.01|10|5|-"));
+    }
+
     // 36b. S11 execution policy: config load, exact wire suffix, fail closed.
     {
         OrderRequest o{};

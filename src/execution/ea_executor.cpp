@@ -265,6 +265,112 @@ bool ea_auth_matches(const std::string& expected, const std::string& line) {
     return diff == 0;
 }
 
+namespace {
+
+bool decimal_text(const std::string& s, std::size_t max_len) {
+    if (s.empty() || s.size() > max_len) return false;
+    bool digit = false;
+    bool dot   = false;
+    for (const char c : s) {
+        if (c >= '0' && c <= '9') {
+            digit = true;
+        } else if (c == '.' && !dot) {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    return digit;
+}
+
+bool eq_ci(const std::string& a, const char* b) {
+    std::size_t i = 0;
+    for (; i < a.size() && b[i] != '\0'; ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return i == a.size() && b[i] == '\0';
+}
+
+bool parse_fill_modes(const std::string& text, std::uint32_t& mask) {
+    mask = 0;
+    if (text.empty()) return false;
+    if (text == "-" || eq_ci(text, "none")) return true;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t comma = text.find(',', start);
+        const std::string token =
+            text.substr(start, comma == std::string::npos
+                                   ? std::string::npos
+                                   : comma - start);
+        if (eq_ci(token, "fok")) {
+            mask |= static_cast<std::uint32_t>(FillModeBit::Fok);
+        } else if (eq_ci(token, "ioc")) {
+            mask |= static_cast<std::uint32_t>(FillModeBit::Ioc);
+        } else if (eq_ci(token, "return")) {
+            mask |= static_cast<std::uint32_t>(FillModeBit::Return);
+        } else if (eq_ci(token, "boc")) {
+            mask |= static_cast<std::uint32_t>(FillModeBit::Boc);
+        } else {
+            return false;
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return mask != 0;
+}
+
+} // namespace
+
+// SPEC|<symbol>|<digits>|<point>|<min_lots>|<max_lots>|<lot_step>|<stops_points>
+//      |<freeze_points>|<fok,ioc,return,boc|->
+bool parse_ea_symbol_spec(const std::string& line, SymbolSpec& out) {
+    out = SymbolSpec{};
+    if (line.rfind("SPEC|", 0) != 0) return false;
+    const auto f = split_bar(line);
+    if (f.size() != 10) return false;
+    if (f[1].empty() || f[1].size() >= sizeof(out.symbol)) return false;
+    for (const char c : f[1]) {
+        if (static_cast<unsigned char>(c) < 0x21 ||
+            static_cast<unsigned char>(c) > 0x7e)
+            return false;
+    }
+    if (!all_digits(f[2]) || f[2].size() > 2) return false;
+    if (!decimal_text(f[3], 20)) return false;
+    if (!decimal_text(f[4], 12) || !decimal_text(f[5], 12) ||
+        !decimal_text(f[6], 12))
+        return false;
+    if (!all_digits(f[7]) || f[7].size() > 9 ||
+        !all_digits(f[8]) || f[8].size() > 9)
+        return false;
+
+    const int digits = std::atoi(f[2].c_str());
+    const Px  point  = parse_px(f[3]);
+    Lots mn = 0, mx = 0, st = 0;
+    if (!parse_lots(f[4], mn) || !parse_lots(f[5], mx) ||
+        !parse_lots(f[6], st))
+        return false;
+    std::uint32_t modes = 0;
+    if (!parse_fill_modes(f[9], modes)) return false;
+    if (digits < 0 || digits > 12 || point <= 0 || mn <= 0 || mx < mn ||
+        st <= 0 || st > mx)
+        return false;
+
+    std::strncpy(out.symbol, f[1].c_str(), sizeof(out.symbol) - 1);
+    out.digits        = digits;
+    out.point         = point;
+    out.min_lots      = mn;
+    out.max_lots      = mx;
+    out.lot_step      = st;
+    out.stops_points  = std::atoi(f[7].c_str());
+    out.freeze_points = std::atoi(f[8].c_str());
+    out.fill_modes    = modes;
+    return true;
+}
+
 // --- venue ------------------------------------------------------------------
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
@@ -363,6 +469,42 @@ bool EaOrderVenue::take_audit(TerminalSnapshot& out) {
     return true;
 }
 
+void EaOrderVenue::flush_spec_requests() {
+    if (client_fd_ < 0) return;
+    for (auto& [canonical, pending] : want_spec_) {
+        if (!pending) continue;
+        const std::string wire = audit_wire_symbol(canonical);
+        send_line("SPEC|" + wire + "\n");
+        if (client_fd_ < 0) return; // peer gone: accept_client re-arms next time
+        pending = false;
+    }
+}
+
+void EaOrderVenue::request_symbol_spec(const char* symbol) {
+    if (symbol == nullptr || symbol[0] == '\0') return;
+    const std::string canonical(symbol);
+    want_spec_[canonical]   = true;
+    broker_specs_.erase(canonical);
+    flush_spec_requests();
+}
+
+bool EaOrderVenue::take_symbol_spec(SymbolSpec& out) {
+    if (spec_events_.empty()) return false;
+    out = std::move(spec_events_.front());
+    spec_events_.pop_front();
+    if (venue_id_ != 0) out.venue_id = venue_id_;
+    return true;
+}
+
+bool EaOrderVenue::query_symbol_spec(const char* symbol,
+                                     SymbolSpec& out) const {
+    if (symbol == nullptr || symbol[0] == '\0') return false;
+    const auto it = broker_specs_.find(std::string(symbol));
+    if (it == broker_specs_.end() || !it->second.valid()) return false;
+    out = it->second;
+    return true;
+}
+
 bool EaOrderVenue::cancel_order(std::uint64_t id) {
     if (client_fd_ < 0) return false;
     send_line("CANCEL|" + std::to_string(id) + "\n");
@@ -415,6 +557,14 @@ void EaOrderVenue::accept_client() {
         need_flush_ = true;
         acc_.clear(); // never let a previous EA's partial line prefix this one
         sent_ns_.clear(); // ids from the previous EA session will never report
+        spec_events_.clear(); // specs belong to the previous terminal build
+        broker_specs_.clear();
+        // A new client may be a different terminal/account: re-ask every
+        // symbol the engine cares about after it is attached.
+        for (auto& [canonical, pending] : want_spec_) {
+            (void)canonical;
+            pending = true;
+        }
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -429,6 +579,14 @@ void EaOrderVenue::accept_client() {
         need_flush_ = true;
         acc_.clear(); // never let a previous EA's partial line prefix this one
         sent_ns_.clear(); // ids from the previous EA session will never report
+        spec_events_.clear(); // specs belong to the previous terminal build
+        broker_specs_.clear();
+        // A new client may be a different terminal/account: re-ask every
+        // symbol the engine cares about after it is attached.
+        for (auto& [canonical, pending] : want_spec_) {
+            (void)canonical;
+            pending = true;
+        }
         std::printf("ea executor :%u: EA client connected\n",
                     static_cast<unsigned>(port_));
     }
@@ -447,6 +605,45 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
         reports_.push_back(std::move(rej));
         ++dropped_;
         return id;
+    }
+    // S12: once the EA has reported the broker contract spec, validate every
+    // order against the real min/max/step before it hits the wire. Entries
+    // also fail closed when the configured fill mode is not supported; a
+    // close keeps whatever policy main selected (send_tracked falls back to
+    // Auto for unsupported closes so risk can never be trapped by fill).
+    char sym[sizeof(req.symbol)]{};
+    std::strncpy(sym, req.symbol, sizeof(sym) - 1);
+    const auto spec_it = broker_specs_.find(sym);
+    if (spec_it != broker_specs_.end() && spec_it->second.valid()) {
+        const SymbolSpec& sp = spec_it->second;
+        const char* why = nullptr;
+        if (req.qty <= 0 || req.qty < sp.min_lots)
+            why = "volume below broker min";
+        else if (req.qty > sp.max_lots)
+            why = "volume above broker max";
+        else if (sp.lot_step > 0 && req.qty % sp.lot_step != 0)
+            why = "volume off broker lot step";
+        else if (req.position_id == 0 && req.policy_set &&
+                 req.fill_policy != FillPolicy::Auto &&
+                 !sp.supports_fill(req.fill_policy))
+            why = "fill mode unsupported by broker symbol";
+        if (why != nullptr) {
+            std::printf("ea executor :%u: SPEC reject %s %s lots=%s "
+                        "min=%s max=%s step=%s\n",
+                        static_cast<unsigned>(port_), sym, why,
+                        lots_to_string(req.qty).c_str(),
+                        lots_to_string(sp.min_lots).c_str(),
+                        lots_to_string(sp.max_lots).c_str(),
+                        lots_to_string(sp.lot_step).c_str());
+            ExecutionReport rej{};
+            rej.client_order_id = id;
+            std::strncpy(rej.status, "REJECTED", sizeof(rej.status) - 1);
+            rej.avg_price = req.limit_price;
+            rej.done_ns   = now_ns();
+            reports_.push_back(std::move(rej));
+            ++dropped_;
+            return id;
+        }
     }
     if (client_fd_ < 0) {
         // No EA attached: reject immediately so the keeper clears pending.
@@ -489,6 +686,7 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
             if (kv.second) send_line("AUDIT|" + kv.first + "\n");
         need_flush_ = false;
     }
+    flush_spec_requests();
 
     // R-14: token bucket on REPORT delivery. AUDIT/POS traffic is tiny and
     // stays in acc_ until the next window; reports are never dropped.
@@ -594,6 +792,44 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 TerminalTicket t{};
                 std::string sym;
                 if (parse_ea_position(line, t, sym)) partial_[sym].tickets.push_back(t);
+                continue;
+            }
+            if (line.rfind("SPEC|", 0) == 0) {
+                SymbolSpec spec{};
+                if (parse_ea_symbol_spec(line, spec)) {
+                    const std::string wire(spec.symbol);
+                    const std::string canonical = audit_canonical_symbol(wire);
+                    if (canonical.size() >= sizeof(spec.symbol)) {
+                        std::printf("ea spec :%u malformed canonical symbol\n",
+                                    static_cast<unsigned>(port_));
+                        continue;
+                    }
+                    std::strncpy(spec.symbol, canonical.c_str(),
+                                 sizeof(spec.symbol) - 1);
+                    spec.symbol[sizeof(spec.symbol) - 1] = '\0';
+                    spec.venue_id = venue_id_;
+                    std::printf(
+                        "ea spec :%u %s digits=%d point=%s min=%s max=%s "
+                        "step=%s stops=%d freeze=%d fills=0x%x\n",
+                        static_cast<unsigned>(port_), spec.symbol,
+                        spec.digits, px_to_string(spec.point).c_str(),
+                        lots_to_string(spec.min_lots).c_str(),
+                        lots_to_string(spec.max_lots).c_str(),
+                        lots_to_string(spec.lot_step).c_str(),
+                        spec.stops_points, spec.freeze_points,
+                        static_cast<unsigned>(spec.fill_modes));
+                    broker_specs_[canonical] = spec;
+                    if (spec_events_.size() >= 64) spec_events_.pop_front();
+                    spec_events_.push_back(spec);
+                } else {
+                    std::printf("ea spec :%u malformed line\n",
+                                static_cast<unsigned>(port_));
+                }
+                continue;
+            }
+            if (line.rfind("SPECERR|", 0) == 0) {
+                std::printf("ea spec :%u error %s\n",
+                            static_cast<unsigned>(port_), line.c_str() + 8);
                 continue;
             }
             ExecutionReport rep;

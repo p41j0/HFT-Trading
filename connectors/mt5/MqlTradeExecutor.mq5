@@ -28,6 +28,12 @@
 //|  "Algorithmic trading", keep hft_mvp running with                |
 //|  order_venue "ea" (ea_port must match InpPort).                  |
 //+------------------------------------------------------------------+
+// S12 broker contract spec: the engine asks SPEC|<symbol> after attach and
+// the EA answers SPEC|<symbol>|<digits>|<point>|<min_lots>|<max_lots>|
+// <lot_step>|<stops_points>|<freeze_points>|<fok,ioc,return,boc|->. On an
+// unknown symbol it answers SPECERR|<symbol>|<reason> instead. The engine
+// validates order lots and the S11 fill mode against this real terminal
+// spec; the values in config are only a fallback until the EA replies.
 #property copyright "HFT Platform MVP"
 #property version   "1.00"
 #property strict
@@ -136,6 +142,57 @@ void SendAudit(string sym)
    if(len > 0 && bytes[len - 1] == 0) len--;
    SocketSend(g_socket, bytes, len);
    g_auditLastCount = count;
+  }
+
+void SendFrame(string frame)
+  {
+   if(g_socket == INVALID_HANDLE) return;
+   uchar bytes[];
+   int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
+   if(len > 0 && bytes[len - 1] == 0) len--;
+   if(len > 0) SocketSend(g_socket, bytes, len);
+  }
+
+//-------------------------------------------------------------------
+// S12 broker contract spec: the engine validates/derives order lots and
+// S11 fill modes against the terminal's real symbol instead of a copied
+// config. Sent on request only (engine asks after each EA attach).
+//   SPEC|symbol|digits|point|min_lots|max_lots|lot_step|stops|freeze|fills
+//-------------------------------------------------------------------
+void SendSymbolSpec(string sym)
+  {
+   if(!SymbolSelect(sym, true))
+     {
+      SendFrame("SPECERR|" + sym + "|symbol not found" + CharToString(10));
+      return;
+     }
+   long   digits = SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double point  = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double vmin   = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double vmax   = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double vstep  = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+   long   stops  = SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+   long   freez  = SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+   long   fill   = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
+
+   string modes = "";
+   if((fill & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)    modes += "fok,";
+   if((fill & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)    modes += "ioc,";
+   if((fill & SYMBOL_FILLING_RETURN) == SYMBOL_FILLING_RETURN) modes += "return,";
+   if((fill & SYMBOL_FILLING_BOC) == SYMBOL_FILLING_BOC)    modes += "boc,";
+   if(modes == "") modes = "-";
+   else modes = StringSubstr(modes, 0, StringLen(modes) - 1);
+
+   string frame = StringFormat(
+      "SPEC|%s|%d|%s|%.2f|%.2f|%.2f|%d|%d|%s",
+      sym, (int)digits, DoubleToString(point, 8), vmin, vmax, vstep,
+      (int)stops, (int)freez, modes) + CharToString(10);
+   SendFrame(frame);
+   PrintFormat("EA executor: SPEC %s digits=%d point=%s lots=%s/%s/%s "
+               "stops=%d freeze=%d fills=%s",
+               sym, (int)digits, DoubleToString(point, 8),
+               DoubleToString(vmin, 2), DoubleToString(vmax, 2),
+               DoubleToString(vstep, 2), (int)stops, (int)freez, modes);
   }
 
 void ProcessSocket()
@@ -283,6 +340,7 @@ void HandleCommand(string line)
    string parts[];
    int n = StringSplit(line, '|', parts);
    if(n >= 2 && parts[0] == "AUDIT") { SendAudit(parts[1]); return; }
+   if(n >= 2 && parts[0] == "SPEC")  { SendSymbolSpec(parts[1]); return; }
    if(n >= 2 && parts[0] == "CANCEL")
      { HandleCancel((ulong)StringToInteger(parts[1])); return; }
    if(n < 6 || parts[0] != "ORDER")

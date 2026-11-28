@@ -49,6 +49,11 @@ bool parse_ea_position(const std::string& line, TerminalTicket& out,
 bool parse_ea_audit_end(const std::string& line, TerminalSnapshot& out);
 bool ea_auth_matches(const std::string& expected, const std::string& line);
 
+// S12 broker contract spec reply:
+//   SPEC|<symbol>|<digits>|<point>|<min_lots>|<max_lots>|<lot_step>
+//        |<stops_points>|<freeze_points>|<fok,ioc,return,boc|->
+bool parse_ea_symbol_spec(const std::string& line, SymbolSpec& out);
+
 // IOrderVenue over a listener that accepts one MQL5 EA client.
 class EaOrderVenue final : public IOrderVenue {
 public:
@@ -70,6 +75,11 @@ public:
     // EA attach; poll_report() parses POS/AUDITEND lines into snapshots_.
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
+    // S12: ask the EA for min/max/step, digits/point, fill modes and stops/
+    // freeze levels. Remembered while disconnected and re-sent on attach.
+    void request_symbol_spec(const char* symbol) override;
+    bool take_symbol_spec(SymbolSpec& out) override;
+    bool query_symbol_spec(const char* symbol, SymbolSpec& out) const override;
     bool cancel_order(std::uint64_t id) override;
     bool protect_position(std::uint32_t venue_id, std::uint64_t ticket,
                           Px sl_px, Px tp_px) override;
@@ -101,6 +111,7 @@ public:
 private:
     void accept_client();
     void send_line(const std::string& line);
+    void flush_spec_requests();
     std::string audit_wire_symbol(const std::string& canonical) const;
     std::string audit_canonical_symbol(const std::string& wire) const;
 
@@ -116,6 +127,11 @@ private:
     std::map<std::string, TerminalSnapshot> snapshots_; // symbol -> snapshot
     std::map<std::string, TerminalSnapshot> partial_;   // building snapshots
     std::map<std::string, bool>             want_;       // pending AUDIT requests
+    // S12: canonical symbol -> latest broker spec / request pending, plus
+    // parsed SPEC events awaiting the engine's take_symbol_spec().
+    std::map<std::string, SymbolSpec>      broker_specs_;
+    std::map<std::string, bool>             want_spec_;
+    std::deque<SymbolSpec>                  spec_events_;
     std::map<std::string, std::string>      canonical_to_wire_;
     std::map<std::string, std::string>      wire_to_canonical_;
     std::uint32_t   venue_id_ = 0;
