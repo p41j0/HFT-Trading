@@ -1,5 +1,7 @@
 #include "hft/ea_executor.hpp"
 
+#include "hft/execution_policy.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -83,6 +85,26 @@ std::string build_ea_command(const OrderRequest& req, std::uint64_t id) {
     cmd += lots_to_string(req.qty);
     cmd += '|';
     cmd += std::to_string(req.position_id);
+    // S11: optional execution policy. Appending it only when configured keeps
+    // the legacy 6/8-field wire valid for an older EA binary.
+    const bool policy =
+        req.policy_set &&
+        (req.magic != 0 || req.comment[0] != '\0' ||
+         req.fill_policy != FillPolicy::Auto ||
+         req.deviation_points != 0 ||
+         (req.type != OrderType::Market && req.pending_ttl_ms != 0));
+    if (policy) {
+        cmd += "|POLICY|";
+        cmd += std::to_string(req.magic);
+        cmd += '|';
+        cmd += req.comment[0] != '\0' ? req.comment : "-";
+        cmd += '|';
+        cmd += fill_policy_name(req.fill_policy);
+        cmd += '|';
+        cmd += std::to_string(req.deviation_points);
+        cmd += '|';
+        cmd += std::to_string(req.pending_ttl_ms);
+    }
     if (req.type != OrderType::Market) {
         const char* ty = "LIMIT";
         if (req.type == OrderType::Stop) ty = "STOP";

@@ -7,6 +7,7 @@
 #include "hft/config.hpp"
 #include "hft/ea_executor.hpp"
 #include "hft/execution.hpp"
+#include "hft/execution_policy.hpp"
 #include "hft/metrics.hpp"
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
@@ -2175,6 +2176,106 @@ int main() {
         CHECK(!parse_ea_report("REPORT|x|FILLED|0.01|1|1", bad));
         CHECK(!parse_ea_report("REPORT|1|NOPE|0.01|1|1", bad));
         CHECK(!parse_ea_report("REPORT|1|FILLED|0.011|1|1", bad)); // sub-micro lot
+    }
+
+    // 36b. S11 execution policy: config load, exact wire suffix, fail closed.
+    {
+        OrderRequest o{};
+        std::strncpy(o.symbol, "EURUSD", sizeof(o.symbol) - 1);
+        o.side = Side::Sell;
+        o.qty = 1;
+        o.limit_price = 108455000;
+        o.type = OrderType::Market;
+        o.position_id = 123456;
+
+        ExecutionPolicy policy{};
+        policy.enabled = true;
+        policy.magic = 42;
+        policy.comment = "HFT";
+        policy.fill = FillPolicy::Fok;
+        policy.deviation_points = 5;
+        policy.pending_ttl_ms = 2500;
+        apply_execution_policy(policy, o);
+        CHECK(o.policy_set);
+        CHECK(o.magic == 42);
+        CHECK(std::strcmp(o.comment, "HFT") == 0);
+        CHECK(o.fill_policy == FillPolicy::Fok);
+        CHECK(o.deviation_points == 5);
+        CHECK(o.pending_ttl_ms == 0); // market never carries TTL
+        const auto pcmd = build_ea_command(o, 8);
+        CHECK(pcmd.find("|POLICY|42|HFT|fok|5|0") != std::string::npos);
+
+        o.type = OrderType::Limit;
+        policy.pending_ttl_ms = 2500;
+        apply_execution_policy(policy, o);
+        CHECK(o.pending_ttl_ms == 2500);
+        const auto lcmd = build_ea_command(o, 9);
+        CHECK(lcmd.find("|POLICY|42|HFT|fok|5|2500|LIMIT|1.08455") !=
+              std::string::npos);
+
+        const std::string raw =
+            "{\"exec_magic\":77,\"exec_comment\":\"s11\","
+            "\"exec_fill\":\"ioc\",\"exec_deviation_points\":3,"
+            "\"exec_pending_ttl_ms\":2500,\"exec_open_type\":\"limit\","
+            "\"exec_open_offset_points\":4}";
+        ExecutionPolicy loaded{};
+        std::string err;
+        CHECK(load_execution_policy(raw, std::string(), ExecutionPolicy{},
+                                    loaded, &err));
+        CHECK(loaded.enabled);
+        CHECK(loaded.magic == 77);
+        CHECK(loaded.comment == "s11");
+        CHECK(loaded.fill == FillPolicy::Ioc);
+        CHECK(loaded.deviation_points == 3);
+        CHECK(loaded.pending_ttl_ms == 2500);
+        CHECK(loaded.open_type == "limit");
+        CHECK(loaded.open_offset_points == 4.0);
+
+        const std::string per_symbol =
+            "{\"exec_magic\":77,\"XAUUSDs.exec_magic\":9}";
+        ExecutionPolicy global{};
+        CHECK(load_execution_policy(per_symbol, std::string(),
+                                     ExecutionPolicy{}, global, &err));
+        ExecutionPolicy symbol = global;
+        CHECK(load_execution_policy(per_symbol, "XAUUSDs.", global, symbol,
+                                    &err));
+        CHECK(symbol.magic == 9);
+        CHECK(symbol.comment == global.comment);
+
+        ExecutionPolicy rejected{};
+        CHECK(!load_execution_policy("{\"exec_fill\":\"fok2\"}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_comment\":\"a|b\"}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_deviation_points\":10001}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_pending_ttl_ms\":86400001}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_open_type\":\"twap\"}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_close_type\":\"limit\"}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_placed\":\"manual\"}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+        CHECK(!load_execution_policy("{\"exec_ignore_wrong_side\":1}",
+                                     std::string(), ExecutionPolicy{},
+                                     rejected, &err));
+
+        OrderRequest legacy{};
+        std::strncpy(legacy.symbol, "EURUSD", sizeof(legacy.symbol) - 1);
+        legacy.side = Side::Buy;
+        legacy.qty = 1;
+        ExecutionPolicy off{};
+        apply_execution_policy(off, legacy);
+        CHECK(!legacy.policy_set);
+        CHECK(build_ea_command(legacy, 10) == "ORDER|10|BUY|EURUSD|0.01|0\n");
     }
 
     // 37. TwoLegSpreadStrategy: cross-broker spread, both directions EXACT

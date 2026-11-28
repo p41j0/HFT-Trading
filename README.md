@@ -262,6 +262,16 @@ optional `EA_AUTH_TOKEN`).
   `gap_confirm_ms`/`gap_confirm_points`, `gap_slow_jump_points` (with ms and
   cooldown), `gap_bad_data_limit`/`gap_bad_data_max_spread_points` and
   `gap_freeze_ms`. Defaults are off; malformed values fail startup.
+- S11 execution policy (MT5 EA, optional): `exec_magic`, `exec_comment`
+  (<= 31 printable ASCII, no `|`), `exec_fill` (`auto|fok|ioc|return`),
+  `exec_deviation_points` (0..10000), `exec_pending_ttl_ms` (0..86400000,
+  0 = GTC), `exec_open_type` (`market|limit|stop|postonly`) and
+  `exec_open_offset_points`. Keys accept `<SYMBOL>.` overrides. The POLICY
+  suffix is only emitted when configured, so an unconfigured engine keeps the
+  legacy ORDER wire. `exec_close_type` accepts only `market`; `exec_placed`
+  accepts `expert|auto|any` (MT5 always reports Expert);
+  `exec_ignore_wrong_side` must be 0 (entries are only sent when flat).
+  Recompile the EA once to pick up POLICY parsing.
 - Protective guards (own-trades mode, latch until engine restart):
   `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
   `exec_guard_max_consecutive` pause new entries on slow fills;

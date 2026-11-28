@@ -84,6 +84,7 @@ add_library(hft_core
     src/execution/fix_gateway.cpp
     src/execution/fix_order_session.cpp
     src/execution/ea_executor.cpp
+    src/execution/execution_policy.cpp
     src/metrics/metrics.cpp
     src/persistence/tick_writer.cpp
     src/persistence/tick_crypto.cpp

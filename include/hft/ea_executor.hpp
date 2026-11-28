@@ -9,6 +9,9 @@
 //                      |<type>|<price> (optional for LIMIT/STOP/POSTONLY)
 //   e.g. ORDER|7|BUY|EURUSD|0.01|0        (market buy 0.01 lot, open)
 //        ORDER|8|SELL|EURUSD|0.01|123456  (close 0.01 from position 123456)
+//   ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
+//         |POLICY|<magic>|<comment|->|<auto|fok|ioc|return>|<dev>|<ttl_ms>
+//         [|<type>|<price>]               (S11 policy, only when configured)
 //
 // and answers, one report per line:
 //

@@ -33,6 +33,7 @@
 #include "hft/tick_writer.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/execution_policy.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
@@ -88,6 +89,7 @@ struct SymbolEngine {
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
+    hft::ExecutionPolicy exec_policy;            // S11: magic/comment/fill/ttl
     std::vector<std::uint32_t> fresh_venues;     // per-engine staleness gate
     // S16 OneLegMulti: reference providers (FAST + SIGNAL). Any one fresh
     // reference is enough; every execution venue in fresh_venues must be
@@ -1025,6 +1027,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    // S11: process-wide exec_* defaults plus optional <SYMBOL>.exec_*
+    // overrides. Unknown/unsupported values abort before any socket opens.
+    std::map<std::string, hft::ExecutionPolicy> exec_policies;
+    {
+        hft::ExecutionPolicy base{};
+        base.open_type = cfg.entry_order_type;
+        base.open_offset_points = cfg.entry_limit_offset_points;
+        hft::ExecutionPolicy global = base;
+        std::string exec_error;
+        if (!hft::load_execution_policy(cfg.raw, std::string(), base,
+                                        global, &exec_error)) {
+            std::printf("FATAL exec config: %s\n", exec_error.c_str());
+            return 2;
+        }
+        for (const auto& sym : symbol_names) {
+            hft::ExecutionPolicy policy = global;
+            if (!hft::load_execution_policy(cfg.raw, sym + ".", global,
+                                            policy, &exec_error)) {
+                std::printf("FATAL exec config %s: %s\n", sym.c_str(),
+                            exec_error.c_str());
+                return 2;
+            }
+            exec_policies[sym] = policy;
+        }
+    }
+
     // S14 MultiLegSpread: per-symbol N-broker spread. The list names the
     // execution venues that receive quotes and may take either leg; the
     // strategy picks the cheapest ask vs the richest bid each event.
@@ -1506,6 +1534,22 @@ int main(int argc, char** argv) {
                 gc.slow_jump_points, gc.slow_jump_ms,
                 gc.bad_data_limit, gc.freeze_ms);
         }
+        for (const auto& sym : symbol_names) {
+            const auto ep_it = exec_policies.find(sym);
+            if (ep_it == exec_policies.end()) continue;
+            const auto& ep = ep_it->second;
+            std::printf(
+                "  exec %-7s: policy=%s magic=%u comment='%s' "
+                "fill=%s dev=%u ttl=%ums open=%s/%0.1f "
+                "close=market placed=expert\n",
+                sym.c_str(), ep.enabled ? "on" : "off",
+                static_cast<unsigned>(ep.magic),
+                ep.comment.empty() ? "-" : ep.comment.c_str(),
+                hft::fill_policy_name(ep.fill),
+                static_cast<unsigned>(ep.deviation_points),
+                static_cast<unsigned>(ep.pending_ttl_ms),
+                ep.open_type.c_str(), ep.open_offset_points);
+        }
         const char* volume_mode =
             cfg.volume_risk_pct > 0.0
                 ? "risk"
@@ -1871,6 +1915,8 @@ int main(int argc, char** argv) {
                         e->price_multiplier = s.price_multiplier;
                 }
             }
+            if (exec_policies.count(nm) != 0)
+                e->exec_policy = exec_policies[nm];
             if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->fresh_venues = {hp.fast_venue, hp.primary_venue,
@@ -2874,7 +2920,10 @@ int main(int argc, char** argv) {
     };
 
     // P0 watchdog arm on every send
-    const auto send_tracked = [&](const OrderRequest& o, SymbolEngine* e) {
+    const auto send_tracked = [&](const OrderRequest& in, SymbolEngine* e) {
+        OrderRequest o = in;
+        if (e != nullptr)
+            hft::apply_execution_policy(e->exec_policy, o);
         const auto id = venue->send_order(o);
         if (id != 0 && e != nullptr) {
             last_order_activity_ns = now_ns();
@@ -5335,16 +5384,17 @@ int main(int argc, char** argv) {
                 o.limit_price = sig->reference_price;
                 o.type        = OrderType::Market;
                 o.tif         = TimeInForce::FOK;
-                if (cfg.entry_order_type != "market") {
+                const std::string& open_type = eng->exec_policy.open_type;
+                if (open_type != "market") {
                     const Px off = static_cast<Px>(std::llround(
-                        cfg.entry_limit_offset_points)) * point_px;
-                    if (cfg.entry_order_type == "stop") {
+                        eng->exec_policy.open_offset_points)) * point_px;
+                    if (open_type == "stop") {
                         o.type = OrderType::Stop;
                         o.limit_price = sig->side == Side::Buy
                                             ? sig->reference_price + off
                                             : sig->reference_price - off;
                     } else {
-                        o.type = cfg.entry_order_type == "postonly"
+                        o.type = open_type == "postonly"
                                      ? OrderType::PostOnly
                                      : OrderType::Limit;
                         o.limit_price = sig->side == Side::Buy

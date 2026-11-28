@@ -24,6 +24,10 @@ inline bool venue_native_order_type(OrderType t) noexcept {
 }
 enum class TimeInForce : std::uint8_t { IOC, FOK, Day, GTC };
 
+// S11: explicit broker fill mode. Auto lets the EA keep the symbol-supported
+// mode it chose at OnInit; the others are sent to MT5 verbatim.
+enum class FillPolicy : std::uint8_t { Auto = 0, Fok, Ioc, Return };
+
 struct OrderRequest {
     std::uint64_t client_order_id = 0;
     std::uint32_t venue_id        = 0;
@@ -35,6 +39,14 @@ struct OrderRequest {
     TimeInForce   tif             = TimeInForce::FOK; // main.xml: Market FOK
     Nanos         created_ns      = 0;
     std::uint64_t position_id     = 0;  // 721= on cFIX trade: close this position
+    // S11 execution policy (MT5 EA only). policy_set=false keeps the legacy
+    // ORDER wire exactly as it was; the fields are additive when true.
+    std::uint32_t magic           = 0;
+    char          comment[32]      = {};
+    FillPolicy    fill_policy      = FillPolicy::Auto;
+    std::uint32_t deviation_points = 0;  // MT5 max price deviation, points
+    std::uint32_t pending_ttl_ms   = 0;  // pending entry lifetime; 0 = GTC
+    bool          policy_set       = false;
 };
 
 struct ExecutionReport {

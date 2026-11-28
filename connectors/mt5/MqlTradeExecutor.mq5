@@ -303,13 +303,58 @@ void HandleCommand(string line)
    string typeS = "MARKET";
    string priceStr = "";
 
-   // Parse type and price for pending orders (ORDER|id|side|symbol|lots|pos|type|price)
-   // n=6: market order, n=8: pending order with type and price
-   if(n == 8)
+   // S11 policy suffix:
+   // ORDER|id|side|symbol|lots|pos|POLICY|magic|comment|fill|dev|ttl[|type|price]
+   ulong  policyMagic = 0;
+   string policyComment = "";
+   string policyFill = "auto";
+   long   policyDev = 0;
+   long   policyTtlMs = 0;
+   int    typeIdx = 6;
+   if(n > 6 && parts[6] == "POLICY")
      {
-      // Pending order: type at parts[6], price at parts[7]
-      typeS = parts[6];
-      priceStr = parts[7];
+      if(n < 12)
+        {
+         PrintFormat("ORDER %I64u: truncated POLICY", cmdId);
+         SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+         return;
+        }
+      policyMagic   = (ulong)StringToInteger(parts[7]);
+      policyComment = parts[8];
+      if(policyComment == "-") policyComment = "";
+      policyFill    = parts[9];
+      policyDev     = (long)StringToInteger(parts[10]);
+      policyTtlMs   = (long)StringToInteger(parts[11]);
+      typeIdx = 12;
+      if(StringLen(policyComment) > 31 || policyDev < 0 ||
+         policyDev > 10000 || policyTtlMs < 0 ||
+         policyTtlMs > 86400000)
+        {
+         PrintFormat("ORDER %I64u: invalid POLICY", cmdId);
+         SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+         return;
+        }
+     }
+
+   // Legacy market (6 fields) / pending (8 fields); policy market is 12,
+   // policy pending is 14. Anything else is malformed.
+   if((typeIdx == 6 && n != 6 && n != 8) ||
+      (typeIdx == 12 && n != 12 && n != 14))
+     {
+      PrintFormat("ORDER %I64u: bad field count %d", cmdId, n);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
+   if(n > typeIdx)
+     {
+      typeS = parts[typeIdx];
+      priceStr = parts[typeIdx + 1];
+      if(typeS != "LIMIT" && typeS != "STOP" && typeS != "POSTONLY")
+        {
+         PrintFormat("ORDER %I64u: unknown type '%s'", cmdId, typeS);
+         SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+         return;
+        }
      }
 
    // Parse numeric values for trading operations
@@ -336,6 +381,28 @@ void HandleCommand(string line)
    MqlTradeRequest req = g_req_tpl;
    MqlTradeResult  res = {};
    req.volume = lotsNorm;
+
+   req.magic = policyMagic;
+   if(policyComment != "") req.comment = policyComment;
+   if(policyDev > 0) req.deviation = (ulong)policyDev;
+
+   string fillLow = policyFill;
+   StringToLower(fillLow);
+   if(fillLow == "fok")         req.type_filling = ORDER_FILLING_FOK;
+   else if(fillLow == "ioc")    req.type_filling = ORDER_FILLING_IOC;
+   else if(fillLow == "return") req.type_filling = ORDER_FILLING_RETURN;
+   else if(fillLow != "auto")
+     {
+      PrintFormat("ORDER %I64u: invalid fill '%s'", cmdId, policyFill);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
+   if(typeS != "MARKET" && fillLow != "auto" && fillLow != "return")
+     {
+      PrintFormat("ORDER %I64u: pending orders require RETURN fill", cmdId);
+      SendReport(cmdId, "REJECTED", 0.0, 0.0, posTicket);
+      return;
+     }
 
    bool sent = false;
    if(posTicket > 0)
@@ -377,6 +444,13 @@ void HandleCommand(string line)
          return;
         }
       req.type_filling = ORDER_FILLING_RETURN;
+      if(policyTtlMs > 0)
+        {
+         int ttlSec = (int)MathCeil(policyTtlMs / 1000.0);
+         if(ttlSec < 1) ttlSec = 1;
+         req.type_time  = ORDER_TIME_SPECIFIED;
+         req.expiration = TimeCurrent() + ttlSec;
+        }
       sent = OrderSendAsync(req, res);
      }
    else if(sideS == "BUY")

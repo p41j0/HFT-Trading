@@ -121,6 +121,20 @@ Filter momentum: `gap_fast_coef_period`/
 `gap_bad_data_max_spread_points`, `gap_freeze_ms`. Nilai tidak valid = fatal
 exit 2 (juga di `--check-config`); password tidak pernah dibaca/dicetak di sini.
 
+S11 Execution Policy per akun (opsional; berlaku untuk order entry dan close):
+`exec_magic` (0..4294967295), `exec_comment` (maks 31 karakter ASCII tanpa `|`),
+`exec_fill` = `auto|fok|ioc|return`, `exec_deviation_points` (0..10000),
+`exec_pending_ttl_ms` (0..86400000; 0 = GTC), `exec_open_type` =
+`market|limit|stop|postonly`, `exec_open_offset_points` (integer >= 0).
+Semua key menerima override `<SYMBOL>.`. Suffix `POLICY|magic|comment|fill|dev|ttl`
+hanya dikirim bila policy dikonfigurasi, jadi engine tanpa policy tetap memakai
+wire ORDER lama (EA lama aman). `exec_close_type` hanya menerima `market`:
+pending order berlawanan arah membuka posisi baru di akun hedging, bukan close.
+`exec_placed` menerima `expert|auto|any` (MT5 selalu Expert); `manual` ditolak.
+`exec_ignore_wrong_side` harus 0 karena entry hanya dikirim saat flat.
+Compile ulang EA sekali agar parser POLICY aktif. `--check-config` mencetak
+baris `exec <SYM>` efektif (tanpa password).
+
 Proteksi eksekusi (Fase 0; latch sampai engine restart, exit tetap jalan):
 `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,
 `exec_guard_max_consecutive` (pause entry bila fill lambat);
