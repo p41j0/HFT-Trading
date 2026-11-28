@@ -47,6 +47,10 @@ struct ExecutionReport {
     bool          cumulative      = false; // filled_qty is CUMULATIVE (FIX 14=CumQty)
                                            // vs incremental (cTrader deal volume)
     std::uint64_t position_id     = 0; // FIX 721 PosMaintRptID (cFIX fill reports)
+    // EA REPORT field 7 (optional): the broker's remaining position volume
+    // after this deal, in micro-lots. -1 means the field was absent (older EA
+    // or a non-EA venue), so the book falls back to incremental accounting.
+    Lots          position_qty    = -1;
 };
 
 // Common interface for order execution venues. Implementations:

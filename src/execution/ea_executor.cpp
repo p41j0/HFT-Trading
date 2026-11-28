@@ -114,6 +114,10 @@ std::string build_ea_protect(std::uint64_t ticket, Px sl_px, Px tp_px) {
 }
 
 // REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<position_ticket>
+//        [|<position_lots>]
+// The trailing position_lots is the broker's remaining volume after this deal
+// (MT5 PositionGetDouble(POSITION_VOLUME)). Older EAs omit it; then
+// position_qty stays -1 and the engine falls back to incremental accounting.
 bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     out = ExecutionReport{};
     if (line.rfind("REPORT|", 0) != 0) return false;
@@ -137,7 +141,8 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     const std::string qty_f = next_field(pos);
     const std::string px_f  = next_field(pos);
     const std::string pos_f = next_field(pos);
-
+    std::string pos_qty_f;
+    if (pos != std::string::npos) pos_qty_f = next_field(pos);
     if (id_f.empty() ||
         std::any_of(id_f.begin(), id_f.end(),
                     [](unsigned char c) { return c < '0' || c > '9'; }))
@@ -156,6 +161,9 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     rep.done_ns     = now_ns();
     rep.cumulative  = false; // EA reports the volume OF THIS deal
     rep.position_id = std::strtoull(pos_f.c_str(), nullptr, 10);
+    if (!pos_qty_f.empty() &&
+        !parse_lots(pos_qty_f, rep.position_qty))
+        return false;
 
     out = rep;
     return true;

@@ -115,6 +115,7 @@ struct SymbolEngine {
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
     Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
+    Nanos         close_retry_ns   = 0;    // broker rejected a close; pause retry
     Nanos         emergency_resume_ns = 0; // S7: no entries until broker book matches
     // S10: entry slippage accounting. `entry_slip_pts` is the adverse fill
     // vs signal price of the newest fill, `exit_slip_pts` the amount the
@@ -802,6 +803,11 @@ int main(int argc, char** argv) {
             cfg.cfix_host           = conns.cfix.host;
             cfg.cfix_quote_port     = static_cast<std::uint16_t>(
                 conns.cfix.use_ssl ? conns.cfix.port_ssl : conns.cfix.port_plain);
+            // The UI's TLS switch is authoritative for BOTH FIX sessions:
+            // selecting port_ssl while leaving the transport plain would send
+            // the Logon password cleartext to a TLS port.
+            cfg.cfix_quote_ssl      = conns.cfix.use_ssl;
+            cfg.cfix_trade_ssl      = conns.cfix.use_ssl;
             if (conns.cfix.sender_comp_id.empty() == false)
                 cfg.cfix_sender_comp_id = conns.cfix.sender_comp_id;
             cfg.cfix_target_comp_id = conns.cfix.target_comp_id;
@@ -881,6 +887,8 @@ int main(int argc, char** argv) {
         }
         cfg.cfix_host          = ctrade_profile.host;
         cfg.cfix_quote_port    = ctrade_profile.port;
+        cfg.cfix_quote_ssl     = ctrade_profile.use_ssl;
+        cfg.cfix_trade_ssl     = ctrade_profile.use_ssl;
         cfg.cfix_sender_comp_id = ctrade_profile.sender_comp_id;
         cfg.cfix_target_comp_id = ctrade_profile.target_comp_id;
         cfg.cfix_sender_sub_id  = ctrade_profile.sender_sub_id;
@@ -2900,23 +2908,24 @@ int main(int argc, char** argv) {
     };
 
     // Close EVERY open ticket of an engine (close-by-position — the only
-    // reliable close on hedging accounts). Returns false if any close was
-    // rejected (those tickets stay in open_pos for a retry).
+    // reliable close on hedging accounts). Tickets stay in open_pos until a
+    // broker FILLED/PARTIAL_FILL report proves the close; a rejected close
+    // only clears its in-flight marker so the next pass can retry.
+    // Returns false when at least one ticket could not even be dispatched.
     const auto close_all_positions = [&](SymbolEngine* eng,
                                          const char* reason) -> bool {
         if (eng->open_pos.empty()) return true;
-        // R-01: pair is being unwound as a unit - close its journal record.
-        if (eng->pair_id != 0) {
-            journal.append_pair_close(eng->pair_id, now_ns());
-            eng->pair_id = 0;
-        }
         bool all_ok = true;
-        std::vector<std::pair<std::uint64_t, Lots>> remaining;
         const Side        pside = eng->keeper.side();
         const Px          px    = eng->last_trade_px != 0
                                       ? eng->last_trade_px
                                       : eng->keeper.avg_entry();
         for (const auto& [ticket, vol] : eng->open_pos) {
+            if (std::find(eng->closing_tickets.begin(),
+                          eng->closing_tickets.end(),
+                          ticket) != eng->closing_tickets.end()) {
+                continue;
+            }
             OrderRequest o{};
             o.venue_id    = ticket_venue.count(ticket) ? ticket_venue[ticket]
                                                      : eng->trade_venue;
@@ -2931,8 +2940,8 @@ int main(int argc, char** argv) {
             const auto id = send_tracked(o, eng);
             if (id != 0) {
                 bind_order(id, eng);
-                eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
-                                           px);
+                eng->keeper.register_order(id, /*is_exit=*/true, o.side,
+                                           o.qty, px);
                 eng->closing_tickets.push_back(ticket);
                 eng->closes++;
                 metrics_snap.sym_closes[eng->slot].fetch_add(
@@ -2945,11 +2954,10 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(id), reason);
                             ui_audit(hft::UiAudit_Close, eng->name, reason);
             } else {
-                remaining.emplace_back(ticket, vol);
+                eng->close_retry_ns = now_ns() + 1000000000LL;
                 all_ok = false;
             }
         }
-        eng->open_pos = std::move(remaining);
         return all_ok;
     };
 
@@ -2957,6 +2965,11 @@ int main(int argc, char** argv) {
     // the close direction from the position itself — the side here is a hint.
     const auto close_one_ticket = [&](SymbolEngine* eng, std::uint64_t ticket,
                                       Lots vol, const char* reason) -> bool {
+        if (eng == nullptr || ticket == 0) return false;
+        if (std::find(eng->closing_tickets.begin(),
+                      eng->closing_tickets.end(),
+                      ticket) != eng->closing_tickets.end())
+            return true; // already in flight
         OrderRequest o{};
         o.venue_id    = ticket_venue.count(ticket) ? ticket_venue[ticket]
                                                      : eng->trade_venue;
@@ -3075,11 +3088,41 @@ int main(int argc, char** argv) {
         reaper.clear();
         resting_orders.clear();
 
-        // Close every ticket the broker reported; this includes unknown
-        // tickets and tickets the engine knows. Reports for these direct
-        // orders have no owner and are deliberately ignored.
+        // Broker truth: tickets still open. Known tickets are closed through
+        // the tracked path so the FILLED report updates the book; unknown
+        // tickets (left over from manual trading or another instance) get a
+        // direct close with no local owner.
+        std::unordered_map<std::uint64_t, bool> broker_tickets;
+        for (const auto& tt : snap.tickets)
+            if (tt.ticket != 0 && tt.lots > 0)
+                broker_tickets[tt.ticket] = true;
+
         for (const auto& tt : snap.tickets) {
             if (tt.ticket == 0 || tt.lots <= 0) continue;
+            SymbolEngine* owner = nullptr;
+            for (const auto& e : engines) {
+                if (e->symbol != snap.symbol) continue;
+                for (const auto& op : e->open_pos) {
+                    if (op.first == tt.ticket) {
+                        owner = e.get();
+                        break;
+                    }
+                }
+                if (owner != nullptr) break;
+            }
+            if (owner != nullptr) {
+                if (close_one_ticket(owner, tt.ticket, tt.lots,
+                                     "emergency flatten")) {
+                    continue;
+                }
+                // Send failed: keep the ticket in the book and let the next
+                // exit pass retry after the pause.
+                owner->close_retry_ns = now + 1000000000LL;
+                std::printf("EMERGENCY close dispatch failed t=%llu [%s]\n",
+                            static_cast<unsigned long long>(tt.ticket),
+                            owner->name.c_str());
+                continue;
+            }
             OrderRequest co{};
             co.venue_id    = tt.venue_id != 0 ? tt.venue_id : cfg.slow_venue_id;
             co.side        = tt.type == 0 ? Side::Sell : Side::Buy;
@@ -3092,7 +3135,7 @@ int main(int argc, char** argv) {
             std::strncpy(co.symbol, snap.symbol.c_str(),
                          sizeof(co.symbol) - 1);
             const auto oid = venue->send_order(co);
-            std::printf("EMERGENCY close t=%llu venue=%u qty=%s id=%llu\n",
+            std::printf("EMERGENCY close UNKNOWN t=%llu venue=%u qty=%s id=%llu\n",
                         static_cast<unsigned long long>(tt.ticket),
                         static_cast<unsigned>(co.venue_id),
                         lots_to_string(co.qty).c_str(),
@@ -3102,21 +3145,47 @@ int main(int argc, char** argv) {
 
         for (const auto& e : engines) {
             if (e->symbol != snap.symbol) continue;
-            for (const auto& op : e->open_pos) {
-                journal.append_close(e->symbol, op.first, now);
-                const auto pv = ticket_venue.find(op.first);
+            e->emergency_resume_ns = now + hold_ns;
+
+            // Drop book tickets the broker no longer reports (closed before
+            // the snapshot or by an earlier close pass).
+            for (auto oi = e->open_pos.begin(); oi != e->open_pos.end();) {
+                if (broker_tickets.count(oi->first) != 0) {
+                    ++oi;
+                    continue;
+                }
+                journal.append_close(e->symbol, oi->first, now);
+                const auto pv = ticket_venue.find(oi->first);
                 if (pv != ticket_venue.end())
-                    protections.erase({pv->second, op.first});
-                protections.erase({e->trade_venue, op.first});
-                ticket_venue.erase(op.first);
-                std::printf("EMERGENCY journal close %s t=%llu\n",
+                    protections.erase({pv->second, oi->first});
+                protections.erase({e->trade_venue, oi->first});
+                ticket_venue.erase(oi->first);
+                std::printf("EMERGENCY stale %s t=%llu removed\n",
                             e->name.c_str(),
-                            static_cast<unsigned long long>(op.first));
+                            static_cast<unsigned long long>(oi->first));
+                oi = e->open_pos.erase(oi);
             }
+            for (auto ci = e->closing_tickets.begin();
+                 ci != e->closing_tickets.end();) {
+                if (broker_tickets.count(*ci) == 0)
+                    ci = e->closing_tickets.erase(ci);
+                else
+                    ++ci;
+            }
+
+            // A pending close report must still be able to update the book:
+            // keep pair/ticket state until the broker confirms the fill.
+            if (!e->open_pos.empty() || !e->closing_tickets.empty()) {
+                std::printf(
+                    "EMERGENCY flatten in flight [%s] open=%zu close=%zu\n",
+                    e->name.c_str(), e->open_pos.size(),
+                    e->closing_tickets.size());
+                continue;
+            }
+
+            // Confirmed flat: journal the pair and reset every strategy flag.
             if (e->pair_id != 0)
                 journal.append_pair_close(e->pair_id, now);
-            e->open_pos.clear();
-            e->closing_tickets.clear();
             e->pair_id      = 0;
             e->pair_armed   = false;
             e->pair_locked  = false;
@@ -3134,7 +3203,6 @@ int main(int argc, char** argv) {
             e->keeper.reset_position();
             metrics_snap.sym_net_lots[e->slot].store(
                 0, std::memory_order_relaxed);
-            e->emergency_resume_ns = now + hold_ns;
             if (e->stg_type == "hidden") {
                 if (auto* oh = dynamic_cast<OneLegHiddenStrategy*>(
                         e->strat.get()))
@@ -3570,14 +3638,18 @@ int main(int argc, char** argv) {
                         const bool is_prim =
                             pit->primary_id == rep->client_order_id;
                         const bool rejected =
-                            std::strcmp(rep->status, "REJECTED") == 0;
-                        const bool filled = !rejected && rep->position_id != 0;
+                            std::strcmp(rep->status, "REJECTED") == 0 ||
+                            std::strcmp(rep->status, "CANCELLED") == 0;
+                        const bool filled =
+                            (std::strcmp(rep->status, "FILLED") == 0 ||
+                             std::strcmp(rep->status, "PARTIAL_FILL") == 0) &&
+                            rep->position_id != 0;
                         if (is_prim) {
-                            pit->prim_done   = true;
+                            pit->prim_done   = filled || rejected;
                             pit->prim_filled = filled;
                             if (filled) pit->prim_ticket = rep->position_id;
                         } else {
-                            pit->mir_done    = true;
+                            pit->mir_done    = filled || rejected;
                             pit->mir_filled  = filled;
                             if (filled) pit->mir_ticket = rep->position_id;
                         }
@@ -3690,21 +3762,90 @@ int main(int argc, char** argv) {
                     auto cit  = std::find(cl.begin(), cl.end(), rep->position_id);
                     auto it   = std::find_if(op.begin(), op.end(),
                         [&](const auto& p) { return p.first == rep->position_id; });
+                    const bool is_fill =
+                        std::strcmp(rep->status, "FILLED") == 0 ||
+                        std::strcmp(rep->status, "PARTIAL_FILL") == 0;
                     if (cit != cl.end()) {
-                        cl.erase(cit);
-                        journal.append_close(eng->symbol, rep->position_id, now_ns());
-                        const auto pv = ticket_venue.find(rep->position_id);
-                        if (pv != ticket_venue.end())
-                            protections.erase(
-                                {pv->second, rep->position_id});
-                        protections.erase(
-                            {eng->trade_venue, rep->position_id});
-                        ticket_venue.erase(rep->position_id);
-                        if (it != op.end()) op.erase(it);
+                        const bool close_failed =
+                            std::strcmp(rep->status, "REJECTED") == 0 ||
+                            std::strcmp(rep->status, "CANCELLED") == 0;
+                        const bool close_fill =
+                            std::strcmp(rep->status, "FILLED") == 0 ||
+                            std::strcmp(rep->status, "PARTIAL_FILL") == 0;
+                        if (close_failed) {
+                            // Broker kept the position (async reject or
+                            // cancel): keep the ticket in the book and retry.
+                            cl.erase(cit);
+                            eng->close_retry_ns = now_ns() + 1000000000LL;
+                            std::printf(
+                                "CLOSE FAIL [%s] pos=%llu %s — position kept\n",
+                                eng->name.c_str(),
+                                static_cast<unsigned long long>(
+                                    rep->position_id),
+                                rep->status);
+                            ui_audit(hft::UiAudit_Revert, eng->name,
+                                     "close rejected - position kept");
+                        } else if (close_fill) {
+                            // Book the broker's remaining volume when the EA
+                            // sent it; otherwise fall back to deal-volume
+                            // accounting for older EA binaries.
+                            if (rep->position_qty >= 0) {
+                                if (rep->position_qty == 0) {
+                                    if (it != op.end()) {
+                                        op.erase(it);
+                                        it = op.end();
+                                    }
+                                } else if (it != op.end()) {
+                                    it->second = rep->position_qty;
+                                }
+                            } else if (it != op.end()) {
+                                Lots done = rep->filled_qty;
+                                if (done <= 0) done = it->second;
+                                if (done >= it->second) {
+                                    op.erase(it);
+                                    it = op.end();
+                                } else {
+                                    it->second -= done;
+                                }
+                            }
+                            const bool flat = it == op.end();
+                            if (flat) {
+                                cl.erase(cit);
+                                journal.append_close(eng->symbol,
+                                                     rep->position_id,
+                                                     now_ns());
+                                const auto pv = ticket_venue.find(
+                                    rep->position_id);
+                                if (pv != ticket_venue.end())
+                                    protections.erase(
+                                        {pv->second, rep->position_id});
+                                protections.erase(
+                                    {eng->trade_venue,
+                                     rep->position_id});
+                                ticket_venue.erase(rep->position_id);
+                            } else if (std::strcmp(rep->status,
+                                                   "FILLED") == 0) {
+                                // Order is done but the broker position still
+                                // has volume: drop the marker so the next exit
+                                // pass can send the remainder.
+                                cl.erase(cit);
+                            }
+                        }
                     } else if (it != op.end()) {
-                        it->second = rep->filled_qty; // partial-fill volume update
-                    } else {
-                        op.emplace_back(rep->position_id, rep->filled_qty);
+                        if (is_fill && rep->position_qty > 0)
+                            it->second = rep->position_qty;
+                        else if (is_fill && rep->position_qty < 0 &&
+                                 rep->filled_qty > 0)
+                            it->second += rep->filled_qty;
+                    } else if (is_fill &&
+                               (rep->position_qty > 0 ||
+                                (rep->position_qty < 0 &&
+                                 rep->filled_qty > 0))) {
+                        op.emplace_back(
+                            rep->position_id,
+                            rep->position_qty >= 0
+                                ? rep->position_qty
+                                : rep->filled_qty);
                         // S10: measure this entry fill against the signal
                         // reference (market orders with no reference fall
                         // back to the venue best quote in send_tracked).
@@ -3865,6 +4006,16 @@ int main(int argc, char** argv) {
                 if (eng->open_pos.empty()) {
                     // all pair legs closed: re-arm the strategy's entry detection
                     SymbolEngine* hidden_partner = eng->pair_partner;
+                    // Classic TwoLeg / S14: journal the pair close only after
+                    // the LAST leg is broker-confirmed flat.
+                    if (!eng->hidden_mode && eng->pair_id != 0 &&
+                        (hidden_partner == nullptr ||
+                         hidden_partner->open_pos.empty())) {
+                        journal.append_pair_close(eng->pair_id, now_ns());
+                        if (hidden_partner != nullptr)
+                            hidden_partner->pair_id = 0;
+                        eng->pair_id = 0;
+                    }
                     eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
                     eng->pair_locked = false;
@@ -3875,6 +4026,14 @@ int main(int argc, char** argv) {
                     eng->smart_close_fired = false;
                     if (eng->hidden_hedge) {
                         const bool already_released = eng->hidden_released;
+                        // Hedge flat is broker-confirmed: the hidden pair is
+                        // no longer a hedge unit, journal it exactly once.
+                        if (eng->pair_id != 0) {
+                            journal.append_pair_close(eng->pair_id, now_ns());
+                            if (hidden_partner != nullptr)
+                                hidden_partner->pair_id = 0;
+                            eng->pair_id = 0;
+                        }
                         if (!already_released && hidden_partner != nullptr) {
                             // Hedge died before the release timer: keep the
                             // surviving primary as a normal tpsl one-leg.
@@ -3884,7 +4043,10 @@ int main(int argc, char** argv) {
                             hidden_partner->pair_partner = nullptr;
                             hidden_partner->hidden_primary = false;
                             hidden_partner->hidden_hedge = false;
-                            hidden_partner->hidden_released = false;
+                            // Solo survivor: released=true is what lets the
+                            // exit path manage it. released=false here
+                            // would hold the primary forever.
+                            hidden_partner->hidden_released = true;
                             hidden_partner->hidden_release_ns = 0;
                         }
                         eng->hidden_hedge = false;
@@ -4565,6 +4727,10 @@ int main(int argc, char** argv) {
                     pts = pside == Side::Buy ? (px - pent) / point_px
                                              : (pent - px) / point_px;
                 }
+                // a broker-rejected close keeps its ticket; do not hammer it
+                if (exit_now && eng->close_retry_ns != 0 &&
+                    now_ns() < eng->close_retry_ns)
+                    exit_now = false;
                 // S4 exit-side spread filter: hold the exit while the fast
                 // or slow book is abnormally wide. Feed health / bad-data
                 // never traps a position, and the forced close test is

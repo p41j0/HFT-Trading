@@ -16,8 +16,8 @@
 //|                                                                  |
 //|  And the EA answers, one line per deal:                          |
 //|                                                                  |
-//|    REPORT|<id>|status|lots|price|pos                           |
-//|    REPORT|7|FILLED|0.01|1.08456|987654321                       |
+//|    REPORT|<id>|status|lots|price|pos|pos_volume                  |
+//|    REPORT|7|FILLED|0.01|1.08456|987654321|0.01                  |
 //|                                                                  |
 //|  Execution: OrderSendAsync + OnTradeTransaction (same fast path  |
 //|  as FH_RegPipe v4.10: async, sub-ms handler, µs telemetry).      |
@@ -474,9 +474,16 @@ void SendReport(ulong cmdId, string status, double lots, double price,
                 ulong posTicket)
   {
    if(g_socket == INVALID_HANDLE) return;
-   // Base REPORT format: REPORT|id|status|lots|price|pos
-   string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u\n",
-                               cmdId, status, lots, price, posTicket);
+   // Base REPORT format: REPORT|id|status|lots|price|pos|pos_volume
+   // pos_volume is the broker's REMAINING position volume after this deal
+   // (0 = flat). The engine uses it as ground truth for close bookkeeping;
+   // older engines simply ignore the trailing field.
+   double posQty = 0.0;
+   if(posTicket > 0 && PositionSelectByTicket(posTicket))
+      posQty = PositionGetDouble(POSITION_VOLUME);
+   string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u|%.2f\n",
+                               cmdId, status, lots, price, posTicket,
+                               posQty);
    uchar bytes[];
    int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(len > 0 && bytes[len - 1] == 0) len--; // drop the NUL terminator

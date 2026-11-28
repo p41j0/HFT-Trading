@@ -154,6 +154,26 @@ bool find_field(std::string_view body, std::string_view key,
     return false;
 }
 
+bool read_bool_field(std::string_view body, std::string_view key, bool& out) {
+    std::size_t p = 0;
+    if (!find_field(body, key, p)) return false;
+    while (p < body.size() && is_space(body[p])) ++p;
+    if (p < body.size() && body[p] == '"') ++p;
+    if (body.compare(p, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (body.compare(p, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    if (p < body.size() && (body[p] == '1' || body[p] == '0')) {
+        out = body[p] == '1';
+        return true;
+    }
+    return false;
+}
+
 bool read_string_field(std::string_view body, std::string_view key,
                        std::string& out) {
     std::size_t p = 0;
@@ -295,6 +315,7 @@ std::string serialize_ctrade(const CTradeProfile& p, bool& ok) {
         << "  \"name\": \"" << json_escape(p.name) << "\",\n"
         << "  \"host\": \"" << json_escape(p.host) << "\",\n"
         << "  \"port\": " << p.port << ",\n"
+        << "  \"use_ssl\": " << (p.use_ssl ? 1 : 0) << ",\n"
         << "  \"password\": \"" << json_escape(encrypted) << "\",\n"
         << "  \"sender_comp_id\": \"" << json_escape(p.sender_comp_id)
         << "\",\n"
@@ -361,6 +382,7 @@ bool parse_ctrade(const std::string& body, CTradeProfile& out,
         set_error(error, "invalid cTrade port");
         return false;
     }
+    read_bool_field(body, "use_ssl", out.use_ssl);
     read_string_field(body, "sender_comp_id", out.sender_comp_id);
     read_string_field(body, "target_comp_id", out.target_comp_id);
     read_string_field(body, "sender_sub_id", out.sender_sub_id);

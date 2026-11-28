@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -84,10 +85,23 @@ std::uint16_t get_u16(const std::string& s, std::string_view key, std::uint16_t 
 bool get_bool(const std::string& s, std::string_view key, bool def) {
     const std::size_t p = key_pos(s, key);
     if (p == std::string::npos) return def;
-    const std::string v = unquote(raw_value(s, p));
+    std::string v = unquote(raw_value(s, p));
+    const std::size_t b = v.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return def;
+    const std::size_t e = v.find_last_not_of(" \t\r\n");
+    v = v.substr(b, e - b + 1);
+    for (char& c : v)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (v.empty() || v == "null") return def;
     if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
     if (v == "0" || v == "false" || v == "no" || v == "off") return false;
-    return def;
+    // Boolean keys include security switches (TLS, FIX logs). A typo must
+    // never silently fall back to the insecure default.
+    std::fprintf(stderr,
+                 "FATAL config: %.*s must be 1/0 true/false yes/no on/off "
+                 "(got '%s')\n",
+                 static_cast<int>(key.size()), key.data(), v.c_str());
+    std::exit(2);
 }
 
 } // namespace

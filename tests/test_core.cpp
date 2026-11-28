@@ -2096,6 +2096,19 @@ int main() {
         CHECK(rep.avg_price == 108456000);    // 1.08456 EXACT (no strtod)
         CHECK(rep.position_id == 987654321);
         CHECK(!rep.cumulative);
+        CHECK(rep.position_qty == -1); // older EA: field absent
+
+        // EA close report carries the broker's REMAINING position volume:
+        // exact, and 0.00 is the confirmed-flat signal.
+        CHECK(parse_ea_report(
+            "REPORT|7|FILLED|0.50|1.08456|987654321|0.50", rep));
+        CHECK(rep.filled_qty == 50);
+        CHECK(rep.position_qty == 50);
+        CHECK(parse_ea_report(
+            "REPORT|7|FILLED|0.50|1.08456|987654321|0.00", rep));
+        CHECK(rep.position_qty == 0);
+        CHECK(!parse_ea_report(
+            "REPORT|7|FILLED|0.01|1.08456|987654321|banana", rep));
 
         // partial fill of a finer step + rejection
         ExecutionReport p{};

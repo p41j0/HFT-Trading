@@ -656,6 +656,7 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     input_text_field("Profile name", "##ct_name", p.name);
     input_text_field("Host name", "##ct_host", p.host);
     input_port_field("Port (quote session)", "##ct_port", p.port);
+    ImGui::Checkbox("Use TLS (implicit)", &p.use_ssl);
     input_password_field("Password", "##ct_password",
                          "Clear##ct_pw", p.password);
     input_text_field("SenderCompID", "##ct_sender", p.sender_comp_id);
@@ -664,7 +665,9 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     ImGui::TextDisabled("Username (553) comes from the engine config "
                         "cfix_username.");
     ImGui::TextDisabled("The order venue still uses SenderSubID=TRADE.");
-    ImGui::TextDisabled("Quote session is plain TCP; demo cFIX port 5201.");
+    ImGui::TextDisabled(p.use_ssl
+                            ? "Implicit TLS; cFIX demo TLS port 5211."
+                            : "Plain TCP; cFIX demo plain port 5201.");
 
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Button,

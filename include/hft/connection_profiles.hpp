@@ -30,7 +30,8 @@ struct Mt5Profile {
 struct CTradeProfile {
     std::string   name;
     std::string   host = "demo.cfixapi.com";
-    std::uint16_t port = 5201;            // quote session, plain TCP
+    std::uint16_t port = 5201;            // quote session, plain TCP / 5211 TLS
+    bool          use_ssl = false;       // wrap the FIX sessions with TlsSocket
     std::string   password;              // FIX API password (DPAPI)
     std::string   sender_comp_id;
     std::string   target_comp_id = "cServer";

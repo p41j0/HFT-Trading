@@ -13,7 +13,8 @@
 // and answers, one report per line:
 //
 //   REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<position_ticket>
-//   e.g. REPORT|7|FILLED|0.01|1.08456|987654321
+//          [|<position_lots>]
+//   e.g. REPORT|7|FILLED|0.01|1.08456|987654321|0.01
 //
 // '|' is the field separator, '\n' the terminator — same wire style as
 // TcpSource/MqlPriceFeeder (FIX-ish frames, '|' as SOH substitute).

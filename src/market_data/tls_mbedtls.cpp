@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -48,8 +49,17 @@ WsaInit& wsa() {
 #define TLS_LOG(...)
 #endif
 
+// mbedTLS handshake polling: the socket is non-blocking, so the handshake
+// callback waits briefly for readability while a handshake is in progress.
+// Steady-state recv() never waits - an idle session must not stall the
+// engine/feed thread (see FixOrderSession::poll_report).
+thread_local bool tls_handshaking = false;
+struct HandshakeFlag {
+    HandshakeFlag() { tls_handshaking = true; }
+    ~HandshakeFlag() { tls_handshaking = false; }
+};
+
 constexpr int          kHandshakeTimeoutMs = 5000;
-constexpr int          kMaxHandshakePolls  = 60;
 constexpr const char*  kDefaultCaBundle    = "third_party/ca-bundle.crt";
 
 int sock_send_cb(void* ctx, const unsigned char* buf, std::size_t len) {
@@ -75,6 +85,22 @@ int sock_send_cb(void* ctx, const unsigned char* buf, std::size_t len) {
 
 int sock_recv_cb(void* ctx, unsigned char* buf, std::size_t len) {
     const auto fd = static_cast<std::intptr_t>(reinterpret_cast<std::size_t>(ctx));
+    if (tls_handshaking) {
+        fd_set rset;
+        FD_ZERO(&rset);
+#ifdef _WIN32
+        FD_SET(static_cast<SOCKET>(static_cast<std::uintptr_t>(fd)), &rset);
+        timeval tv{0, 50000};
+        if (select(0, &rset, nullptr, nullptr, &tv) <= 0)
+            return MBEDTLS_ERR_SSL_WANT_READ;
+#else
+        FD_SET(static_cast<int>(fd), &rset);
+        timeval tv{0, 50000};
+        if (select(static_cast<int>(fd) + 1, &rset, nullptr, nullptr,
+                   &tv) <= 0)
+            return MBEDTLS_ERR_SSL_WANT_READ;
+#endif
+    }
 #ifdef _WIN32
     const int n = ::recv(static_cast<SOCKET>(static_cast<std::uintptr_t>(fd)),
                          reinterpret_cast<char*>(buf), static_cast<int>(len), 0);
@@ -94,28 +120,8 @@ int sock_recv_cb(void* ctx, unsigned char* buf, std::size_t len) {
     return MBEDTLS_ERR_NET_RECV_FAILED;
 }
 
-// Bounded read used while handshaking (mbedtls_ssl_conf_read_timeout).
-int sock_recv_to_cb(void* ctx, unsigned char* buf, std::size_t len,
-                    std::uint32_t timeout_ms) {
-    const auto fd = static_cast<std::intptr_t>(reinterpret_cast<std::size_t>(ctx));
-    fd_set rset;
-    FD_ZERO(&rset);
-#ifdef _WIN32
-    FD_SET(static_cast<SOCKET>(static_cast<std::uintptr_t>(fd)), &rset);
-#else
-    FD_SET(static_cast<int>(fd), &rset);
-#endif
-    timeval tv{static_cast<long>(timeout_ms / 1000),
-               static_cast<long>((timeout_ms % 1000) * 1000)};
-#ifdef _WIN32
-    if (select(0, &rset, nullptr, nullptr, &tv) <= 0)
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-#else
-    if (select(static_cast<int>(fd) + 1, &rset, nullptr, nullptr, &tv) <= 0)
-        return MBEDTLS_ERR_SSL_TIMEOUT;
-#endif
-    return sock_recv_cb(ctx, buf, len);
-}
+// Bounded read used while handshaking is built into sock_recv_cb above.
+// The TLS socket is non-blocking in steady state; see TlsSocket::recv.
 
 } // namespace
 
@@ -123,6 +129,7 @@ struct TlsSocket::Impl {
     std::intptr_t             fd = -1;
     bool                      open = false;
     bool                      handshaked = false;
+    bool                      inited = false;
     mbedtls_entropy_context   entropy{};
     mbedtls_ctr_drbg_context  drbg{};
     mbedtls_ssl_context       ssl{};
@@ -143,14 +150,17 @@ bool TlsSocket::ok() const noexcept {
 
 void TlsSocket::close() {
     Impl& s = *impl_;
-    if (s.handshaked) {
+    // Failed handshakes may leave a parsed CA chain + initialized contexts
+    // behind; free by init state, never by handshake state.
+    if (s.inited) {
         mbedtls_ssl_free(&s.ssl);
         mbedtls_ssl_config_free(&s.conf);
         mbedtls_x509_crt_free(&s.cacert);
         mbedtls_ctr_drbg_free(&s.drbg);
         mbedtls_entropy_free(&s.entropy);
-        s.handshaked = false;
+        s.inited = false;
     }
+    s.handshaked = false;
     if (s.open) {
 #ifdef _WIN32
         closesocket(static_cast<SOCKET>(static_cast<std::uintptr_t>(s.fd)));
@@ -254,6 +264,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port,
     mbedtls_x509_crt_init(&s.cacert);
     mbedtls_ctr_drbg_init(&s.drbg);
     mbedtls_entropy_init(&s.entropy);
+    s.inited = true;
 
     const char pers[] = "hft-platform-tls";
     if (mbedtls_ctr_drbg_seed(&s.drbg, mbedtls_entropy_func, &s.entropy,
@@ -291,7 +302,10 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port,
                                  MBEDTLS_SSL_MINOR_VERSION_3);
     mbedtls_ssl_conf_max_version(&s.conf, MBEDTLS_SSL_MAJOR_VERSION_3,
                                  MBEDTLS_SSL_MINOR_VERSION_3);
-    mbedtls_ssl_conf_read_timeout(&s.conf, kHandshakeTimeoutMs);
+    // read_timeout=0 keeps steady-state reads non-blocking (the BIO recv
+    // callback returns WANT_READ instead of sleeping). The handshake makes
+    // its own bounded select() inside sock_recv_cb.
+    mbedtls_ssl_conf_read_timeout(&s.conf, 0);
 
     if (mbedtls_ssl_setup(&s.ssl, &s.conf) != 0 ||
         mbedtls_ssl_set_hostname(&s.ssl, host.c_str()) != 0) {
@@ -301,32 +315,44 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port,
     }
     mbedtls_ssl_set_bio(&s.ssl,
                         reinterpret_cast<void*>(static_cast<std::size_t>(s.fd)),
-                        sock_send_cb, sock_recv_cb, sock_recv_to_cb);
+                        sock_send_cb, sock_recv_cb, nullptr);
 
-    // --- handshake (paced by the recv-timeout callback) ---
+    // --- handshake (50 ms readability slices, 5 s hard deadline) ---
     int ret = 0;
-    for (int i = 0; i < kMaxHandshakePolls; ++i) {
-        ret = mbedtls_ssl_handshake(&s.ssl);
-        if (ret == 0) break;
-        if (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-            ret == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
-        if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
-            TLS_LOG("tls: handshake timeout\n");
-            if (error != nullptr) *error = "TLS handshake timeout";
+    {
+        HandshakeFlag hs_flag;
+        const auto hs_start = std::chrono::steady_clock::now();
+        for (;;) {
+            ret = mbedtls_ssl_handshake(&s.ssl);
+            if (ret == 0) break;
+            if (ret == MBEDTLS_ERR_SSL_WANT_READ ||
+                ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                const auto elapsed =
+                    std::chrono::steady_clock::now() - hs_start;
+                if (elapsed >=
+                    std::chrono::milliseconds(kHandshakeTimeoutMs)) {
+                    TLS_LOG("tls: handshake timeout\n");
+                    if (error != nullptr)
+                        *error = "TLS handshake timeout";
+                    close();
+                    return false;
+                }
+                continue;
+            }
+            if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+                TLS_LOG("tls: handshake timeout\n");
+                if (error != nullptr)
+                    *error = "TLS handshake timeout";
+                close();
+                return false;
+            }
+            TLS_LOG("tls: handshake failed -0x%04X\n",
+                    static_cast<unsigned>(-ret));
+            if (error != nullptr)
+                *error = "TLS handshake failed";
             close();
             return false;
         }
-        TLS_LOG("tls: handshake failed -0x%04X\n", static_cast<unsigned>(-ret));
-        if (error != nullptr) *error = "TLS handshake failed";
-        close();
-        return false;
-    }
-    if (ret != 0) {
-        TLS_LOG("tls: handshake polls exhausted\n");
-        if (error != nullptr) *error = "TLS handshake polls exhausted";
-        close();
-        return false;
     }
     const std::uint32_t vr = mbedtls_ssl_get_verify_result(&s.ssl);
     if (vr != 0) {
@@ -367,6 +393,8 @@ int TlsSocket::recv(char* out, std::size_t max) {
     if (n > 0) return n;
     if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE)
         return 0; // nothing available right now
+    if (n == MBEDTLS_ERR_SSL_TIMEOUT)
+        return 0; // treated as idle, never as a disconnect
     if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || n == MBEDTLS_ERR_SSL_CONN_EOF)
         return -1; // graceful close
     if (n == 0) return -1;

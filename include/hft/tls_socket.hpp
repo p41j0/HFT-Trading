@@ -1,7 +1,8 @@
 #pragma once
-// Minimal Windows SChannel TLS client over a blocking socket.
-// Used by the cTrader Open API connector (protobuf port 5035 requires TLS).
-// Implementation is hidden in the .cpp so Windows/SSPI headers stay private.
+// Minimal TLS 1.2 client (vendored mbedTLS backend, see tls_mbedtls.cpp).
+// Used by the cTrader Open API connector (port 5035) and the optional FIX
+// quote/trade TLS transport (S24). Trust comes from third_party/ca-bundle.crt
+// (override with HFT_CA_BUNDLE), not the OS certificate store.
 #include <cstddef>
 #include <cstdint>
 #include <string>
