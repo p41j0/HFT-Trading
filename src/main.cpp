@@ -102,6 +102,15 @@ struct SymbolEngine {
     std::vector<std::uint64_t>                  closing_tickets; // sent, awaiting fill
     bool          pair_armed      = false; // a leg met its MaxTP/SL (latch)
     bool          pair_locked     = false; // both hedge legs filled + journaled
+    SymbolEngine* pair_partner    = nullptr; // S14: dynamic hedge sibling
+    bool          multi_leg       = false; // S14: strategy came from multileg_venues
+    // S15 OneLegHidden state (per engine). hidden_hedge is the leg that is
+    // closed at hidden_release_ns; hidden_primary is the surviving one.
+    bool          hidden_mode     = false;
+    bool          hidden_primary  = false;
+    bool          hidden_hedge    = false;
+    bool          hidden_released = false;
+    Nanos         hidden_release_ns = 0;
     std::uint64_t pair_id        = 0;     // R-01: journaled hedge pair id
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
@@ -126,6 +135,16 @@ struct SymbolEngine {
     std::mt19937_64 rng{0xC0FFEEULL};       // per-engine jitter stream
     SymbolEngine(const RiskLimits& limits, double contract_size)
         : keeper(contract_size), risk(limits) {}
+};
+
+// S15 OneLegHidden: per-symbol two-slow + fast trigger plan. Both slow venues
+// get their own engine/strategy object, all sharing pair_state.
+struct HiddenPlan {
+    std::uint32_t fast_venue    = 0;
+    std::uint32_t primary_venue = 0;
+    std::uint32_t hedge_venue   = 0;
+    Nanos         release_ns    = 0;
+    std::shared_ptr<HiddenPairState> state;
 };
 
 // S8 broker-side bracket state, keyed by (executor venue, position ticket) so
@@ -930,12 +949,327 @@ int main(int argc, char** argv) {
                     "in the Connections window; cServer will reject the logon\n");
     }
 
+    // S24: TLS FIX validation before any session is constructed. The vendored
+    // mbedTLS 3 backend is built for TLS 1.2 only; refusing a legacy protocol
+    // here is safer than letting a venue-bound session retry forever.
+    {
+        const auto check_tls =
+            [](const char* name, bool ssl, std::string& version) {
+                if (!ssl) return true;
+                if (version.empty()) version = "TLS12";
+                if (version == "TLS12") return true;
+                std::printf("FATAL %s tls: '%s' unsupported — vendored mbedTLS 3 "
+                            "backend is TLS 1.2 only (set %s_tls=TLS12)\n",
+                            name, version.c_str(), name);
+                return false;
+            };
+        bool tls_ok = true;
+        if (cfg.mode == "hftfeed")
+            tls_ok &= check_tls("hftfeed", cfg.hftfeed_ssl, cfg.hftfeed_tls);
+        if (cfg.mode == "cfix" || cfg.mode == "cfix-demo")
+            tls_ok &= check_tls("cfix_quote", cfg.cfix_quote_ssl,
+                                cfg.cfix_quote_tls);
+        if (cfg.order_venue == "cfixapi")
+            tls_ok &= check_tls("cfix_trade", cfg.cfix_trade_ssl,
+                                cfg.cfix_trade_tls);
+        if (cfg.order_venue == "fix")
+            tls_ok &= check_tls("orderfix", cfg.orderfix_ssl,
+                                cfg.orderfix_tls);
+        if (cfg.fix_log_enabled && cfg.fix_log_dir.empty()) {
+            std::printf("FATAL fix logs: fix_log_enabled=1 but fix_log_dir "
+                        "is empty\n");
+            tls_ok = false;
+        }
+        if (!tls_ok) return 2;
+    }
+
     const auto symbol_names = split_list(cfg.symbols);
     const auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
     const auto cfix_ids     = split_list(cfg.cfix_symbol);
     if (symbol_names.empty()) {
         std::printf("error: config 'symbols' list is empty\n");
         return 1;
+    }
+
+    // S14 MultiLegSpread: per-symbol N-broker spread. The list names the
+    // execution venues that receive quotes and may take either leg; the
+    // strategy picks the cheapest ask vs the richest bid each event.
+    std::map<std::string, std::vector<MultiLegVenueSpec>> multi_specs;
+    std::map<std::string, Nanos> multi_confirm_ns;
+    std::map<std::string, std::shared_ptr<MultiLegPairBook>> multi_books;
+    if (cfg.order_venue == "ea") {
+        const auto ex_ea = split_list(cfg.extra_ea_ports);
+        const auto ex_feed = split_list(cfg.extra_feed_ports);
+        const auto route_ok = [&](std::uint32_t v) {
+            if (v == cfg.slow_venue_id) return cfg.ea_port > 0;
+            if (v == cfg.legb_venue_id)
+                return cfg.mode == "twoleg" && cfg.ea_port_b > 0;
+            if (v < 4) return false;
+            const std::size_t i = v - 4;
+            if (i >= ex_ea.size() || i >= ex_feed.size()) return false;
+            return std::atoi(ex_ea[i].c_str()) > 0 &&
+                   std::atoi(ex_feed[i].c_str()) > 0;
+        };
+        for (const auto& nm : symbol_names) {
+            const std::string csv = lookup_str(
+                cfg.raw, nm + ".multileg_venues",
+                lookup_str(cfg.raw, "multileg_venues", ""));
+            if (csv.empty()) continue;
+            const auto ids = split_list(csv);
+            if (ids.size() < 3) {
+                std::printf("FATAL config: %s.multileg_venues needs >= 3 "
+                            "brokers (got %zu); two legs use twoleg\n",
+                            nm.c_str(), ids.size());
+                return 2;
+            }
+            std::vector<MultiLegVenueSpec> specs;
+            bool has_slow = false;
+            for (const auto& item : ids) {
+                char* end = nullptr;
+                const auto id = std::strtoul(item.c_str(), &end, 10);
+                if (end == nullptr || *end != '\0' || id == 0) {
+                    std::printf("FATAL config: %s.multileg_venues venue "
+                                "'%s' is not a number\n",
+                                nm.c_str(), item.c_str());
+                    return 2;
+                }
+                if (!route_ok(static_cast<std::uint32_t>(id))) {
+                    std::printf("FATAL config: %s.multileg_venues venue %lu "
+                                "has no EA route/feed (need ea_port, "
+                                "ea_port_b for venue 3, or extra_ea_ports/"
+                                "extra_feed_ports for 4+)\n",
+                                nm.c_str(), id);
+                    return 2;
+                }
+                for (const auto& s : specs) {
+                    if (s.venue_id == static_cast<std::uint32_t>(id)) {
+                        std::printf("FATAL config: %s.multileg_venues venue "
+                                    "%lu repeated\n", nm.c_str(), id);
+                        return 2;
+                    }
+                }
+                if (static_cast<std::uint32_t>(id) ==
+                    cfg.slow_venue_id)
+                    has_slow = true;
+                specs.push_back({static_cast<std::uint32_t>(id), 1.0});
+            }
+            if (!has_slow) {
+                std::printf("FATAL config: %s.multileg_venues must include "
+                            "slow_venue_id=%u (the execution account)\n",
+                            nm.c_str(), static_cast<unsigned>(cfg.slow_venue_id));
+                return 2;
+            }
+            const auto ml_engines = split_list(
+                lookup_str(cfg.raw, nm + ".engines", cfg.strategy));
+            if (ml_engines.size() != specs.size()) {
+                std::printf("FATAL config: %s.engines needs %zu entries "
+                            "(one twoleg engine per multileg venue)\n",
+                            nm.c_str(), specs.size());
+                return 2;
+            }
+            for (const auto& eng_name : ml_engines) {
+                if (eng_name != "twoleg") {
+                    std::printf("FATAL config: %s.multileg_venues requires "
+                                "every engine to be twoleg\n", nm.c_str());
+                    return 2;
+                }
+            }
+            const auto engine_venues_for_symbol = split_list(
+                lookup_str(cfg.raw, nm + ".engine_venues", ""));
+            if (engine_venues_for_symbol.size() != specs.size()) {
+                std::printf("FATAL config: %s.engine_venues needs %zu "
+                            "venue ids matching multileg_venues\n",
+                            nm.c_str(), specs.size());
+                return 2;
+            }
+            for (const auto& s : specs) {
+                const std::string want = std::to_string(s.venue_id);
+                if (std::find(engine_venues_for_symbol.begin(),
+                              engine_venues_for_symbol.end(),
+                              want) == engine_venues_for_symbol.end()) {
+                    std::printf("FATAL config: %s.engine_venues is missing "
+                                "multileg venue %s\n", nm.c_str(),
+                                want.c_str());
+                    return 2;
+                }
+            }
+            const std::string mult_csv = lookup_str(
+                cfg.raw, nm + ".multileg_multipliers",
+                lookup_str(cfg.raw, "multileg_multipliers", ""));
+            const auto mult_items = split_list(mult_csv);
+            if (!mult_items.empty() && mult_items.size() != 1 &&
+                mult_items.size() != specs.size()) {
+                std::printf("FATAL config: %s.multileg_multipliers needs 1 "
+                            "or %zu values\n", nm.c_str(), specs.size());
+                return 2;
+            }
+            for (std::size_t i = 0; i < mult_items.size(); ++i) {
+                char* end = nullptr;
+                const double mult = std::strtod(mult_items[i].c_str(), &end);
+                if (end == nullptr || *end != '\0' || !std::isfinite(mult) ||
+                    mult <= 0.0 || mult > 1.0e6) {
+                    std::printf("FATAL config: %s.multileg_multipliers "
+                                "'%s' must be > 0\n", nm.c_str(),
+                                mult_items[i].c_str());
+                    return 2;
+                }
+                if (mult_items.size() == 1) {
+                    for (auto& s : specs) s.price_multiplier = mult;
+                    break;
+                }
+                specs[i].price_multiplier = mult;
+            }
+            const double confirm_ms = lookup_num(
+                cfg.raw, nm + ".multileg_confirm_ms",
+                lookup_num(cfg.raw, "multileg_confirm_ms", 0.0));
+            if (confirm_ms < 0.0 || confirm_ms > 600000.0 ||
+                !std::isfinite(confirm_ms)) {
+                std::printf("FATAL config: %s.multileg_confirm_ms must be "
+                            "0..600000\n", nm.c_str());
+                return 2;
+            }
+            multi_confirm_ns[nm] =
+                static_cast<Nanos>(std::llround(confirm_ms * 1e6));
+            multi_specs[nm] = std::move(specs);
+            multi_books[nm] = std::make_shared<MultiLegPairBook>();
+        }
+    } else {
+        for (const auto& nm : symbol_names) {
+            const std::string csv = lookup_str(
+                cfg.raw, nm + ".multileg_venues",
+                lookup_str(cfg.raw, "multileg_venues", ""));
+            if (!csv.empty()) {
+                std::printf("FATAL config: %s.multileg_venues requires "
+                            "order_venue=ea\n", nm.c_str());
+                return 2;
+            }
+        }
+    }
+
+    // S15 OneLegHidden: 2 slow brokers + 1 fast trigger. The engine list has
+    // exactly two "hidden" entries (primary, hedge) and engine_venues must name
+    // both execution venues; the fast venue is reference-only.
+    std::map<std::string, HiddenPlan> hidden_plans;
+    {
+        const auto ex_ea = split_list(cfg.extra_ea_ports);
+        const auto ex_feed = split_list(cfg.extra_feed_ports);
+        const auto route_ok = [&](std::uint32_t v) {
+            if (v == cfg.slow_venue_id) return cfg.ea_port > 0;
+            if (v == cfg.legb_venue_id)
+                return cfg.mode == "twoleg" && cfg.ea_port_b > 0;
+            if (v < 4) return false;
+            const std::size_t i = v - 4;
+            return i < ex_ea.size() && i < ex_feed.size() &&
+                   std::atoi(ex_ea[i].c_str()) > 0 &&
+                   std::atoi(ex_feed[i].c_str()) > 0;
+        };
+        const auto feed_ok = [&](std::uint32_t v) {
+            if (v >= 4) {
+                const std::size_t i = v - 4;
+                return i < ex_feed.size() &&
+                       std::atoi(ex_feed[i].c_str()) > 0;
+            }
+            // twoleg mode wires only broker A (:slow_tcp) and broker B
+            // (:legb_tcp); a FAST reference must arrive on an extra feed.
+            if (cfg.mode == "twoleg")
+                return v == cfg.slow_venue_id || v == cfg.legb_venue_id;
+            return v == cfg.fast_venue_id || v == cfg.slow_venue_id;
+        };
+        for (const auto& nm : symbol_names) {
+            const auto eng_list = split_list(
+                lookup_str(cfg.raw, nm + ".engines", cfg.strategy));
+            std::size_t hidden_count = 0;
+            for (const auto& e : eng_list)
+                if (e == "hidden") ++hidden_count;
+            if (hidden_count == 0) continue;
+            if (cfg.order_venue != "ea") {
+                std::printf("FATAL config: %s.hidden engines require "
+                            "order_venue=ea\n", nm.c_str());
+                return 2;
+            }
+            if (multi_specs.count(nm) != 0) {
+                std::printf("FATAL config: %s cannot combine multileg_venues "
+                            "and hidden engines\n", nm.c_str());
+                return 2;
+            }
+            if (hidden_count != 2 || eng_list.size() != 2) {
+                std::printf("FATAL config: %s.hidden needs exactly 2 engines "
+                            "(primary + hedge slow broker)\n", nm.c_str());
+                return 2;
+            }
+            const auto parse_venue =
+                [&](const std::string& suffix,
+                    std::uint32_t fallback) -> std::uint32_t {
+                const std::string value = lookup_str(
+                    cfg.raw, nm + "." + suffix,
+                    lookup_str(cfg.raw, suffix,
+                               std::to_string(fallback)));
+                char* end = nullptr;
+                const auto id = std::strtoul(value.c_str(), &end, 10);
+                if (end == nullptr || *end != '\0' || id == 0) {
+                    std::printf("FATAL config: %s.%s '%s' is not a venue "
+                                "id\n", nm.c_str(), suffix.c_str(),
+                                value.c_str());
+                    return 0;
+                }
+                return static_cast<std::uint32_t>(id);
+            };
+            HiddenPlan hp{};
+            hp.fast_venue = parse_venue("hidden_fast_venue",
+                                        cfg.fast_venue_id);
+            hp.primary_venue = parse_venue("hidden_primary_venue",
+                                            cfg.slow_venue_id);
+            hp.hedge_venue = parse_venue("hidden_hedge_venue",
+                                         cfg.legb_venue_id);
+            if (hp.fast_venue == 0 || hp.primary_venue == 0 ||
+                hp.hedge_venue == 0)
+                return 2;
+            if (hp.fast_venue == hp.primary_venue ||
+                hp.fast_venue == hp.hedge_venue ||
+                hp.primary_venue == hp.hedge_venue) {
+                std::printf("FATAL config: %s hidden venues must be "
+                            "distinct (fast=%u primary=%u hedge=%u)\n",
+                            nm.c_str(), static_cast<unsigned>(hp.fast_venue),
+                            static_cast<unsigned>(hp.primary_venue),
+                            static_cast<unsigned>(hp.hedge_venue));
+                return 2;
+            }
+            if (!feed_ok(hp.fast_venue) || !route_ok(hp.primary_venue) ||
+                !route_ok(hp.hedge_venue)) {
+                std::printf("FATAL config: %s hidden venue has no feed/EA "
+                            "route (fast=%u primary=%u hedge=%u)\n",
+                            nm.c_str(), static_cast<unsigned>(hp.fast_venue),
+                            static_cast<unsigned>(hp.primary_venue),
+                            static_cast<unsigned>(hp.hedge_venue));
+                return 2;
+            }
+            const auto hven = split_list(
+                lookup_str(cfg.raw, nm + ".engine_venues", ""));
+            if (hven.size() != 2 ||
+                std::find(hven.begin(), hven.end(),
+                          std::to_string(hp.primary_venue)) == hven.end() ||
+                std::find(hven.begin(), hven.end(),
+                          std::to_string(hp.hedge_venue)) == hven.end()) {
+                std::printf("FATAL config: %s.engine_venues must be the two "
+                            "hidden slow venues %u,%u\n", nm.c_str(),
+                            static_cast<unsigned>(hp.primary_venue),
+                            static_cast<unsigned>(hp.hedge_venue));
+                return 2;
+            }
+            const double release_ms = lookup_num(
+                cfg.raw, nm + ".hidden_release_ms",
+                lookup_num(cfg.raw, "hidden_release_ms", 1000.0));
+            if (release_ms < 0.0 || release_ms > 600000.0 ||
+                !std::isfinite(release_ms)) {
+                std::printf("FATAL config: %s.hidden_release_ms must be "
+                            "0..600000\n", nm.c_str());
+                return 2;
+            }
+            hp.release_ns = static_cast<Nanos>(
+                std::llround(release_ms * 1e6));
+            hp.state = std::make_shared<HiddenPairState>();
+            hidden_plans[nm] = std::move(hp);
+        }
     }
 
     // --check-config: print the effective setup and exit before any socket,
@@ -976,6 +1310,17 @@ int main(int argc, char** argv) {
                     cfg.cfix_sender_sub_id.c_str(),
                     cfg.cfix_symbol.c_str(), cfg.cfix_chunk,
                     cfg.cfix_discover ? "yes" : "no");
+        const std::string fix_logs =
+            cfg.fix_log_enabled ? "on dir=" + cfg.fix_log_dir : "off";
+        std::printf("  fix tls    : hftfeed=%s/%s quote=%s/%s trade=%s/%s "
+                    "orderfix=%s/%s logs=%s\n",
+                    cfg.hftfeed_ssl ? "on" : "off", cfg.hftfeed_tls.c_str(),
+                    cfg.cfix_quote_ssl ? "on" : "off",
+                    cfg.cfix_quote_tls.c_str(),
+                    cfg.cfix_trade_ssl ? "on" : "off",
+                    cfg.cfix_trade_tls.c_str(),
+                    cfg.orderfix_ssl ? "on" : "off",
+                    cfg.orderfix_tls.c_str(), fix_logs.c_str());
         if (mt5_a_loaded)
             std::printf("  profile A  : mt5=%s feeder=%u executor=%u\n",
                         mt5_a_profile.name.c_str(),
@@ -1005,6 +1350,28 @@ int main(int argc, char** argv) {
                     cfg.startup_cooldown_sec,
                     cfg.use_microprice ? "yes" : "no",
                     cfg.algo_execution.empty() ? "off" : cfg.algo_execution.c_str());
+        for (const auto& [nm, specs] : multi_specs) {
+            std::string legs;
+            for (const auto& s : specs) {
+                if (!legs.empty()) legs.push_back(',');
+                legs += std::to_string(s.venue_id);
+                if (s.price_multiplier != 1.0) {
+                    legs.push_back('x');
+                    legs += std::to_string(s.price_multiplier);
+                }
+            }
+            std::printf("  multileg   : %s venues=%s confirm=%.0fms\n",
+                        nm.c_str(), legs.c_str(),
+                        static_cast<double>(multi_confirm_ns[nm]) / 1e6);
+        }
+        for (const auto& [nm, hp] : hidden_plans) {
+            std::printf("  hidden     : %s fast=%u primary=%u hedge=%u "
+                        "release=%.0fms\n",
+                        nm.c_str(), static_cast<unsigned>(hp.fast_venue),
+                        static_cast<unsigned>(hp.primary_venue),
+                        static_cast<unsigned>(hp.hedge_venue),
+                        static_cast<double>(hp.release_ns) / 1e6);
+        }
         if (!strategy_override_values.empty()) {
             std::printf("  override   : %zu key(s) from %s\n",
                         strategy_override_values.size(),
@@ -1195,13 +1562,41 @@ int main(int argc, char** argv) {
                 std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s\n",
                             e->name.c_str(), static_cast<long long>(win_i),
                             lots_to_string(lot_i).c_str(), model_path.c_str());
+            } else if (stype == "hidden") {
+                const auto& hp = hidden_plans[nm];
+                e->strat = std::make_unique<OneLegHiddenStrategy>(
+                    hp.fast_venue, hp.primary_venue, hp.hedge_venue,
+                    hp.state, nm.c_str(), point_px, gap_i, spread_i, lot_i);
+                e->hidden_mode    = true;
+                e->hidden_primary = venue_i == hp.primary_venue;
+                e->hidden_hedge   = venue_i == hp.hedge_venue;
+                e->exit_mode = "tpsl";
+                std::printf(
+                    "strategy [%s] oneleghidden fast=v%u primary=v%u "
+                    "hedge=v%u trigger=%lld spread=%lld lot=%s trade=v%u "
+                    "release=%.0fms\n",
+                    e->name.c_str(), static_cast<unsigned>(hp.fast_venue),
+                    static_cast<unsigned>(hp.primary_venue),
+                    static_cast<unsigned>(hp.hedge_venue),
+                    static_cast<long long>(gap_i),
+                    static_cast<long long>(spread_i),
+                    lots_to_string(lot_i).c_str(), venue_i,
+                    static_cast<double>(hp.release_ns) / 1e6);
             } else if (stype == "twoleg") {
                 // Cross-broker spread between MT5 leg A (venue 2) and leg B
                 // (venue 3); the engine only executes the side matching its
                 // trade_venue (set via engine_venues).
-                e->strat = std::make_unique<TwoLegSpreadStrategy>(
-                    cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(), point_px,
-                    gap_i, spread_i, lot_i);
+                const auto ml_it = multi_specs.find(nm);
+                if (ml_it != multi_specs.end()) {
+                    e->strat = std::make_unique<MultiLegSpreadStrategy>(
+                        ml_it->second, multi_books[nm], nm.c_str(), point_px,
+                        gap_i, spread_i, lot_i, multi_confirm_ns[nm]);
+                    e->multi_leg = true;
+                } else {
+                    e->strat = std::make_unique<TwoLegSpreadStrategy>(
+                        cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(),
+                        point_px, gap_i, spread_i, lot_i);
+                }
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
                                           "combined_gap");
                 e->combined_target = static_cast<std::int64_t>(std::llround(
@@ -1210,15 +1605,34 @@ int main(int argc, char** argv) {
                     lookup_num(cfg.raw, pf + "leg_tp_points", 3000.0)));
                 e->leg_sl = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "leg_sl_points", 3000.0)));
-                std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld legTP=%lld legSL=%lld\n",
-                            e->name.c_str(), cfg.slow_venue_id,
-                            cfg.legb_venue_id, static_cast<long long>(gap_i),
-                            static_cast<long long>(spread_i),
-                            lots_to_string(lot_i).c_str(), venue_i,
-                            e->exit_mode.c_str(),
-                            static_cast<long long>(e->combined_target),
-                            static_cast<long long>(e->leg_tp),
-                            static_cast<long long>(e->leg_sl));
+                if (e->multi_leg) {
+                    std::string legs;
+                    for (const auto& s : ml_it->second) {
+                        if (!legs.empty()) legs.push_back(',');
+                        legs += std::to_string(s.venue_id);
+                    }
+                    std::printf("strategy [%s] multileg venues=%s gap=%lld "
+                                "spread=%lld lot=%s trade=v%u exit=%s "
+                                "target=%lld legTP=%lld legSL=%lld\n",
+                                e->name.c_str(), legs.c_str(),
+                                static_cast<long long>(gap_i),
+                                static_cast<long long>(spread_i),
+                                lots_to_string(lot_i).c_str(), venue_i,
+                                e->exit_mode.c_str(),
+                                static_cast<long long>(e->combined_target),
+                                static_cast<long long>(e->leg_tp),
+                                static_cast<long long>(e->leg_sl));
+                } else {
+                    std::printf("strategy [%s] twoleg v%u<->v%u gap=%lld spread=%lld lot=%s trade=v%u exit=%s target=%lld legTP=%lld legSL=%lld\n",
+                                e->name.c_str(), cfg.slow_venue_id,
+                                cfg.legb_venue_id, static_cast<long long>(gap_i),
+                                static_cast<long long>(spread_i),
+                                lots_to_string(lot_i).c_str(), venue_i,
+                                e->exit_mode.c_str(),
+                                static_cast<long long>(e->combined_target),
+                                static_cast<long long>(e->leg_tp),
+                                static_cast<long long>(e->leg_sl));
+                }
             } else if (stype == "meanrev") {
                 const std::int64_t dev_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "entry_dev_points", 30)));
@@ -1323,6 +1737,7 @@ int main(int argc, char** argv) {
                     tl->set_microprice(true);
             }
             e->hedge_mirror =
+                e->multi_leg || e->hidden_mode ||
                 lookup_num(cfg.raw, pf + "hedge_mirror", 0.0) != 0.0;
 
             // Phase 0 protective guards (own-trades mode). Per-symbol keys
@@ -1382,8 +1797,18 @@ int main(int argc, char** argv) {
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
             e->trade_venue = venue_i;
-            if (stype == "twoleg") {
-                e->fresh_venues = {cfg.slow_venue_id, cfg.legb_venue_id};
+            if (stype == "hidden") {
+                const auto& hp = hidden_plans[nm];
+                e->fresh_venues = {hp.fast_venue, hp.primary_venue,
+                                   hp.hedge_venue};
+            } else if (stype == "twoleg") {
+                if (e->multi_leg) {
+                    for (const auto& s : multi_specs[nm])
+                        e->fresh_venues.push_back(s.venue_id);
+                } else {
+                    e->fresh_venues = {cfg.slow_venue_id,
+                                       cfg.legb_venue_id};
+                }
             } else if (stype == "momentum") {
                 if (multi_fast_ids.size() > 1) {
                     e->fresh_venues = {cfg.slow_venue_id};
@@ -1447,10 +1872,28 @@ int main(int argc, char** argv) {
     std::unique_ptr<CTraderSpotSession>   ctrader_session;
     std::unique_ptr<FixMarketDataSession> cfix_quote_session;
 
+    // S24: <fix_log_dir>/<session>-<host>.{messages,event}.current.log — file
+    // names must not depend on venue characters, so sanitize to [A-Za-z0-9._-].
+    const auto fix_log_prefix = [&](const char* session,
+                                    const std::string& host) -> std::string {
+        if (!cfg.fix_log_enabled) return {};
+        std::string name = std::string(session) + "-" + host;
+        for (char& c : name) {
+            const bool ok =
+                (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_';
+            if (!ok) c = '_';
+        }
+        return cfg.fix_log_dir + "/" + name;
+    };
+
     const auto add_hftfeed_fast = [&]() {
         FixSessionConfig sc;
         sc.host           = cfg.hftfeed_host;
         sc.port           = cfg.hftfeed_port;
+        sc.ssl            = cfg.hftfeed_ssl;
+        sc.tls_version    = cfg.hftfeed_tls;
+        sc.log_prefix     = fix_log_prefix("hftfeed-fast", cfg.hftfeed_host);
         sc.sender_comp_id = cfg.hftfeed_sender_comp_id;
         sc.username       = cfg.hftfeed_username;
         sc.password = cfg.hftfeed_password; // Connections window (DPAPI)
@@ -1469,6 +1912,9 @@ int main(int argc, char** argv) {
         FixSessionConfig sc;
         sc.host            = cfg.cfix_host;
         sc.port            = cfg.cfix_quote_port;
+        sc.ssl             = cfg.cfix_quote_ssl;
+        sc.tls_version     = cfg.cfix_quote_tls;
+        sc.log_prefix      = fix_log_prefix("cfix-quote", cfg.cfix_host);
         sc.sender_comp_id  = cfg.cfix_sender_comp_id;
         sc.target_comp_id  = cfg.cfix_target_comp_id;
         sc.target_sub_id   = "QUOTE";
@@ -1581,9 +2027,12 @@ int main(int argc, char** argv) {
         }
     } else if (cfg.order_venue == "cfixapi") {
         FixOrderVenueConfig fc;
-        fc.host               = cfg.cfix_host;
-        fc.port               = cfg.cfix_trade_port;
-        fc.sender_comp_id     = cfg.cfix_sender_comp_id;
+        fc.host              = cfg.cfix_host;
+        fc.port              = cfg.cfix_trade_port;
+        fc.ssl               = cfg.cfix_trade_ssl;
+        fc.tls_version       = cfg.cfix_trade_tls;
+        fc.log_prefix        = fix_log_prefix("cfix-trade", cfg.cfix_host);
+        fc.sender_comp_id    = cfg.cfix_sender_comp_id;
         fc.sender_sub_id      = "TRADE";
         fc.target_comp_id     = cfg.cfix_target_comp_id;
         fc.target_sub_id      = "TRADE";
@@ -1604,6 +2053,9 @@ int main(int argc, char** argv) {
         FixOrderVenueConfig fc;
         fc.host              = cfg.orderfix_host;
         fc.port              = cfg.orderfix_port;
+        fc.ssl               = cfg.orderfix_ssl;
+        fc.tls_version       = cfg.orderfix_tls;
+        fc.log_prefix        = fix_log_prefix("orderfix", cfg.orderfix_host);
         fc.sender_comp_id    = cfg.orderfix_sender_comp_id;
         fc.username          = cfg.orderfix_username;
         fc.symbol            = symbol_names.empty() ? "EURUSD" : symbol_names[0];
@@ -2204,7 +2656,9 @@ int main(int argc, char** argv) {
             std::snprintf(d.symbol, sizeof(d.symbol), "%s", e.symbol.c_str());
             std::snprintf(d.strategy, sizeof(d.strategy), "%s",
                           e.stg_type.c_str());
-            if (dynamic_cast<const TwoLegSpreadStrategy*>(e.strat.get()) != nullptr)
+            if (dynamic_cast<const TwoLegSpreadStrategy*>(e.strat.get()) != nullptr ||
+                dynamic_cast<const MultiLegSpreadStrategy*>(e.strat.get()) != nullptr ||
+                dynamic_cast<const OneLegHiddenStrategy*>(e.strat.get()) != nullptr)
                 d.kind = 2;
             else if (dynamic_cast<const MomentumArbitrageStrategy*>(
                          e.strat.get()) != nullptr)
@@ -2323,7 +2777,11 @@ int main(int argc, char** argv) {
     // be decided by one leg alone, or a winning leg can close naked while the
     // losing sibling remains exposed.
     const auto twin_engine = [&](SymbolEngine* e) -> SymbolEngine* {
-        if (e == nullptr || e->stg_type != "twoleg" || !e->hedge_mirror)
+        if (e == nullptr) return nullptr;
+        // S14: a MultiLeg spread freezes its partner at pair-lock time; the
+        // static slow/legB asymmetry below only applies to classic TwoLeg.
+        if (e->pair_partner != nullptr) return e->pair_partner;
+        if (e->stg_type != "twoleg" || !e->hedge_mirror)
             return nullptr;
         const std::uint32_t mirror_venue =
             e->trade_venue == cfg.slow_venue_id ? cfg.legb_venue_id
@@ -2610,14 +3068,28 @@ int main(int argc, char** argv) {
             e->entry_edge_pts   = 0;
             e->exit_slip_pts    = 0;
             e->smart_close_fired = false;
+            e->pair_partner     = nullptr;
+            e->hidden_primary   = false;
+            e->hidden_hedge     = false;
+            e->hidden_released  = false;
+            e->hidden_release_ns = 0;
             e->keeper.reset_position();
             metrics_snap.sym_net_lots[e->slot].store(
                 0, std::memory_order_relaxed);
             e->emergency_resume_ns = now + hold_ns;
-            if (e->stg_type == "twoleg")
+            if (e->stg_type == "hidden") {
+                if (auto* oh = dynamic_cast<OneLegHiddenStrategy*>(
+                        e->strat.get()))
+                    oh->end_pair();
+            } else if (e->stg_type == "twoleg" && e->multi_leg) {
+                if (auto* ml = dynamic_cast<MultiLegSpreadStrategy*>(
+                        e->strat.get()))
+                    ml->end_pair();
+            } else if (e->stg_type == "twoleg") {
                 if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                         e->strat.get()))
                     tl->end_pair();
+            }
             std::printf("EMERGENCY book reset [%s] entries paused %.0fs\n",
                           e->name.c_str(), cfg.emergency_resume_sec);
             ui_audit(hft::UiAudit_System, e->name,
@@ -3070,21 +3542,62 @@ int main(int argc, char** argv) {
                                 // strategy instances for the combined exit
                                 int pair_kind = 0;
                                 Px  entry_gap = 0;
-                                if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                if (auto* oh = dynamic_cast<
+                                        OneLegHiddenStrategy*>(
                                         pit->prim_eng->strat.get())) {
+                                    // S15: primary + hedge filled together;
+                                    // the hedge leg is released on its timer.
+                                    entry_gap = oh->pair_entry_gap();
+                                    pair_kind = 2;
+                                    oh->begin_pair(entry_gap);
+                                    pit->prim_eng->hidden_primary = true;
+                                    pit->prim_eng->hidden_hedge = false;
+                                    pit->prim_eng->hidden_released = false;
+                                    if (pit->mir_eng != nullptr) {
+                                        pit->mir_eng->hidden_hedge = true;
+                                        pit->mir_eng->hidden_primary = false;
+                                        pit->mir_eng->hidden_released = false;
+                                        const auto hp_it = hidden_plans.find(
+                                            pit->prim_eng->symbol);
+                                        const Nanos delay =
+                                            hp_it != hidden_plans.end()
+                                                ? hp_it->second.release_ns
+                                                : 1000000000LL;
+                                        pit->mir_eng->hidden_release_ns =
+                                            now_ns() + delay;
+                                    }
+                                } else if (auto* ml = dynamic_cast<
+                                        MultiLegSpreadStrategy*>(
+                                        pit->prim_eng->strat.get())) {
+                                    // S14: the journal keeps the semantic
+                                    // long leg in venue_a (pair_kind 0).
+                                    entry_gap = ml->pair_entry_gap();
+                                    pair_kind = 0;
+                                    if (pit->mir_eng != nullptr)
+                                        ml->begin_pair_venues(
+                                            entry_gap,
+                                            pit->prim_eng->trade_venue,
+                                            pit->mir_eng->trade_venue);
+                                } else if (auto* tl = dynamic_cast<
+                                               TwoLegSpreadStrategy*>(
+                                               pit->prim_eng->strat.get())) {
                                     pair_kind = tl->pair_kind();
                                     entry_gap = tl->pair_entry_gap();
                                     tl->begin_pair(pair_kind, entry_gap);
+                                    if (pit->mir_eng != nullptr)
+                                        if (auto* tl2 = dynamic_cast<
+                                                TwoLegSpreadStrategy*>(
+                                                pit->mir_eng->strat.get()))
+                                            tl2->begin_pair(pair_kind,
+                                                            entry_gap);
                                 }
-                                if (pit->mir_eng != nullptr)
-                                    if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
-                                            pit->mir_eng->strat.get()))
-                                        tl2->begin_pair(pair_kind, entry_gap);
                                 pit->prim_eng->pair_id = pit->primary_id;
                                 pit->prim_eng->pair_locked = true;
+                                pit->prim_eng->pair_partner = pit->mir_eng;
                                 if (pit->mir_eng != nullptr) {
                                     pit->mir_eng->pair_id = pit->primary_id;
                                     pit->mir_eng->pair_locked = true;
+                                    pit->mir_eng->pair_partner = pit->prim_eng;
                                 }
                                 if (pit->mir_eng != nullptr &&
                                     pit->prim_ticket != 0 &&
@@ -3097,7 +3610,8 @@ int main(int argc, char** argv) {
                                 std::printf("PAIR   locked id=%llu/%llu\n",
                                             static_cast<unsigned long long>(pit->primary_id),
                                             static_cast<unsigned long long>(pit->mirror_id));
-                                            ui_audit(hft::UiAudit_Pair, eng->symbol, "hedge locked (both legs filled)");
+                                ui_audit(hft::UiAudit_Pair, eng->symbol,
+                                         "hedge locked (both legs filled)");
                             } else {
                                 std::printf("PAIR   both rejected id=%llu/%llu — clean\n",
                                             static_cast<unsigned long long>(pit->primary_id),
@@ -3164,7 +3678,7 @@ int main(int argc, char** argv) {
                             eng->stg_type != "twoleg")
                             eng->exit_slip_pts = eng->entry_slip_pts;
                         if (cfg.broker_tp_sl_enabled &&
-                            eng->stg_type != "twoleg" &&
+                            eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
                             rep->avg_price > 0) {
                             const Px tp_off = static_cast<Px>(
                                 std::llround(cfg.tp_points +
@@ -3234,7 +3748,8 @@ int main(int argc, char** argv) {
                 // S10 Smart Close: a fill that consumed the configured share
                 // of the signal edge is not left waiting for TP/SL. A pair is
                 // judged on both legs' total adverse slippage.
-                if (cfg.smart_close_enabled && !eng->smart_close_fired &&
+                if (cfg.smart_close_enabled && eng->stg_type != "hidden" &&
+                    !eng->smart_close_fired &&
                     !eng->open_pos.empty() && eng->entry_edge_pts > 0) {
                     SymbolEngine* smart_twin = nullptr;
                     std::int64_t  slip_pts = eng->entry_slip_pts;
@@ -3291,17 +3806,78 @@ int main(int argc, char** argv) {
                 }
                 if (eng->open_pos.empty()) {
                     // all pair legs closed: re-arm the strategy's entry detection
+                    SymbolEngine* hidden_partner = eng->pair_partner;
                     eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
                     eng->pair_locked = false;
+                    eng->pair_partner = nullptr;
                     eng->entry_slip_pts = 0;
                     eng->entry_edge_pts = 0;
                     eng->exit_slip_pts = 0;
                     eng->smart_close_fired = false;
-                    if (eng->stg_type == "twoleg")
+                    if (eng->hidden_hedge) {
+                        const bool already_released = eng->hidden_released;
+                        if (!already_released && hidden_partner != nullptr) {
+                            // Hedge died before the release timer: keep the
+                            // surviving primary as a normal tpsl one-leg.
+                            hidden_partner->exit_mode = "tpsl";
+                            hidden_partner->pair_locked = false;
+                            hidden_partner->pair_id = 0;
+                            hidden_partner->pair_partner = nullptr;
+                            hidden_partner->hidden_primary = false;
+                            hidden_partner->hidden_hedge = false;
+                            hidden_partner->hidden_released = false;
+                            hidden_partner->hidden_release_ns = 0;
+                        }
+                        eng->hidden_hedge = false;
+                        eng->hidden_released = false;
+                        eng->hidden_release_ns = 0;
+                        if (!already_released) {
+                            if (auto* oh = dynamic_cast<
+                                    OneLegHiddenStrategy*>(
+                                    eng->strat.get()))
+                                oh->end_pair();
+                        } else if (hidden_partner != nullptr) {
+                            // Broker confirmed the released hedge flat; now
+                            // the primary may run as a normal tpsl one-leg.
+                            hidden_partner->hidden_released = true;
+                            hidden_partner->pair_locked = false;
+                            hidden_partner->pair_id = 0;
+                            hidden_partner->exit_mode = "tpsl";
+                            hidden_partner->pair_partner = nullptr;
+                        }
+                    } else if (eng->hidden_primary) {
+                        if (!eng->hidden_released && hidden_partner != nullptr &&
+                            !hidden_partner->open_pos.empty() &&
+                            hidden_partner->closing_tickets.empty() &&
+                            !hidden_partner->keeper.busy(now_ns()))
+                            close_all_positions(
+                                hidden_partner,
+                                "hidden primary flat before release");
+                        if (hidden_partner != nullptr) {
+                            hidden_partner->pair_locked = false;
+                            hidden_partner->pair_id = 0;
+                            hidden_partner->pair_partner = nullptr;
+                            hidden_partner->hidden_primary = false;
+                            hidden_partner->hidden_hedge = false;
+                            hidden_partner->hidden_released = false;
+                            hidden_partner->hidden_release_ns = 0;
+                        }
+                        eng->hidden_primary = false;
+                        eng->hidden_released = false;
+                        eng->hidden_release_ns = 0;
+                        if (auto* oh = dynamic_cast<OneLegHiddenStrategy*>(
+                                eng->strat.get()))
+                            oh->end_pair();
+                    } else if (eng->stg_type == "twoleg" && eng->multi_leg) {
+                        if (auto* ml = dynamic_cast<MultiLegSpreadStrategy*>(
+                                eng->strat.get()))
+                            ml->end_pair();
+                    } else if (eng->stg_type == "twoleg") {
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 eng->strat.get()))
                             tl->end_pair();
+                    }
                 }
                 metrics_snap.fills.fetch_add(1, std::memory_order_relaxed);
                 metrics_snap.sym_net_lots[eng->slot].store(
@@ -3610,12 +4186,38 @@ int main(int argc, char** argv) {
                         mapped = false;
                         continue;
                     }
-                    if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
-                            pa->strat.get()))
-                        tl->begin_pair(pr.pair_kind, pr.entry_gap);
-                    if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
-                            pb->strat.get()))
-                        tl2->begin_pair(pr.pair_kind, pr.entry_gap);
+                    if (auto* oh = dynamic_cast<OneLegHiddenStrategy*>(
+                            pa->strat.get())) {
+                        oh->begin_pair(pr.entry_gap);
+                        pa->hidden_primary  = true;
+                        pb->hidden_hedge    = true;
+                        pa->hidden_released = false;
+                        pb->hidden_released = false;
+                        pa->exit_mode       = "tpsl";
+                        const auto hp_it = hidden_plans.find(pa->symbol);
+                        pb->hidden_release_ns =
+                            now_ns() + (hp_it != hidden_plans.end()
+                                           ? hp_it->second.release_ns
+                                           : 1000000000LL);
+                    } else if (auto* ml = dynamic_cast<
+                                   MultiLegSpreadStrategy*>(
+                                   pa->strat.get())) {
+                        const std::uint32_t long_v =
+                            pr.pair_kind == 0 ? pr.venue_a : pr.venue_b;
+                        const std::uint32_t short_v =
+                            pr.pair_kind == 0 ? pr.venue_b : pr.venue_a;
+                        ml->begin_pair_venues(pr.entry_gap, long_v,
+                                              short_v);
+                    } else {
+                        if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                pa->strat.get()))
+                            tl->begin_pair(pr.pair_kind, pr.entry_gap);
+                        if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
+                                pb->strat.get()))
+                            tl2->begin_pair(pr.pair_kind, pr.entry_gap);
+                    }
+                    pa->pair_partner = pb;
+                    pb->pair_partner = pa;
                     pa->pair_id = pr.pair_id;
                     pb->pair_id = pr.pair_id;
                     pa->pair_locked = true;
@@ -3722,10 +4324,58 @@ int main(int argc, char** argv) {
             // a pending/orphaned entry, resolved by the report path — closing
             // it here would leave its later-arriving sibling naked.
             SymbolEngine* twin = twin_engine(eng);
-            if (!eng->open_pos.empty() && eng->closing_tickets.empty() &&
+            // S15: hold both hidden legs until the release timer fires; close
+            // the hedge then, and let the primary continue as tpsl only once
+            // the broker confirms that hedge leg flat.
+            bool hidden_hold = false;
+            if (eng->hidden_hedge) {
+                hidden_hold = true;
+                if (eng->hidden_release_ns != 0 &&
+                    now_ns() >= eng->hidden_release_ns &&
+                    !eng->open_pos.empty() && eng->closing_tickets.empty() &&
+                    !eng->keeper.busy(now_ns())) {
+                    if (close_all_positions(eng, "hidden hedge release")) {
+                        const bool first_release = !eng->hidden_released;
+                        eng->hidden_released = true;
+                        // Retry in 1 s until the broker confirms the hedge
+                        // flat. The primary leg must not run unhedged just
+                        // because the close request was sent.
+                        eng->hidden_release_ns = now_ns() + 1000000000LL;
+                        if (auto* oh = dynamic_cast<
+                                OneLegHiddenStrategy*>(
+                                eng->strat.get()))
+                            oh->release_hedge();
+                        if (first_release) {
+                            // close_all_positions() just journaled the pair
+                            // close; the primary must not close it again.
+                            if (eng->pair_partner != nullptr)
+                                eng->pair_partner->pair_id = 0;
+                            std::printf(
+                                "HIDDEN release [%s] hedge close sent; "
+                                "primary stays locked until flat\n",
+                                eng->symbol.c_str());
+                            ui_audit(hft::UiAudit_Close, eng->name,
+                                     "OneLegHidden hedge release sent");
+                        }
+                    } else {
+                        eng->hidden_release_ns = now_ns() + 1000000000LL;
+                    }
+                }
+            } else if (eng->hidden_primary && !eng->hidden_released) {
+                hidden_hold = true;
+            } else if (eng->hidden_mode && !eng->pair_locked &&
+                       !eng->hidden_released) {
+                // A hidden leg that filled before its sibling must not be
+                // closed by the normal exit path: the report handler either
+                // locks the pair or reverts the orphan.
+                hidden_hold = true;
+            }
+            if (!hidden_hold && !eng->open_pos.empty() &&
+                eng->closing_tickets.empty() &&
                 !eng->keeper.busy(now_ns()) &&
                 tick.venue_id == eng->trade_venue &&
-                (twin == nullptr || eng->pair_locked)) {
+                ((twin == nullptr && !eng->multi_leg) ||
+                    eng->pair_locked)) {
                 const Side        pside = eng->keeper.side();
                 const Px          pent  = eng->keeper.avg_entry();
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
@@ -3734,7 +4384,7 @@ int main(int argc, char** argv) {
                 // engine TP/SL stays active as the fast path, the broker level
                 // is the disaster bracket. Throttled and only ever improved.
                 if (cfg.broker_tp_sl_enabled &&
-                    eng->stg_type != "twoleg" &&
+                    eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
                     (cfg.breakeven_points > 0.0 ||
                      cfg.trailing_points > 0.0)) {
                     const Nanos pnow = now_ns();
@@ -4015,21 +4665,72 @@ int main(int argc, char** argv) {
                 // executes only the side for its own venue (single-leg
                 // strategies always signal their own venue, so this is a no-op).
                 if (sig->venue_id != eng->trade_venue) continue;
+                // S14: one synthetic spread per symbol. Other multi-leg
+                // engines may see the same N-book; never stack a second pair
+                // while any leg is open or still in flight.
+                if (eng->multi_leg || eng->hidden_mode) {
+                    bool group_busy = false;
+                    for (const auto& e2 : engines) {
+                        if (e2.get() == eng || e2->symbol != eng->symbol)
+                            continue;
+                        if (!e2->multi_leg && !e2->hidden_mode) continue;
+                        if (e2->pair_locked || !e2->open_pos.empty() ||
+                            e2->keeper.busy(now_ns())) {
+                            group_busy = true;
+                            break;
+                        }
+                    }
+                    if (group_busy) continue;
+                }
+                // The triggering engine itself must be flat as well: after a
+                // hidden release it still carries the surviving primary leg.
+                if ((eng->multi_leg || eng->hidden_mode) &&
+                    (eng->pair_locked || !eng->open_pos.empty() ||
+                     eng->keeper.busy(now_ns())))
+                    continue;
                 if (eng->keeper.busy(now_ns())) continue; // own order in flight
 
                 // Twin engine for the mirror leg (stacking allowed — the twin
                 // may already carry legs; each fill is its own hedged ticket).
                 SymbolEngine* twin = nullptr;
-                if (eng->stg_type == "twoleg" && eng->hedge_mirror) {
-                    const std::uint32_t mirror_venue =
-                        eng->trade_venue == cfg.slow_venue_id
-                            ? cfg.legb_venue_id
-                            : cfg.slow_venue_id;
-                    for (const auto& e2 : engines)
-                        if (e2->symbol == eng->symbol &&
-                            e2->stg_type == "twoleg" &&
-                            e2->trade_venue == mirror_venue)
-                            twin = e2.get();
+                if ((eng->stg_type == "twoleg" ||
+                     eng->stg_type == "hidden") && eng->hedge_mirror) {
+                    if (sig->hedge_venue_id != 0 &&
+                        (eng->multi_leg || eng->hidden_mode)) {
+                        // S14/S15: the strategy chose the hedge venue.
+                        for (const auto& e2 : engines)
+                            if (e2->symbol == eng->symbol &&
+                                e2.get() != eng &&
+                                e2->trade_venue == sig->hedge_venue_id &&
+                                ((eng->multi_leg && e2->multi_leg) ||
+                                 (eng->hidden_mode && e2->hidden_mode)))
+                                twin = e2.get();
+                    } else if (eng->multi_leg) {
+                        // No explicit hedge venue: pick any sibling leg.
+                        for (const auto& e2 : engines)
+                            if (e2->symbol == eng->symbol &&
+                                e2.get() != eng && e2->multi_leg) {
+                                twin = e2.get();
+                                break;
+                            }
+                    } else if (eng->hidden_mode) {
+                        const auto& hp = hidden_plans[eng->symbol];
+                        for (const auto& e2 : engines)
+                            if (e2->symbol == eng->symbol &&
+                                e2.get() != eng && e2->hidden_mode &&
+                                e2->trade_venue == hp.hedge_venue)
+                                twin = e2.get();
+                    } else {
+                        const std::uint32_t mirror_venue =
+                            eng->trade_venue == cfg.slow_venue_id
+                                ? cfg.legb_venue_id
+                                : cfg.slow_venue_id;
+                        for (const auto& e2 : engines)
+                            if (e2->symbol == eng->symbol &&
+                                e2->stg_type == "twoleg" &&
+                                e2->trade_venue == mirror_venue)
+                                twin = e2.get();
+                    }
                     if (twin == nullptr || twin == eng) {
                         std::printf("SKIP  [%s] no twin engine for hedge pair\n",
                                     eng->name.c_str());
@@ -4121,7 +4822,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 bool sor_routed = false;
-                if (cfg.sor_enabled && eng->stg_type != "twoleg") {
+                if (cfg.sor_enabled && eng->stg_type != "twoleg" && eng->stg_type != "hidden") {
                     std::vector<hft::VenueQuote> qs;
                     for (const auto vid : sor_ids) {
                         const auto qit = venue_quotes.find(vid);
@@ -4229,7 +4930,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::vector<Lots> entry_parts;
-                if (cfg.ntrades > 1 && eng->stg_type != "twoleg" &&
+                if (cfg.ntrades > 1 && eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
                     !algo_enabled) {
                     const Lots vol_step = hft::volume_step_micro(vspec);
                     entry_parts = hft::split_volume(
@@ -4268,7 +4969,8 @@ int main(int argc, char** argv) {
                 // primary's broker RTT. Orphan protection lives in the report
                 // handler: one leg filled + sibling rejected = the filled leg
                 // is reverted immediately.
-                if (eng->stg_type == "twoleg" && eng->hedge_mirror &&
+                if ((eng->stg_type == "twoleg" ||
+                     eng->stg_type == "hidden") && eng->hedge_mirror &&
                     twin != nullptr) {
                     OrderRequest m{};
                     m.venue_id = twin->trade_venue;

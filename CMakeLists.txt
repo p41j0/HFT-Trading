@@ -71,6 +71,7 @@ add_library(hft_core
     src/market_data/tls_mbedtls.cpp
     src/market_data/ctrader_session.cpp
     src/strategy/momentum_arbitrage.cpp
+    src/strategy/multileg_spread.cpp
     src/strategy/two_leg_spread.cpp
     src/strategy/breakout.cpp
     src/strategy/imbalance.cpp

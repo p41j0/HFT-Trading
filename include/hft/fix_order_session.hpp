@@ -11,19 +11,23 @@
 //         150 ExecType (0=New, 4=Canceled, 8=Rejected, F=Trade),
 //         39 OrdStatus, 14 CumQty, 6 AvgPx, 151 LeavesQty, 58 Text
 //   35=0  Heartbeat, 35=1 TestRequest (echo tag 112), 35=5 Logout
-// Plain TCP here (many FIX order venues are IP-whitelisted plain sessions);
-// wrap with TlsSocket when the venue requires TLS.
+// Transport: plain TCP, or implicit TLS (cfg.ssl) via TlsSocket; FIX 4.4
+// payloads are identical either way. Needs a TLS order venue configured.
 #include "execution.hpp"
 #include "fix_session.hpp" // FixCodec
+#include "fix_log.hpp"
 
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace hft {
+
+class TlsSocket; // S24
 
 struct FixOrderVenueConfig {
     std::string   host;
@@ -35,6 +39,10 @@ struct FixOrderVenueConfig {
     std::string   target_sub_id;
     std::string   username;      // 553
     std::string   password;      // 554 — env FIXORDER_PASSWORD, never config
+    // S24: optional TLS transport + per-session FIX logs (554/925 redacted).
+    bool          ssl            = false;
+    std::string   tls_version    = "TLS12"; // TLS12/TLS11/TLS/SSL3
+    std::string   log_prefix;
     std::string   symbol;        // single-symbol value on NewOrderSingle
     int           heart_bt_int   = 30;
     // Multi-symbol: (TickData.symbol name, wire symbol on 55=)
@@ -89,6 +97,9 @@ private:
 
     FixOrderVenueConfig         cfg_;
     std::intptr_t               sock_ = -1;
+    std::unique_ptr<TlsSocket>  tls_;  // S24: non-null when cfg_.ssl
+    FixLog                      log_;  // S24: message + event logs
+    bool transport_up() const noexcept; // underlying socket/TLS is usable
     State                       state_ = State::Disconnected;
     std::int64_t                out_seq_ = 1;
     std::uint64_t               next_clordid_ = 1;

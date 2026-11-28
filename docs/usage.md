@@ -195,6 +195,40 @@ venue `slow_venue_id`/legB ditolak sebagai referensi, dan kedua kunci ini ditola
 di mode `twoleg`. `--check-config` mencetak `providers: fast=... signal=...
 exec=...`.
 
+MultiLegSpread (S14, N broker): `<SYM>.multileg_venues` berisi >= 3 venue id;
+`<SYM>.engines` harus berisi satu `twoleg` per venue dan
+`<SYM>.engine_venues` daftar id yang sama. Tiap venue wajib punya route EA +
+feed (`ea_port`/`ea_port_b`, atau `extra_ea_ports`/`extra_feed_ports` untuk
+venue 4+). Strategi memilih ask termurah dan bid terkaya dari seluruh N-book,
+lalu BUY di venue murah + mirror SELL di venue kaya; hanya satu pair per simbol.
+Keluar memakai `combined_target_points` seperti TwoLeg. Opsional:
+`<SYM>.multileg_multipliers` (CSV, mis. `1,1,0.1`) untuk menormalkan provider
+yang beda satuan harga, dan `<SYM>.multileg_confirm_ms` (persistence
+confirmation) agar pair yang sama harus bertahan di atas threshold sebelum
+entry. `--check-config` mencetak baris `multileg: ... venues=... confirm=...`.
+
+OneLegHidden (S15, 2 slow + 1 fast): `<SYM>.engines` tepat `hidden,hidden`;
+`engine_venues` tepat dua slow broker; venue FAST referensi ditentukan
+`hidden_fast_venue` (default `fast_venue_id`), primary/hedge lewat
+`hidden_primary_venue`/`hidden_hedge_venue`. Ketiganya harus beda dan tersedia
+di mode `twoleg` (FAST boleh dari `extra_feed_ports`). Selisih fast vs primary
+memicu entry bersamaan: primary sesuai arah sinyal, hedge berlawanan. Setelah
+`hidden_release_ms` (default `1000`) hedge ditutup; primary baru berjalan dengan
+exit `tpsl` biasa setelah broker mengonfirmasi hedge flat. S8/S10/SOR/NTrades
+sengaja tidak dipakai pada pair hidden;
+engine menjamin hedge ditutup bila primary flat lebih dulu dan sebaliknya.
+
+FIX TLS + log sesi (S24): `cfix_quote_ssl`, `cfix_trade_ssl`, `hftfeed_ssl`,
+`orderfix_ssl` membungkus sesi FIX terkait dengan implicit TLS pada port
+yang sama (verifikasi CA dari `third_party/ca-bundle.crt`, override env
+`HFT_CA_BUNDLE`). Versi protokol diatur `cfix_quote_tls`, `cfix_trade_tls`,
+`hftfeed_tls`, `orderfix_tls`; backend mbedTLS 3 yang di-vendor hanya mendukung
+TLS 1.2 sehingga nilai selain `TLS12` = fatal exit `2` (bukan fallback diam-diam
+ke TCP polos). `fix_log_enabled` + `fix_log_dir` (default `state/fixlog`)
+menulis per sesi `<session>-<host>.messages.current.log` dan
+`.event.current.log` (append, rotasi di luar engine) dengan tag 554/925 selalu
+di-redaksi. `--check-config` mencetak baris `fix tls: ...` tanpa secret.
+
 Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
 `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,

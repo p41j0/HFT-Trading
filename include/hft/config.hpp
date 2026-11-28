@@ -72,7 +72,8 @@ struct AppConfig {
     std::string   ctrader_account_id;                 // ctidTraderAccountId (decimal)
     std::string   ctrader_symbol_id   = "1";          // EURUSD on most servers
 
-    // cTrader FIX API (cFixApi) — quote + trade connections, plain TCP ports.
+    // cTrader FIX API (cFixApi) — quote + trade connections. Plain TCP by
+    // default; S24 <venue>_ssl switches a session to implicit TLS.
     // Password via env CFIXAPI_PASSWORD (never stored in config files).
     std::string   cfix_host           = "demo.cfixapi.com";
     std::uint16_t cfix_quote_port     = 5201;
@@ -82,6 +83,23 @@ struct AppConfig {
     std::string   cfix_sender_sub_id = "QUOTE";
     std::string   cfix_username       = "10139618";
     std::string   cfix_symbol         = "1";    // EURUSD numeric id on demo
+
+    // S24: TLS transport per FIX session (implicit TLS — wrap TCP directly).
+    // The vendored mbedTLS 3 backend only negotiates TLS 1.2, so the TLS11/
+    // TLS/SSL3 values are parsed but rejected with a clear runtime error
+    // instead of silently downgrading. FIX logs are one pair of files per
+    // session (<dir>/<session>.messages.current.log / .event.current.log)
+    // with tags 554 and 925 redacted; enable with fix_log_enabled.
+    bool          cfix_quote_ssl      = false;
+    std::string   cfix_quote_tls      = "TLS12"; // TLS12|TLS11|TLS|SSL3
+    bool          cfix_trade_ssl      = false;
+    std::string   cfix_trade_tls      = "TLS12";
+    bool          hftfeed_ssl         = false;
+    std::string   hftfeed_tls         = "TLS12";
+    bool          orderfix_ssl        = false;
+    std::string   orderfix_tls        = "TLS12";
+    bool          fix_log_enabled     = false;
+    std::string   fix_log_dir         = "state/fixlog";
 
     // Order execution venue: "stub" (default, offline synthetic fills) |
     // "ctrader" (market orders via the authenticated cTrader session) |

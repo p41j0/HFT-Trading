@@ -8,6 +8,15 @@
 
 namespace hft {
 
+// S24: minimum protocol accepted by the TLS handshake. The FIX transport
+// (quote and trade) chooses one per session; the default is TLS 1.2.
+enum class TlsVersion : std::uint8_t {
+    Tls12,
+    Tls11,
+    Tls10,
+    Ssl3,
+};
+
 class TlsSocket {
 public:
     TlsSocket();
@@ -18,6 +27,8 @@ public:
     // Blocking TCP connect (5 s timeout) + TLS handshake with automatic
     // certificate validation against the system store.
     bool connect(const std::string& host, std::uint16_t port);
+    bool connect(const std::string& host, std::uint16_t port,
+                 TlsVersion version, std::string* error = nullptr);
 
     // Pull decrypted plaintext: copies at most `max` bytes into out.
     // Returns bytes copied (0 = nothing available right now, -1 = error or

@@ -218,6 +218,39 @@ optional `EA_AUTH_TOKEN`).
   staleness gate needs every execution leg plus at least one reference
   provider. Provider ids `4,5,...` map to `extra_feed_ports`; ids are rejected
   in twoleg mode (the hedge owns both execution legs).
+- Multi-leg spread (S14): `<SYM>.multileg_venues` names >= 3 broker venues;
+  the per-symbol engine list must contain one `twoleg` engine per venue and
+  `<SYM>.engine_venues` the matching ids. Every venue needs an EA route/feed
+  (`ea_port`/`ea_port_b` or `extra_ea_ports`/`extra_feed_ports`). The strategy
+  picks the cheapest ask vs the richest bid across the whole N-book, BUYs the
+  cheap venue while the rich venue is mirrored SELL; one pair per symbol and
+  the same `combined_target_points` exit as TwoLeg. Optional
+  `<SYM>.multileg_multipliers` ("1,1,1"...) normalises a provider that
+  quotes in a different price unit, and `<SYM>.multileg_confirm_ms`
+  (confirmation persistence) delays entry until the same pair stays above the
+  threshold for that time. Example:
+  `"XAUUSDs.multileg_venues":"2,3,4", "XAUUSDs.engine_venues":"2,3,4",
+  "XAUUSDs.engines":"twoleg,twoleg,twoleg"`.
+- OneLegHidden (S15): `"XAUUSDs.engines":"hidden,hidden"` with exactly two
+  slow venues (`engine_venues`) and a third FAST reference venue
+  (`hidden_fast_venue`, default `fast_venue_id`). The FAST quote versus the
+  primary SLOW quote triggers a simultaneous entry on both slow brokers:
+  primary in the signal direction, hedge opposite. At `hidden_release_ms`
+  (default `1000`) the hedge leg is closed; once the broker confirms it flat,
+  the primary keeps running with the normal `tpsl` exit - the visible broker
+  history ends with one leg. The
+  venues must be distinct and available in `twoleg` mode; per-symbol keys
+  override the process-wide ones.
+- FIX TLS and session logs (S24): `<venue>_ssl` (`cfix_quote_ssl`,
+  `cfix_trade_ssl`, `hftfeed_ssl`, `orderfix_ssl`) wraps that session in
+  implicit TLS on the same port, with the usual CA verification
+  (`third_party/ca-bundle.crt`, override `HFT_CA_BUNDLE`). `<venue>_tls`
+  currently accepts `TLS12` only: the vendored mbedTLS 3 backend is TLS 1.2,
+  so any other value is a fatal startup error rather than a silent plain-TCP
+  downgrade. `fix_log_enabled` + `fix_log_dir` (default `state/fixlog`) write
+  `<session>-<host>.messages.current.log` / `.event.current.log`
+  pairs with tags 554 and 925 redacted; `--check-config` prints the effective
+  TLS/log settings (never passwords).
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.

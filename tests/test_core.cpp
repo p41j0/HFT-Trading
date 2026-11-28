@@ -10,9 +10,11 @@
 #include "hft/metrics.hpp"
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
+#include "hft/tls_socket.hpp"
 #include "hft/tick_writer.hpp"
 #include "hft/fix_order_session.hpp"
 #include "hft/fix_session.hpp"
+#include "hft/fix_log.hpp"
 #include "hft/market_data.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -180,6 +182,90 @@ int main() {
         }
         CHECK(m.ticks_seen() >= 2);
         CHECK(m.last_fast_bid() == 108520000);
+    }
+
+    // 3c-ter. S14 MultiLegSpread: N feeds, best cheap/rich pair, shared book.
+    {
+        auto book = std::make_shared<MultiLegPairBook>();
+        MultiLegSpreadStrategy ml(
+            {{2, 1.0}, {3, 1.0}, {4, 1.0}},
+            book, "EURUSD", 1000, 40, 20, 1);
+
+        // venue 3 is wide (25 pt) -> filtered out; venue 4 is rich.
+        ml.on_tick(make_tick(2, 108450000, 108455000));
+        ml.on_tick(make_tick(3, 108480000, 108505000));
+        CHECK(!ml.poll_signal().has_value());
+        ml.on_tick(make_tick(4, 108500000, 108505000));
+        const auto sig = ml.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) {
+            CHECK(sig->venue_id == 2);
+            CHECK(sig->hedge_venue_id == 4);
+            CHECK(sig->reference_price == 108455000);
+            CHECK(sig->edge_points == 45.0);
+            CHECK(sig->side == Side::Buy);
+        }
+        CHECK(ml.pair_entry_gap() == 45000); // frozen at signal evaluation
+
+        // Lock: long venue 2 / short venue 4, entry gap 45 pt.
+        ml.begin_pair_venues(45000, 2, 4);
+        ml.on_tick(make_tick(2, 108470000, 108475000));
+        ml.on_tick(make_tick(4, 108480000, 108485000));
+        CHECK(ml.pair_open());
+        CHECK(ml.pair_long_venue() == 2);
+        CHECK(ml.pair_short_venue() == 4);
+        // unwind = short ask - long bid = 108485000-108470000 = 15 pt -> +30.
+        CHECK(ml.dev_metric() == 30.0);
+        ml.end_pair(); // first leg closed
+        CHECK(ml.pair_open()); // sibling still holds the hedge
+        ml.end_pair();
+        CHECK(!ml.pair_open());
+    }
+
+    // 3c-quater. S15 OneLegHidden: fast trigger, two slow legs, release hedge.
+    {
+        auto state = std::make_shared<HiddenPairState>();
+        OneLegHiddenStrategy h(
+            1, 2, 3, state, "EURUSD", 1000, 25, 20, 1);
+        h.on_tick(make_tick(2, 108450000, 108452000));
+        h.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(!h.poll_signal().has_value()); // fast quote still missing
+        h.on_tick(make_tick(1, 108500000, 108500000));
+        auto hs = h.poll_signal();
+        CHECK(hs.has_value());
+        if (hs) {
+            CHECK(hs->venue_id == 2);
+            CHECK(hs->hedge_venue_id == 3);
+            CHECK(hs->side == Side::Buy);
+            CHECK(hs->reference_price == 108452000);
+            CHECK(hs->edge_points == 49.0);
+        }
+        CHECK(h.pair_entry_gap() == 49000); // frozen at signal evaluation
+
+        h.begin_pair(49000);
+        CHECK(h.pair_open());
+        CHECK(!h.released());
+        h.on_tick(make_tick(1, 108500000, 108500000));
+        CHECK(!h.poll_signal().has_value()); // hidden pair armed, no re-entry
+        h.release_hedge();
+        CHECK(h.released());
+        h.end_pair();
+        CHECK(!h.pair_open());
+
+        // Fast leads down -> SELL the primary slow leg.
+        h.on_tick(make_tick(1, 108400000, 108400000));
+        hs = h.poll_signal();
+        CHECK(hs.has_value());
+        if (hs) {
+            CHECK(hs->side == Side::Sell);
+            CHECK(hs->reference_price == 108450000);
+        }
+
+        // A wide hedge leg suppresses the trigger until it recovers.
+        h.on_tick(make_tick(3, 108450000, 108500000));
+        CHECK(!h.poll_signal().has_value());
+        h.on_tick(make_tick(3, 108450000, 108452000));
+        CHECK(h.poll_signal().has_value());
     }
 
     // 3d. Execution Control: total and consecutive counters latch independently.
@@ -894,7 +980,17 @@ int main() {
                        "\"trailing_step_points\":2,"
                        "\"protect_throttle_ms\":300,"
                        "\"fast_venues\":\"4\","
-                       "\"signal_venues\":\"5\"}", f);
+                       "\"signal_venues\":\"5\","
+                       "\"cfix_quote_ssl\":1,"
+                       "\"cfix_quote_tls\":\"TLS11\","
+                       "\"cfix_trade_ssl\":1,"
+                       "\"cfix_trade_tls\":\"TLS12\","
+                       "\"hftfeed_ssl\":1,"
+                       "\"hftfeed_tls\":\"TLS12\","
+                       "\"orderfix_ssl\":1,"
+                       "\"orderfix_tls\":\"TLS12\","
+                       "\"fix_log_enabled\":\"1\","
+                       "\"fix_log_dir\":\"state/testfixlog\"}", f);
             std::fclose(f);
         }
         const AppConfig cfg = load_app_config(path);
@@ -920,11 +1016,64 @@ int main() {
         CHECK(cfg.protect_throttle_ms == 300);
         CHECK(cfg.fast_venues == "4");
         CHECK(cfg.signal_venues == "5");
+        CHECK(cfg.cfix_quote_ssl);
+        CHECK(cfg.cfix_quote_tls == "TLS11");
+        CHECK(cfg.cfix_trade_ssl);
+        CHECK(cfg.cfix_trade_tls == "TLS12");
+        CHECK(cfg.hftfeed_ssl);
+        CHECK(cfg.hftfeed_tls == "TLS12");
+        CHECK(cfg.orderfix_ssl);
+        CHECK(cfg.orderfix_tls == "TLS12");
+        CHECK(cfg.fix_log_enabled);
+        CHECK(cfg.fix_log_dir == "state/testfixlog");
         CHECK(lookup_num(cfg.raw, "EURUSD.min_gap_points", 25) == 30.0);
         CHECK(lookup_num(cfg.raw, "GBPUSD.entry_dev_points", 30) == 40.0);
         CHECK(lookup_str(cfg.raw, "GBPUSD.strategy", "momentum") == "meanrev");
         CHECK(lookup_str(cfg.raw, "EURUSD.strategy", "momentum") == "momentum");
         std::remove(path);
+    }
+
+    // 22-bis. S24: FIX message log redacts 554/925 and renders SOH as '|'.
+    {
+        std::filesystem::remove_all("fixlog_test");
+        const std::string prefix = "fixlog_test/session";
+        {
+            FixLog log;
+            log.open(prefix);
+            CHECK(log.enabled());
+            const std::string frame = FixCodec::encode_frame(
+                "FIX.4.4", {"35=A", "554=SECRETPW", "925=NEWPW", "58=keep"});
+            log.message("OUT", frame, 12345);
+            log.event("unit test");
+        }
+        std::ifstream in(prefix + ".messages.current.log");
+        std::string text, line;
+        while (std::getline(in, line)) text += line;
+        CHECK(text.find("SECRETPW") == std::string::npos);
+        CHECK(text.find("NEWPW") == std::string::npos);
+        CHECK(text.find("554=***") != std::string::npos);
+        CHECK(text.find("925=***") != std::string::npos);
+        CHECK(text.find("58=keep") != std::string::npos);
+        CHECK(text.find("OUT") != std::string::npos);
+        CHECK(text.find('\x01') == std::string::npos);
+        std::ifstream ev(prefix + ".event.current.log");
+        std::string events, eline;
+        while (std::getline(ev, eline)) events += eline;
+        CHECK(events.find("log opened") != std::string::npos);
+        CHECK(events.find("unit test") != std::string::npos);
+        in.close();
+        ev.close();
+        std::filesystem::remove_all("fixlog_test");
+    }
+
+    // 22-ter. S24: legacy TLS protocol versions fail closed before any TCP
+    // connect (mbedTLS 3 backend requires TLS 1.2).
+    {
+        TlsSocket tls;
+        std::string error;
+        CHECK(!tls.connect("127.0.0.1", 1, TlsVersion::Tls11, &error));
+        CHECK(error.find("TLS12") != std::string::npos);
+        CHECK(!tls.ok());
     }
 
 

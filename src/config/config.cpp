@@ -81,6 +81,15 @@ std::uint16_t get_u16(const std::string& s, std::string_view key, std::uint16_t 
     return (v < 0.0 || v > 65535.0) ? def : static_cast<std::uint16_t>(v);
 }
 
+bool get_bool(const std::string& s, std::string_view key, bool def) {
+    const std::size_t p = key_pos(s, key);
+    if (p == std::string::npos) return def;
+    const std::string v = unquote(raw_value(s, p));
+    if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return false;
+    return def;
+}
+
 } // namespace
 
 // --- public per-symbol override lookups ---------------------------------------
@@ -146,6 +155,16 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.cfix_sender_sub_id = get_str(s, "cfix_sender_sub_id", cfg.cfix_sender_sub_id);
     cfg.cfix_username      = get_str(s, "cfix_username", cfg.cfix_username);
     cfg.cfix_symbol        = get_str(s, "cfix_symbol", cfg.cfix_symbol);
+    cfg.cfix_quote_ssl     = get_bool(s, "cfix_quote_ssl", cfg.cfix_quote_ssl);
+    cfg.cfix_quote_tls     = get_str(s, "cfix_quote_tls", cfg.cfix_quote_tls);
+    cfg.cfix_trade_ssl     = get_bool(s, "cfix_trade_ssl", cfg.cfix_trade_ssl);
+    cfg.cfix_trade_tls     = get_str(s, "cfix_trade_tls", cfg.cfix_trade_tls);
+    cfg.hftfeed_ssl        = get_bool(s, "hftfeed_ssl", cfg.hftfeed_ssl);
+    cfg.hftfeed_tls        = get_str(s, "hftfeed_tls", cfg.hftfeed_tls);
+    cfg.orderfix_ssl       = get_bool(s, "orderfix_ssl", cfg.orderfix_ssl);
+    cfg.orderfix_tls       = get_str(s, "orderfix_tls", cfg.orderfix_tls);
+    cfg.fix_log_enabled    = get_bool(s, "fix_log_enabled", cfg.fix_log_enabled);
+    cfg.fix_log_dir        = get_str(s, "fix_log_dir", cfg.fix_log_dir);
 
     // WP7 cost model + protective guards + holding-time masking (Phase 0).
     cfg.signal_mode       = get_int(s, "signal_mode", cfg.signal_mode);

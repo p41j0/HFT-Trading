@@ -7,6 +7,7 @@
 #include "types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -24,6 +25,9 @@ struct Signal {
     // arbitrage families, deviation for meanrev). 0 = not reported; the
     // engine then falls back to its configured minimum gap.
     double        edge_points     = 0.0;
+    // S14 MultiLegSpread: venue that must take the opposite leg. 0 = derive
+    // the hedge venue from the strategy/engine pairing (classic TwoLeg).
+    std::uint32_t hedge_venue_id  = 0;
 };
 
 class IStrategy {
@@ -130,6 +134,158 @@ private:
     int                   signal_mode_ = 1;
     double                commission_points_ = 0.0;
     std::uint64_t         ticks_seen_      = 0;
+    std::optional<Signal> pending_;
+};
+
+// S14 MultiLegSpread: one synthetic spread over N broker feeds. All legs are
+// quoted with the same fixed-point scale (optional per-leg price_multiplier
+// normalises a venue that quotes in a different price unit). Entry picks the
+// cheapest ask and the richest bid; execution is BUY on the cheap venue plus a
+// mirrored SELL on the rich venue (Signal::hedge_venue_id). Additional legs
+// are references: they improve venue selection without adding unhedged
+// exposure. pair_state is shared by every engine of the same symbol so only
+// one pair can be opened/closed as a unit.
+struct MultiLegVenueSpec {
+    std::uint32_t venue_id         = 0;
+    double        price_multiplier = 1.0; // normalized_px = raw_px * multiplier
+};
+
+struct MultiLegPairBook {
+    bool          open       = false;
+    int           open_legs  = 0;
+    Px            entry_gap  = 0;
+    std::uint32_t long_venue = 0;
+    std::uint32_t short_venue = 0;
+};
+
+class MultiLegSpreadStrategy final : public IStrategy {
+public:
+    MultiLegSpreadStrategy(std::vector<MultiLegVenueSpec> venues,
+                           std::shared_ptr<MultiLegPairBook> book,
+                           const char*   symbol,
+                           std::int64_t  point_px,
+                           std::int64_t  min_gap_points,
+                           std::int64_t  max_spread_points,
+                           Lots          lot_micro,
+                           Nanos         confirm_ns = 0);
+
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+
+    double dev_metric() const override; // combined pair profit in points
+    const char* symbol_name() const override { return symbol_; }
+    double last_gap_points() const noexcept { return last_gap_points_; }
+    std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    bool pair_open() const noexcept { return book_ && book_->open; }
+    Px   pair_entry_gap() const noexcept {
+        return book_ ? book_->entry_gap : 0;
+    }
+    int pair_kind() const noexcept { return 0; } // long cheap / short rich
+    std::uint32_t pair_long_venue() const noexcept {
+        return book_ ? book_->long_venue : 0;
+    }
+    std::uint32_t pair_short_venue() const noexcept {
+        return book_ ? book_->short_venue : 0;
+    }
+    const std::vector<MultiLegVenueSpec>& venues() const noexcept {
+        return venues_;
+    }
+    // Lock a RESTORED pair (venue ids come from the journal).
+    void begin_pair_venues(Px entry_gap, std::uint32_t long_venue,
+                           std::uint32_t short_venue) noexcept;
+    void end_pair() noexcept;
+
+private:
+    struct Leg {
+        TickData quote{};
+        Px       norm_bid = 0;
+        Px       norm_ask = 0;
+        bool     have     = false;
+    };
+    void evaluate();
+    Px normalize(Px px, double mult) const noexcept;
+
+    std::vector<MultiLegVenueSpec> venues_;
+    std::shared_ptr<MultiLegPairBook> book_;
+    std::vector<Leg> legs_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  min_gap_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    Nanos         confirm_ns_;
+    std::size_t   cand_cheap_ = 0;
+    std::size_t   cand_rich_  = 0;
+    Nanos         cand_since_ns_ = 0;
+    double        last_gap_points_ = 0.0;
+    std::uint64_t ticks_seen_ = 0;
+    std::optional<Signal> pending_;
+};
+
+// S15 OneLegHidden: two SLOW brokers + one FAST trigger. Entry opens the
+// primary slow leg and the opposite hedge leg on the second slow broker at the
+// same time (hidden: net exposure ~0). After hidden_release_ns the hedge leg is
+// closed and the primary leg is left running as a normal one-leg position, so
+// the broker only ever sees a one-leg entry for the final directional trade.
+struct HiddenPairState {
+    bool active   = false;
+    bool released = false;
+};
+
+class OneLegHiddenStrategy final : public IStrategy {
+public:
+    OneLegHiddenStrategy(std::uint32_t fast_venue,
+                         std::uint32_t primary_venue,
+                         std::uint32_t hedge_venue,
+                         std::shared_ptr<HiddenPairState> state,
+                         const char*   symbol,
+                         std::int64_t  point_px,
+                         std::int64_t  trigger_points,
+                         std::int64_t  max_spread_points,
+                         Lots          lot_micro);
+
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+
+    double dev_metric() const override { return 0.0; }
+    const char* symbol_name() const override { return symbol_; }
+    double last_gap_points() const noexcept { return last_gap_points_; }
+    std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    std::uint32_t fast_venue() const noexcept { return fast_venue_; }
+    std::uint32_t primary_venue() const noexcept { return primary_venue_; }
+    std::uint32_t hedge_venue() const noexcept { return hedge_venue_; }
+    bool pair_open() const noexcept { return state_ && state_->active; }
+    bool released() const noexcept { return state_ && state_->released; }
+    Px   pair_entry_gap() const noexcept { return entry_gap_; }
+
+    // Main's pair-lock / release / flat handshake.
+    void begin_pair() noexcept;
+    void begin_pair(Px entry_gap) noexcept;
+    void release_hedge() noexcept;
+    void end_pair() noexcept;
+
+private:
+    void evaluate();
+
+    std::uint32_t fast_venue_;
+    std::uint32_t primary_venue_;
+    std::uint32_t hedge_venue_;
+    std::shared_ptr<HiddenPairState> state_;
+    char          symbol_[12];
+    std::int64_t  point_px_;
+    std::int64_t  trigger_points_;
+    std::int64_t  max_spread_points_;
+    Lots          lot_micro_;
+    Px            entry_gap_ = 0;
+    double        last_gap_points_ = 0.0;
+    std::uint64_t ticks_seen_ = 0;
+
+    bool     have_fast_ = false;
+    bool     have_primary_ = false;
+    bool     have_hedge_ = false;
+    TickData fast_{};
+    TickData primary_{};
+    TickData hedge_{};
     std::optional<Signal> pending_;
 };
 

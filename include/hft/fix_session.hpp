@@ -15,8 +15,10 @@
 //   - limits: 1 session/account, 64 subscriptions, 50 msgs/sec, 4096-byte max
 #include "market_data.hpp"
 #include "order_book.hpp"
+#include "fix_log.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -90,6 +92,12 @@ struct FixSessionConfig {
     std::string   target_sub_id   = "QUOTE";     // 57=
     std::string   username;                      // 553= portal e-mail / trader login
     std::string   password;                      // 554= NEVER stored in config files
+    // S24: TLS transport (FixSessionConfig.ssl + version). log_prefix enables
+    // <prefix>.messages.current.log / <prefix>.event.current.log; fields 554
+    // and 925 are always redacted there.
+    bool          ssl            = false;
+    std::string   tls_version    = "TLS12";      // TLS12/TLS11/TLS/SSL3
+    std::string   log_prefix;                    // empty = FIX logs off
     int           heart_bt_int    = 30;          // 108= clamped to 5..60 by hftfeed
     // cTrader FIX API requires MDUpdateType 265=1 (only incremental refresh
     // is supported); hftfeed rejects unknown tags — keep it opt-in.
@@ -109,6 +117,7 @@ struct FixSessionConfig {
 // State machine: Disconnected -> connect+logon -> LogonSent -> subscribe on
 // 35=A ack -> Subscribed (35=W snapshots into the TickBuffer; heartbeats).
 // Reconnects with a short backoff after any failure or 35=5 logout.
+class TlsSocket; // S24: TLS transport lives in tls_socket.hpp (mbedTLS backend)
 class FixMarketDataSession final : public IMarketDataSource {
 public:
     // venue_id: TickData.venue_id; symbol key ("1013") gets mapped to
@@ -160,6 +169,9 @@ private:
     std::uint64_t       gap_resyncs_ = 0;
     std::uint64_t       dupes_     = 0;
     std::intptr_t       sock_ = -1;
+    std::unique_ptr<TlsSocket> tls_; // S24: non-null when cfg_.ssl
+    FixLog              log_;       // S24: per-session message/event logs
+    bool connected() const noexcept; // raw socket OR TLS transport
     State               state_ = State::Disconnected;
     Nanos               last_rx_ns_ = 0;
     Nanos               last_tx_ns_ = 0;

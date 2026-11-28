@@ -163,6 +163,18 @@ void TlsSocket::close() {
 }
 
 bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
+    return connect(host, port, TlsVersion::Tls12, nullptr);
+}
+
+bool TlsSocket::connect(const std::string& host, std::uint16_t port,
+                        TlsVersion version, std::string* error) {
+    if (error != nullptr) error->clear();
+    if (version != TlsVersion::Tls12) {
+        if (error != nullptr) *error =
+            "TLS11/TLS/SSL3 unsupported: mbedTLS 3 backend requires TLS12";
+        TLS_LOG("tls: requested legacy protocol version - unsupported\n");
+        return false;
+    }
     Impl& s = *impl_;
 #ifdef _WIN32
     wsa();
@@ -176,7 +188,10 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
     addrinfo* res     = nullptr;
     char      port_s[8];
     std::snprintf(port_s, sizeof(port_s), "%u", static_cast<unsigned>(port));
-    if (getaddrinfo(host.c_str(), port_s, &hints, &res) != 0 || !res) return false;
+    if (getaddrinfo(host.c_str(), port_s, &hints, &res) != 0 || !res) {
+        if (error != nullptr) *error = "TCP resolve failed";
+        return false;
+    }
 
     std::intptr_t fd;
     {
@@ -189,6 +204,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
 #endif
     }
     if (fd < 0) {
+        if (error != nullptr) *error = "socket() failed";
         freeaddrinfo(res);
         return false;
     }
@@ -221,6 +237,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
     }
     freeaddrinfo(res);
     if (!up) {
+        if (error != nullptr) *error = "TCP connect failed or timed out";
 #ifdef _WIN32
         closesocket(static_cast<SOCKET>(static_cast<std::uintptr_t>(fd)));
 #else
@@ -243,6 +260,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
                               reinterpret_cast<const unsigned char*>(pers),
                               sizeof(pers) - 1) != 0) {
         TLS_LOG("tls: ctr_drbg_seed failed\n");
+        if (error != nullptr) *error = "ctr_drbg_seed failed";
         close();
         return false;
     }
@@ -251,6 +269,8 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
     if (!ca_path || !*ca_path) ca_path = kDefaultCaBundle;
     if (mbedtls_x509_crt_parse_file(&s.cacert, ca_path) != 0) {
         TLS_LOG("tls: CA bundle parse failed (%s)\n", ca_path);
+        if (error != nullptr) *error =
+            std::string("CA bundle parse failed: ") + ca_path;
         close();
         return false;
     }
@@ -258,6 +278,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
     if (mbedtls_ssl_config_defaults(&s.conf, MBEDTLS_SSL_IS_CLIENT,
                                     MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+        if (error != nullptr) *error = "ssl_config_defaults failed";
         close();
         return false;
     }
@@ -274,6 +295,7 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
 
     if (mbedtls_ssl_setup(&s.ssl, &s.conf) != 0 ||
         mbedtls_ssl_set_hostname(&s.ssl, host.c_str()) != 0) {
+        if (error != nullptr) *error = "ssl_setup/set_hostname failed";
         close();
         return false;
     }
@@ -291,21 +313,25 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port) {
             continue;
         if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
             TLS_LOG("tls: handshake timeout\n");
+            if (error != nullptr) *error = "TLS handshake timeout";
             close();
             return false;
         }
         TLS_LOG("tls: handshake failed -0x%04X\n", static_cast<unsigned>(-ret));
+        if (error != nullptr) *error = "TLS handshake failed";
         close();
         return false;
     }
     if (ret != 0) {
         TLS_LOG("tls: handshake polls exhausted\n");
+        if (error != nullptr) *error = "TLS handshake polls exhausted";
         close();
         return false;
     }
     const std::uint32_t vr = mbedtls_ssl_get_verify_result(&s.ssl);
     if (vr != 0) {
         TLS_LOG("tls: certificate verify failed 0x%08X\n", vr);
+        if (error != nullptr) *error = "certificate verify failed";
         close();
         return false;
     }

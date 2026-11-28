@@ -1,4 +1,5 @@
 #include "hft/fix_order_session.hpp"
+#include "hft/tls_socket.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -155,13 +156,20 @@ FixOrderSession::FixOrderSession(FixOrderVenueConfig cfg) : cfg_(std::move(cfg))
 #endif
     if (cfg_.heart_bt_int < 5) cfg_.heart_bt_int = 5;
     if (cfg_.heart_bt_int > 60) cfg_.heart_bt_int = 60;
+    log_.open(cfg_.log_prefix); // S24: per-session FIX logs (may be empty)
 }
 
 FixOrderSession::~FixOrderSession() { close_socket(); }
 
+bool FixOrderSession::transport_up() const noexcept {
+    if (cfg_.ssl) return tls_ != nullptr && tls_->ok();
+    return sock_ >= 0;
+}
+
 std::string FixOrderSession::fix_timestamp() { return fix_timestamp_utc(); }
 
 void FixOrderSession::close_socket(Nanos retry_delay_ns) {
+    if (tls_) tls_->close();
 #ifdef _WIN32
     if (sock_ >= 0) closesocket(static_cast<SOCKET>(sock_));
 #else
@@ -185,24 +193,82 @@ std::vector<std::string> FixOrderSession::header(const char* msg_type) {
 }
 
 void FixOrderSession::send_frame(std::vector<std::string> fields) {
-    if (sock_ < 0) return;
+    if (!transport_up()) return;
     const std::string wire = FixCodec::encode_frame(cfg_.begin_string, fields);
+    bool failed = false;
+    if (cfg_.ssl) {
+        failed = !tls_->send_all(wire.c_str(), wire.size());
+    } else {
 #ifdef _WIN32
-    const int n = ::send(static_cast<SOCKET>(sock_), wire.c_str(),
-                         static_cast<int>(wire.size()), 0);
+        const int n = ::send(static_cast<SOCKET>(sock_), wire.c_str(),
+                             static_cast<int>(wire.size()), 0);
+        failed = n == SOCKET_ERROR;
 #else
-    const auto n = ::send(static_cast<int>(sock_), wire.c_str(), wire.size(),
-                          MSG_NOSIGNAL);
+        const auto n = ::send(static_cast<int>(sock_), wire.c_str(), wire.size(),
+                              MSG_NOSIGNAL);
+        failed = n < 0;
 #endif
+    }
     last_tx_ns_ = now_ns();
-#ifdef _WIN32
-    if (n == SOCKET_ERROR) close_socket(5000000000LL);
-#else
-    if (n < 0) close_socket(5000000000LL);
-#endif
+    log_.message("OUT", wire, last_tx_ns_);
+    if (failed) close_socket(5000000000LL);
 }
 
 void FixOrderSession::connect_and_logon() {
+    // S24: TLS transport. No plain-TCP fallback when ssl is requested: an
+    // order venue that expects TLS must never receive an unencrypted logon.
+    if (cfg_.ssl) {
+        TlsVersion version = TlsVersion::Tls12;
+        if (cfg_.tls_version.empty() || cfg_.tls_version == "TLS12") {
+            version = TlsVersion::Tls12;
+        } else if (cfg_.tls_version == "TLS11") {
+            version = TlsVersion::Tls11;
+        } else if (cfg_.tls_version == "TLS") {
+            version = TlsVersion::Tls10;
+        } else if (cfg_.tls_version == "SSL3") {
+            version = TlsVersion::Ssl3;
+        } else {
+            log_.event("TLS invalid version: " + cfg_.tls_version);
+            std::printf("fixorder: invalid tls_version '%s' - reconnect in 5s\n",
+                        cfg_.tls_version.c_str());
+            next_retry_ns_ = now_ns() + 5000000000LL;
+            return;
+        }
+        if (!tls_) tls_ = std::make_unique<TlsSocket>();
+        std::string tls_error;
+        if (!tls_->connect(cfg_.host, cfg_.port, version, &tls_error)) {
+            log_.event("TLS connect failed: " + tls_error);
+            std::printf("fixorder: TLS connect failed %s:%u (%s) - reconnect in 5s\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port),
+                        tls_error.c_str());
+            next_retry_ns_ = now_ns() + 5000000000LL;
+            return;
+        }
+        codec_.reset();
+        in_seq_.reset(1);
+        sent_ns_.clear();
+        log_.event("TLS connected " + cfg_.host + ":" +
+                   std::to_string(cfg_.port));
+        if (cfg_.password.empty())
+            std::printf("fixorder: WARNING empty password for %s:%u "
+                        "(set CFIXAPI_PASSWORD or the Connections window)\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+        out_seq_ = 1;
+        auto f   = header("A");
+        f.push_back("98=0");
+        f.push_back("108=" + std::to_string(cfg_.heart_bt_int));
+        f.push_back("141=Y");
+        f.push_back("553=" + cfg_.username);
+        f.push_back("554=" + cfg_.password);
+        send_frame(std::move(f));
+        if (transport_up()) {
+            state_ = State::LogonSent;
+            std::printf("fixorder: TLS connected %s:%u - logon sent\n",
+                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+        }
+        return;
+    }
+
     addrinfo  hints{};
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -270,6 +336,8 @@ void FixOrderSession::connect_and_logon() {
     codec_.reset();
     in_seq_.reset(1);
     sent_ns_.clear(); // orders from the previous session will never report
+    log_.event("TCP connected " + cfg_.host + ":" +
+               std::to_string(cfg_.port));
 
     if (cfg_.password.empty())
         std::printf("fixorder: WARNING empty password for %s:%u "
@@ -285,7 +353,7 @@ void FixOrderSession::connect_and_logon() {
     f.push_back("553=" + cfg_.username);
     f.push_back("554=" + cfg_.password);
     send_frame(std::move(f));
-    if (sock_ >= 0) {
+    if (transport_up()) {
         state_ = State::LogonSent;
         std::printf("fixorder: connected %s:%u - logon sent\n",
                     cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
@@ -392,43 +460,63 @@ void FixOrderSession::handle_frame(const std::string& frame) {
 }
 
 void FixOrderSession::drain_socket() {
-    if (sock_ < 0) return;
+    if (!transport_up()) return;
     char                     buf[4096];
     std::vector<std::string> frames;
     for (int i = 0; i < 16; ++i) {
+        int  n = 0;
+        bool closed = false;
+        if (cfg_.ssl) {
+            n = tls_->recv(buf, sizeof(buf));
+            if (n < 0) {
+                std::printf("fixorder: TLS closed %s:%u - reconnect in 2s\n",
+                            cfg_.host.c_str(),
+                            static_cast<unsigned>(cfg_.port));
+                close_socket(2000000000LL);
+                closed = true;
+            } else if (n == 0) {
+                break; // WANT_READ: no plaintext available this poll
+            }
+        } else {
 #ifdef _WIN32
-        const int n = ::recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
-        const int err = n < 0 ? WSAGetLastError() : 0;
-        const bool would_block = err == WSAEWOULDBLOCK || err == WSAEINTR;
+            n = ::recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
+            const int err = n < 0 ? WSAGetLastError() : 0;
+            const bool would_block = err == WSAEWOULDBLOCK || err == WSAEINTR;
 #else
-        const auto n = ::recv(static_cast<int>(sock_), buf, sizeof(buf), 0);
-        const int err = n < 0 ? errno : 0;
-        const bool would_block = err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
+            const auto raw_n = ::recv(static_cast<int>(sock_), buf, sizeof(buf), 0);
+            n = static_cast<int>(raw_n);
+            const int err = n < 0 ? errno : 0;
+            const bool would_block =
+                err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
 #endif
-        if (n == 0) {
-            // Peer FIN — close now so the next send_order() reconnects
-            // instead of writing into a half-closed socket forever.
-            std::printf("fixorder: peer closed %s:%u - reconnect in 2s\n",
-                        cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-            close_socket(2000000000LL);
-            break;
+            if (n == 0) {
+                // Peer FIN — close now so the next send_order() reconnects
+                // instead of writing into a half-closed socket forever.
+                std::printf("fixorder: peer closed %s:%u - reconnect in 2s\n",
+                            cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+                close_socket(2000000000LL);
+                closed = true;
+            } else if (n < 0) {
+                if (would_block) break; // no more data this poll
+                std::printf("fixorder: recv error %d %s:%u - reconnect in 2s\n",
+                            err, cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+                close_socket(2000000000LL);
+                closed = true;
+            }
         }
-        if (n < 0) {
-            if (would_block) break; // no more data this poll
-            std::printf("fixorder: recv error %d %s:%u - reconnect in 2s\n",
-                        err, cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-            close_socket(2000000000LL);
-            break;
-        }
+        if (closed) break;
         frames.clear();
         codec_.extract_frames(buf, static_cast<std::size_t>(n), frames);
-        for (const auto& f : frames) handle_frame(f);
-        if (sock_ < 0) break;
+        for (const auto& f : frames) {
+            log_.message("IN", f, now_ns());
+            handle_frame(f);
+        }
+        if (!transport_up()) break;
     }
 
     // Logon ack timeout: a silent peer after our logon must not pin the
     // session in LogonSent forever — drop it and let ensure_connected retry.
-    if (sock_ >= 0 && state_ == State::LogonSent &&
+    if (transport_up() && state_ == State::LogonSent &&
         now_ns() - last_tx_ns_ >= 10000000000LL) {
         std::printf("fixorder: logon ack timeout %s:%u - reconnect in 2s\n",
                     cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
@@ -436,7 +524,7 @@ void FixOrderSession::drain_socket() {
     }
 
     // heartbeat after HeartBtInt of silence
-    if (sock_ >= 0 && state_ == State::LoggedOn &&
+    if (transport_up() && state_ == State::LoggedOn &&
         now_ns() - std::max<Nanos>(last_tx_ns_, last_rx_ns_) >=
             static_cast<Nanos>(cfg_.heart_bt_int) * 1000000000LL) {
         send_frame(header("0"));
@@ -445,14 +533,14 @@ void FixOrderSession::drain_socket() {
 
 bool FixOrderSession::ensure_connected() {
     if (state_ == State::LoggedOn) return true;
-    if (sock_ < 0) {
+    if (!transport_up()) {
         if (now_ns() < next_retry_ns_) return false;
         connect_and_logon();
-        if (sock_ < 0) return false;
+        if (!transport_up()) return false;
     }
     // wait (bounded) for the logon acknowledgement
     const auto deadline = now_ns() + 2000000000LL;
-    while (state_ != State::LoggedOn && now_ns() < deadline && sock_ >= 0) {
+    while (state_ != State::LoggedOn && now_ns() < deadline && transport_up()) {
         drain_socket();
         if (state_ != State::LoggedOn)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
