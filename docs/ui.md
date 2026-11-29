@@ -312,8 +312,8 @@ account/host, ready/entries, point, stale limit). Temporary UI state
 
 Profile manager plus the only engine launcher in the UI.
 
-- Sub-tabs: `MT5`, `cTrade`, `Catalogue (S1)`, `FIX 4.4 - postponed`,
-  `Strategy Trading`.
+- Sub-tabs: `MT5`, `cTrade`, `Catalogue (S1)`, `Connectors (S25)`,
+  `FIX 4.4 - postponed`, `Strategy Trading`.
 - `+` creates a draft. **Save** writes it, **Delete** removes it after
   confirmation. Delete is disabled for a draft that was never saved.
 - MT5: Profile name, Feeder port (MqlPriceFeeder), Executor port
@@ -353,6 +353,29 @@ Profile manager plus the only engine launcher in the UI.
     `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt`; it contains no
     account, login, password, token or DPAPI value.
   - The saved MT5/cTrade lists share a case-insensitive name filter.
+- **Connectors (S25)** is an offline connector-SDK catalogue, not a second
+  launcher. It covers all 41 WP7 connector pages plus the native adapters and
+  labels each row `native` (adapter exists in this repository), `template`
+  (validated routing text exists, venue not certified), `catalogued` (WP7 page
+  has no settings body here or this phase ships no template) or `deferred`
+  (remote relay, out of scope). Filters: free text, family (FIX, cTrader, API,
+  ITCH, EA, server, feed, replay, remote, universal) and maturity; sort by name,
+  maturity or protocol.
+  - Selecting a row shows the protocol/flow/source/notes and a routing form
+    for its family. **Validate** checks required fields and prints
+    `READY`/`BLOCKED`; **READY** means only that the offline template is
+    complete. **Render template** produces bounded ASCII key=value text
+    (FIX 4.4 session, crypto REST+WebSocket endpoints, ITCH transport, MT4/MT5
+    EA bridge or cTrader Open API); **Copy** moves that text to the clipboard.
+    Nothing is written to disk, no profile is created and no socket is opened.
+  - Credential inputs are environment-variable NAMES only (password, API key,
+    API secret, EA token, client secret, access token). Lowercase, punctuation,
+    spaces and `=` are rejected; the tab renders the NAME and never asks for the
+    value. EA rows must bind a loopback host and distinct feeder/executor ports.
+  - The `template` label is honest breadth, not live parity: no venue logon,
+    quote subscription, order, Trades Discovery check or certification is
+    performed here. The native labels map to the existing engine connectors
+    (`cfix`, `ctrader`, `fix`, `ea`, `udp`, `dpdk`, `replay`).
 - FIX 4.4: the requested form is visible read-only (Profile name, Host,
   Port, Transport, Protocol, SenderCompID, TargetCompID, SenderSubID,
   TargetSubID, Username, Password, HeartBtInt); Save/Delete are disabled.
@@ -609,6 +632,17 @@ and similar ASCII are expected (the name is appended verbatim).
   flag found in the export. The final Trades Discovery check stays in the live
   terminal/broker session after market open. Probe latency is session-only and
   is not persisted.
+- Connectors (S25) is an offline descriptor/template surface: it opens no
+  socket, reads no credential and persists nothing. `native` rows point at
+  adapters already in this repository (IC Markets cFIX, cTrader, generic
+  FIX/hftfeed, MT5 EA, UDP/DPDK, replay); every other row is `template`
+  (validated routing text only), `catalogued` (no settings body or wire codec)
+  or `deferred` (remote relay). This phase adds no venue adapter:
+  Binance/Bitfinex crypto, FastMatch ITCH, LMAX/PrimeXM/oneZero/Integral/
+  FlexTrade/Fortex/Dukascopy/Saxo/CFH/Exante/Celer/CBOE/Euronext/dxFeed, M4/M5
+  server bridges and MQL4 EAs are not implemented or certified. Live logon,
+  quote subscription, order routing and Trades Discovery remain deferred until
+  market open with real accounts.
 - S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally out of
   scope for this UI. There is no remote control surface beyond the local
   shared-memory command ring.

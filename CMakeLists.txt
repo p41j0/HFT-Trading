@@ -94,6 +94,7 @@ add_library(hft_core
     src/config/provider_registry.cpp
     src/config/strategy_instance.cpp
     src/config/connection_catalogue.cpp
+    src/config/connector_catalogue.cpp
     src/ui/ui_bridge.cpp
     src/ui/ui_bridge_v3.cpp
     src/ui/ui_meta.cpp
@@ -174,6 +175,11 @@ add_test(NAME strategy_instance COMMAND hft_tests_strategy_instance
 add_executable(hft_tests_connection_catalogue tests/test_connection_catalogue.cpp)
 target_link_libraries(hft_tests_connection_catalogue PRIVATE hft_core)
 add_test(NAME connection_catalogue COMMAND hft_tests_connection_catalogue
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(hft_tests_connector_catalogue tests/test_connector_catalogue.cpp)
+target_link_libraries(hft_tests_connector_catalogue PRIVATE hft_core)
+add_test(NAME connector_catalogue COMMAND hft_tests_connector_catalogue
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(hft_tests_roadmap tests/test_roadmap.cpp)

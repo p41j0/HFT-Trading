@@ -33,6 +33,11 @@ Live-verified on demo accounts (2026-11-21..23):
   latency-sort credential-free routing rows, prefill MT5/cTrade forms with an
   unsaved-edit guard, and run explicit offline readiness checks. Live Trades
   Discovery and terminal/broker checks stay deferred until market open.
+  Connections also carries **Connector SDK (S25)**: a catalogue of all 41 WP7
+  connector pages plus the native adapters, each labelled native / template /
+  catalogued / deferred, with validated offline routing templates for FIX 4.4,
+  crypto REST+WebSocket, ITCH, MT4/MT5 EA and cTrader Open API. A template opens
+  no socket, stores no credential and is not venue certification.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
@@ -72,6 +77,19 @@ Discovery as deferred; **Ping** is an explicit TCP connect with no payload.
 Rows live in `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` outside the
 repo and never contain logins, passwords or latency values.
 
+**Connector SDK (S25)** in Connections is an offline breadth catalogue, not a
+live adapter switch. It lists all 41 WP7 connector pages plus the native
+adapters, labels each row `native` / `template` / `catalogued` / `deferred`, and
+validates a routing spec before rendering bounded ASCII starter text for
+FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA or cTrader Open API. `native`
+means the adapter exists in this repository (cFIX, cTrader, generic FIX, MT5 EA,
+UDP/DPDK, replay); `template` means only the offline text exists and the venue
+has not been certified. A `READY` result means the template fields are
+complete, never that a logon, quote or Trades Discovery check passed. Password,
+API-key and token inputs accept environment-variable NAMES only; only the
+NAME is rendered and nothing is persisted. Live venue work stays deferred until
+market opens with the real accounts.
+
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
 
@@ -101,7 +119,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
   playbooks, recovery procedures.
 - `docs/ui.md` — desktop UI (UI-P0 + UI-P1/P2): layout, tokens,
   identity/observer, named connections + START TRADING, catalogue analyzer,
-  feed & guard panels, flatten safety, workspace/Schedule, Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
+  connector SDK, feed & guard panels, flatten safety, workspace/Schedule,
+  Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 - `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
@@ -115,6 +134,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
                                    hft_tests, hft_tests_provider,
                                    hft_tests_strategy_instance,
                                    hft_tests_connection_catalogue,
+                                   hft_tests_connector_catalogue,
                                    hft_tests_roadmap
     include/hft/
       types.hpp                    fixed-point Px (1e-8) / Lots (1e-2) + parse
@@ -139,6 +159,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       connections.hpp              legacy single DPAPI profile store
       connection_profiles.hpp      named MT5/cTrade DPAPI profiles (outside repo)
       connection_catalogue.hpp    S1 credential-free MT5 server catalogue
+      connector_catalogue.hpp     S25 offline connector descriptors + templates
       metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
@@ -148,6 +169,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     tests/test_core.cpp            core suite (39)
     tests/test_provider_registry.cpp  S2 registry/Start gate suite
     tests/test_strategy_instance.cpp   S3 tab/preset/clone suite
+    tests/test_connection_catalogue.cpp S1 MT5 server catalogue suite
+    tests/test_connector_catalogue.cpp  S25 connector SDK/template suite
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)

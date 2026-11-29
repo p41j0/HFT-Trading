@@ -3,6 +3,7 @@
 #include "hft/config.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
+#include "hft/connector_catalogue.hpp"
 #include "hft/types.hpp"
 
 #include <imgui.h>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace hft::ui {
@@ -95,6 +97,29 @@ char                        g_cat_note[192] = {};
 std::string                 g_saved_filter;
 int                         g_open_tab = 0;
 bool                        g_cat_delete_requested = false;
+
+// S25 Connector SDK: offline descriptor browser and template workspace. No
+// credential value is held here and no socket is opened by this tab.
+std::string                 g_conn_filter;
+bool                        g_conn_fix = true;
+bool                        g_conn_ct = true;
+bool                        g_conn_api = true;
+bool                        g_conn_itch = true;
+bool                        g_conn_ea = true;
+bool                        g_conn_server = true;
+bool                        g_conn_feed = true;
+bool                        g_conn_replay = true;
+bool                        g_conn_remote = true;
+bool                        g_conn_universal = true;
+bool                        g_conn_native = true;
+bool                        g_conn_template = true;
+bool                        g_conn_catalogued = true;
+bool                        g_conn_deferred = false;
+int                         g_conn_sort = 0;
+std::string                 g_conn_selected_id;
+ConnectorRoute              g_conn_route;
+std::string                 g_conn_status;
+std::string                 g_conn_template_text;
 
 std::string trim_copy(const std::string& s) {
     std::size_t b = 0;
@@ -1277,6 +1302,452 @@ void draw_catalogue_tab(bool observer) {
     draw_catalogue_form(observer);
 }
 
+void conn_port_field(const char* label, const char* id, std::uint16_t& port) {
+    ImGui::TextDisabled("%s", label);
+    int value = static_cast<int>(port);
+    ImGui::SetNextItemWidth(140.0f);
+    if (ImGui::InputInt(id, &value)) {
+        value = value < 0 ? 0 : (value > 65535 ? 65535 : value);
+        port = static_cast<std::uint16_t>(value);
+    }
+    ImGui::Spacing();
+}
+
+void fill_connector_defaults(const ConnectorDescriptor& desc) {
+    g_conn_route = ConnectorRoute{};
+    g_conn_route.port = desc.default_port;
+    g_conn_route.tls = desc.tls_default;
+    g_conn_route.tls_version = "TLS12";
+    g_conn_route.password_env = connector_default_password_env(desc.id);
+    g_conn_route.api_key_env = connector_default_api_key_env(desc.id);
+    g_conn_route.api_secret_env = connector_default_api_secret_env(desc.id);
+    g_conn_route.token_env = connector_default_token_env(desc.id);
+
+    if (desc.id == "icmarkets_cfix" || desc.id == "ctrader_fix") {
+        g_conn_route.password_env = "CFIXAPI_PASSWORD";
+    } else if (desc.id == "hftfeed_fix44") {
+        g_conn_route.password_env = "HFTFEED_PASSWORD";
+    } else if (desc.id == "generic_fix44") {
+        g_conn_route.password_env = "FIXORDER_PASSWORD";
+    }
+    if (desc.protocol == ConnectorProtocol::Mt5Ea)
+        g_conn_route.token_env = "EA_AUTH_TOKEN";
+
+    if (desc.session == ConnectorSessionKind::Fix44) {
+        g_conn_route.heart_bt_int = 30;
+        g_conn_route.reset_seq = true;
+        if (desc.direction == ConnectorDirection::Orders)
+            g_conn_route.sender_sub_id = "ORDER";
+        else if (desc.direction == ConnectorDirection::Quotes ||
+                 desc.direction == ConnectorDirection::Both)
+            g_conn_route.sender_sub_id = "QUOTE";
+    } else if (desc.session == ConnectorSessionKind::Itch) {
+        g_conn_route.udp = true;
+    } else if (desc.session == ConnectorSessionKind::MetaTraderEa) {
+        g_conn_route.host = "127.0.0.1";
+        g_conn_route.port = 20003;
+        g_conn_route.executor_port = 21003;
+        g_conn_route.magic_base = 1000000;
+    } else if (desc.session == ConnectorSessionKind::CtOpenApi) {
+        g_conn_route.tls = true;
+        g_conn_route.port = 5035;
+        g_conn_route.client_secret_env = "CTRADER_CLIENT_SECRET";
+        g_conn_route.access_token_env = "CTRADER_ACCESS_TOKEN";
+    }
+
+    g_conn_template_text.clear();
+    g_conn_status = connector_validation_text(
+        validate_connector_route(desc, g_conn_route));
+}
+
+ImU32 connector_maturity_color(ConnectorMaturity maturity) {
+    switch (maturity) {
+        case ConnectorMaturity::Native: return kPositive;
+        case ConnectorMaturity::Template: return kInfo;
+        case ConnectorMaturity::Catalogued: return kMuted;
+        case ConnectorMaturity::Deferred: return kNegative;
+    }
+    return kMuted;
+}
+
+void draw_connector_table(
+    const std::vector<const ConnectorDescriptor*>& view) {
+    section_label("CONNECTOR CATALOGUE");
+    ImGui::TextDisabled(
+        "%zu visible / %zu documented or native. Native rows are adapters "
+        "shipped here; template rows render offline routing text only.",
+        view.size(), connector_catalogue().size());
+    const ImGuiTableFlags flags =
+        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+        ImGuiTableFlags_SizingFixedFit;
+    const float height = ImGui::GetTextLineHeightWithSpacing() * 10.0f;
+    if (ImGui::BeginTable("connector_table_s25", 7, flags,
+                          ImVec2(0.0f, height))) {
+        ImGui::TableSetupColumn("venue",
+                                ImGuiTableColumnFlags_WidthFixed, 180.0f);
+        ImGui::TableSetupColumn("id",
+                                ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn("protocol",
+                                ImGuiTableColumnFlags_WidthFixed, 140.0f);
+        ImGui::TableSetupColumn("flow",
+                                ImGuiTableColumnFlags_WidthFixed, 95.0f);
+        ImGui::TableSetupColumn("maturity",
+                                ImGuiTableColumnFlags_WidthFixed, 90.0f);
+        ImGui::TableSetupColumn("template",
+                                ImGuiTableColumnFlags_WidthFixed, 110.0f);
+        ImGui::TableSetupColumn("wp7 doc",
+                                ImGuiTableColumnFlags_WidthFixed, 165.0f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        for (const ConnectorDescriptor* desc : view) {
+            if (desc == nullptr) continue;
+            ImGui::PushID(desc->id.c_str());
+            ImGui::TableNextRow();
+
+            ImGui::TableSetColumnIndex(0);
+            const bool selected = desc->id == g_conn_selected_id;
+            if (ImGui::Selectable(desc->display.c_str(), selected,
+                                  ImGuiSelectableFlags_AllowOverlap)) {
+                g_conn_selected_id = desc->id;
+                fill_connector_defaults(*desc);
+            }
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(desc->id.c_str());
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(
+                connector_protocol_name(desc->protocol));
+
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(
+                connector_direction_name(desc->direction));
+
+            ImGui::TableSetColumnIndex(4);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(
+                    connector_maturity_color(desc->maturity)),
+                "%s", connector_maturity_name(desc->maturity));
+
+            ImGui::TableSetColumnIndex(5);
+            ImGui::TextUnformatted(
+                connector_session_kind_name(desc->session));
+
+            ImGui::TableSetColumnIndex(6);
+            ImGui::TextUnformatted(desc->source_doc.empty()
+                                       ? "-"
+                                       : desc->source_doc.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (view.empty())
+        ImGui::TextDisabled("No connectors match the current filters.");
+}
+
+void draw_connector_status() {
+    ImU32 color = kInfo;
+    if (g_conn_status.rfind("READY", 0) == 0) color = kPositive;
+    else if (g_conn_status.rfind("BLOCKED", 0) == 0) color = kNegative;
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImGui::ColorConvertU32ToFloat4(color));
+    ImGui::TextWrapped("%s", g_conn_status.c_str());
+    ImGui::PopStyleColor();
+}
+
+void draw_connector_detail(const ConnectorDescriptor& desc, bool observer) {
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kForeground), "%s",
+                       desc.display.c_str());
+    ImGui::SameLine();
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(connector_maturity_color(desc.maturity)),
+        "%s", connector_maturity_name(desc.maturity));
+    ImGui::TextDisabled(
+        "id %s | %s | %s | %s", desc.id.c_str(),
+        connector_protocol_name(desc.protocol),
+        connector_family_name(desc.family),
+        connector_direction_name(desc.direction));
+    if (!desc.provider_connector.empty())
+        ImGui::TextDisabled("native provider connector: %s",
+                           desc.provider_connector.c_str());
+    ImGui::TextDisabled(
+        "WP7 source: %s",
+        desc.source_doc.empty() ? "native / repository" : desc.source_doc.c_str());
+    ImGui::TextWrapped("%s", desc.notes.c_str());
+
+    if (desc.session == ConnectorSessionKind::None) {
+        ImGui::Spacing();
+        ImGui::TextDisabled(
+            "No generated session template for this row. It is listed so the "
+            "catalogue is complete; it does not claim an adapter, connectivity "
+            "or venue certification.");
+        return;
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    section_label("OFFLINE SESSION TEMPLATE");
+    ImGui::TextDisabled(
+        "Fill routing values only. Credential fields below accept environment-"
+        "variable NAMES; this tab never asks for a password, key or token value.");
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(observer);
+    const bool ea = desc.session == ConnectorSessionKind::MetaTraderEa;
+    input_text_field(ea ? "Bind host" : "Host", "##s25_host",
+                     g_conn_route.host);
+    conn_port_field(ea ? "Feeder port" : "Port", "##s25_port",
+                    g_conn_route.port);
+
+    if (desc.session == ConnectorSessionKind::Fix44) {
+        ImGui::Checkbox("TLS (implicit)", &g_conn_route.tls);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::InputTextWithHint("##s25_tlsver", "TLS12",
+                                 &g_conn_route.tls_version);
+        input_text_field("SenderCompID", "##s25_sender",
+                         g_conn_route.sender_comp_id);
+        input_text_field("TargetCompID", "##s25_target",
+                         g_conn_route.target_comp_id);
+        input_text_field("SenderSubID (optional)", "##s25_sendersub",
+                         g_conn_route.sender_sub_id);
+        input_text_field("TargetSubID (optional)", "##s25_targetsub",
+                         g_conn_route.target_sub_id);
+        input_text_field("Username / tag 553", "##s25_username",
+                         g_conn_route.username);
+        input_text_field("Account (optional)", "##s25_account",
+                         g_conn_route.account);
+        input_text_field("Password environment name", "##s25_pwenv",
+                         g_conn_route.password_env);
+        int heart = g_conn_route.heart_bt_int;
+        ImGui::TextDisabled("HeartBtInt (5..60 s)");
+        ImGui::SetNextItemWidth(120.0f);
+        if (ImGui::InputInt("##s25_heart", &heart)) {
+            heart = heart < 5 ? 5 : (heart > 60 ? 60 : heart);
+            g_conn_route.heart_bt_int = heart;
+        }
+        ImGui::Checkbox("Reset sequence numbers", &g_conn_route.reset_seq);
+        ImGui::Checkbox("cFIX volume in units",
+                        &g_conn_route.volume_in_units);
+        ImGui::SameLine();
+        ImGui::Checkbox("cFIX omit 59",
+                        &g_conn_route.omit_time_in_force);
+        ImGui::SameLine();
+        ImGui::Checkbox("cFIX omit 21",
+                        &g_conn_route.omit_handl_inst);
+        ImGui::SameLine();
+        ImGui::Checkbox("cFIX MDUpdateType",
+                        &g_conn_route.md_update_type_incremental);
+    } else if (desc.session == ConnectorSessionKind::CryptoApi) {
+        ImGui::TextDisabled("Transport: TLS 1.2 (locked for API sessions)");
+        input_text_field("API key environment name", "##s25_keyenv",
+                         g_conn_route.api_key_env);
+        input_text_field("API secret environment name", "##s25_secretenv",
+                         g_conn_route.api_secret_env);
+        input_text_field("REST path", "##s25_restpath",
+                         g_conn_route.rest_path);
+        input_text_field("WebSocket path", "##s25_wspath",
+                         g_conn_route.ws_path);
+    } else if (desc.session == ConnectorSessionKind::Itch) {
+        ImGui::Checkbox("UDP transport (off = TCP)", &g_conn_route.udp);
+        input_text_field("Login", "##s25_itchlogin", g_conn_route.username);
+        input_text_field("Password environment name", "##s25_itchpwenv",
+                         g_conn_route.password_env);
+        input_text_field("Multicast group (optional)",
+                         "##s25_multicast", g_conn_route.multicast_group);
+        input_text_field("Interface (optional)", "##s25_interface",
+                         g_conn_route.interface_name);
+    } else if (desc.session == ConnectorSessionKind::MetaTraderEa) {
+        ImGui::TextDisabled("Transport: plain TCP, loopback only (locked)");
+        conn_port_field("Executor port", "##s25_execport",
+                        g_conn_route.executor_port);
+        input_text_field("EA token environment name", "##s25_tokenenv",
+                         g_conn_route.token_env);
+        int magic = static_cast<int>(g_conn_route.magic_base);
+        ImGui::TextDisabled("Magic base (0 = EA default)");
+        ImGui::SetNextItemWidth(180.0f);
+        if (ImGui::InputInt("##s25_magic", &magic)) {
+            magic = magic < 0 ? 0 : magic;
+            g_conn_route.magic_base = static_cast<std::uint32_t>(magic);
+        }
+    } else if (desc.session == ConnectorSessionKind::CtOpenApi) {
+        ImGui::TextDisabled("Transport: TLS 1.2 (locked by Open API)");
+        input_text_field("Client secret environment name", "##s25_clientenv",
+                         g_conn_route.client_secret_env);
+        input_text_field("Access token environment name", "##s25_tokenenvct",
+                         g_conn_route.access_token_env);
+        input_text_field("Account id (ctidTraderAccountId)", "##s25_acct",
+                         g_conn_route.account);
+        input_text_field("Password environment name (optional)",
+                         "##s25_pwenvct", g_conn_route.password_env);
+    }
+
+    input_text_field(
+        desc.session == ConnectorSessionKind::CtOpenApi
+            ? "Symbol map SYMBOL=NUMERIC_ID,..."
+            : "Symbol map FROM=TO,...",
+        "##s25_symbolmap", g_conn_route.symbol_map);
+    input_text_field("Symbol suffix (optional)", "##s25_suffix",
+                     g_conn_route.symbol_suffix);
+
+    ImGui::Spacing();
+    if (ImGui::Button("Validate route##s25_validate", ImVec2(150.0f, 0.0f))) {
+        g_conn_status = connector_validation_text(
+            validate_connector_route(desc, g_conn_route));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Render template##s25_render", ImVec2(170.0f, 0.0f))) {
+        const ConnectorValidation validation =
+            validate_connector_route(desc, g_conn_route);
+        std::string rendered;
+        std::string error;
+        if (render_connector_template(desc, g_conn_route, rendered, &error)) {
+            g_conn_template_text = std::move(rendered);
+            g_conn_status = connector_validation_text(validation);
+        } else {
+            g_conn_template_text.clear();
+            g_conn_status = "BLOCKED | " + error;
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    draw_connector_status();
+    if (!observer)
+        ImGui::TextDisabled(
+            "READY means the offline text is complete, not that the venue "
+            "accepted a logon or Trades Discovery.");
+    ImGui::Spacing();
+    if (!g_conn_template_text.empty()) {
+        ImGui::InputTextMultiline("##s25_template", &g_conn_template_text,
+                                  ImVec2(-1.0f,
+                                         ImGui::GetTextLineHeight() * 14.0f),
+                                  ImGuiInputTextFlags_ReadOnly);
+        if (ImGui::Button("Copy template##s25_copy", ImVec2(150.0f, 0.0f))) {
+            ImGui::SetClipboardText(g_conn_template_text.c_str());
+            g_conn_status = "Template copied. No profile or credential was "
+                            "stored by this action.";
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Clipboard only; nothing is persisted.");
+    }
+}
+
+void draw_connectors_tab(bool observer) {
+    section_label("CONNECTOR SDK (S25) - OFFLINE CATALOGUE");
+    ImGui::TextDisabled(
+        "Every WP7 connector page plus the native adapters. A template fixes "
+        "routing and symbol naming only; this tab opens no socket and stores "
+        "no credential.");
+    ImGui::TextDisabled(
+        "Credential fields accept environment-variable NAMES only. Live logon, "
+        "quote certification and Trades Discovery stay deferred until market "
+        "open with the real accounts.");
+    ImGui::Spacing();
+
+    if (g_conn_selected_id.empty()) {
+        if (const ConnectorDescriptor* first =
+                hft::find_connector("ctrader_fix")) {
+            g_conn_selected_id = first->id;
+            fill_connector_defaults(*first);
+        }
+    }
+
+    ImGui::TextDisabled("FILTER / SORT");
+    ImGui::SetNextItemWidth(280.0f);
+    ImGui::InputTextWithHint("##s25_filter",
+                             "venue / id / protocol / note",
+                             &g_conn_filter);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(140.0f);
+    ImGui::Combo("##s25_sort", &g_conn_sort,
+                 "Name\0Maturity\0Protocol\0");
+
+    ImGui::Checkbox("FIX##s25_fix", &g_conn_fix);
+    ImGui::SameLine();
+    ImGui::Checkbox("cTrader##s25_ct", &g_conn_ct);
+    ImGui::SameLine();
+    ImGui::Checkbox("API##s25_api", &g_conn_api);
+    ImGui::SameLine();
+    ImGui::Checkbox("ITCH##s25_itch", &g_conn_itch);
+    ImGui::SameLine();
+    ImGui::Checkbox("EA##s25_ea", &g_conn_ea);
+    ImGui::SameLine();
+    ImGui::Checkbox("Server##s25_server", &g_conn_server);
+    ImGui::SameLine();
+    ImGui::Checkbox("Feed##s25_feed", &g_conn_feed);
+    ImGui::SameLine();
+    ImGui::Checkbox("Replay##s25_replay", &g_conn_replay);
+    ImGui::SameLine();
+    ImGui::Checkbox("Remote##s25_remote", &g_conn_remote);
+    ImGui::SameLine();
+    ImGui::Checkbox("Universal##s25_universal", &g_conn_universal);
+
+    ImGui::TextDisabled("MATURITY");
+    ImGui::Checkbox("Native##s25_mnative", &g_conn_native);
+    ImGui::SameLine();
+    ImGui::Checkbox("Template##s25_mtemplate", &g_conn_template);
+    ImGui::SameLine();
+    ImGui::Checkbox("Catalogued##s25_mcat", &g_conn_catalogued);
+    ImGui::SameLine();
+    ImGui::Checkbox("Deferred##s25_mdefer", &g_conn_deferred);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset filters##s25_reset")) {
+        g_conn_filter.clear();
+        g_conn_fix = true;
+        g_conn_ct = true;
+        g_conn_api = true;
+        g_conn_itch = true;
+        g_conn_ea = true;
+        g_conn_server = true;
+        g_conn_feed = true;
+        g_conn_replay = true;
+        g_conn_remote = true;
+        g_conn_universal = true;
+        g_conn_native = true;
+        g_conn_template = true;
+        g_conn_catalogued = true;
+        g_conn_deferred = false;
+        g_conn_sort = 0;
+    }
+
+    ConnectorFilter filter;
+    filter.text = g_conn_filter;
+    filter.fix = g_conn_fix;
+    filter.ct_trader = g_conn_ct;
+    filter.api = g_conn_api;
+    filter.itch = g_conn_itch;
+    filter.ea = g_conn_ea;
+    filter.server = g_conn_server;
+    filter.native_feed = g_conn_feed;
+    filter.replay = g_conn_replay;
+    filter.remote = g_conn_remote;
+    filter.universal = g_conn_universal;
+    filter.native = g_conn_native;
+    filter.template_ready = g_conn_template;
+    filter.catalogued = g_conn_catalogued;
+    filter.deferred = g_conn_deferred;
+
+    const ConnectorSort sort =
+        g_conn_sort == 1 ? ConnectorSort::Maturity
+                         : (g_conn_sort == 2 ? ConnectorSort::Protocol
+                                             : ConnectorSort::Name);
+    const auto view = connector_view(filter, sort);
+    draw_connector_table(view);
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    const ConnectorDescriptor* selected =
+        hft::find_connector(g_conn_selected_id);
+    if (selected != nullptr)
+        draw_connector_detail(*selected, observer);
+    else
+        ImGui::TextDisabled("Select a connector row to inspect its template.");
+}
+
 void save_mt5(ConnectionsPrefs& prefs) {
     g_mt5_edit.p.name = trim_copy(g_mt5_edit.p.name);
     std::string error;
@@ -2216,6 +2687,10 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         }
         if (ImGui::BeginTabItem("Catalogue (S1)")) {
             draw_catalogue_tab(observer);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Connectors (S25)")) {
+            draw_connectors_tab(observer);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("FIX 4.4 - postponed")) {
