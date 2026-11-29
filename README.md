@@ -267,6 +267,14 @@ optional `EA_AUTH_TOKEN`).
   always creates a new stopped tab, so a reconfiguration can never silently
   reset an existing book.
   Demo: `preset_dir: "state/presets"`, `max_instances: 8` (1..32, base + clones).
+- Tab observability (S26): the Processors workspace reads the additive
+  `hft_ui_bridge_v3` snapshot and renders one row per strategy tab: status light
+  and text, signals, orders, fills/closes, realized/floating points, session
+  currency P&L and mark, plus account-level session P&L and estimated equity.
+  The selected tab exposes Start/Pause/Resume/Stop, Save preset, Load preset
+  (stopped + flat + history-free only), Clone (new tab starts stopped) and an
+  armed Flatten. Frozen `hft_ui_bridge_v2` and `hft_ui_meta_v1` stay untouched
+  so either side can run an older build.
 - Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
   reference venue ids in addition to the primary `fast_venue_id`;
   `signal_venues` adds reference-only SIGNAL providers that refresh the same

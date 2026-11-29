@@ -160,6 +160,39 @@ explanatory line.
   controlling UI, then restart the observer to take control (an already-open
   observer never auto-promotes).
 
+### Strategy tabs (S3 / bridge v3)
+
+The Processors tab also renders the additive `hft_ui_bridge_v3` snapshot. It is
+independent of the frozen v2 and meta v1 layouts: an older engine shows
+"V3 tab bridge not available" and the rest of Processors keeps working, while an
+older UI simply ignores the v3 mapping.
+
+- **Summary**: tab count / `max_instances`, session P&L in account currency and
+  points, and estimated account equity (configured sizing baseline plus session
+  P&L). Equity is prefixed `~` and carries a tooltip: the broker remains the
+  account-equity source of truth.
+- **Table**: status light plus text (`RUNNING` green / `PAUSED` amber /
+  `STOPPED` idle, always color AND text), tab, strategy, symbol, execution
+  venue, signals, orders, fills/closes, realized and floating points, session
+  currency P&L, mark. Hover the tab name for the full `.preset` path.
+- **Selected tab**: exact counters and P&L, `scheduler global`, schedule state,
+  and the next UTC schedule change.
+- **Lifecycle buttons** target the selected tab only: Start (from stopped),
+  Pause (running), Resume (paused), Stop (running or paused). Exits and recovery
+  keep running in every state.
+- **Save preset** writes the canonical `<preset_dir>/<instance>.preset` through
+  the engine's validated temp-file + readback + rename path.
+- **Load preset** is enabled only for a stopped, non-pair tab; the file name is
+  relative to `preset_dir`. The engine still refuses a load when the tab is not
+  stopped, has an open position or in-flight order, has fill/close/P&L history,
+  names another tab/symbol/strategy, or belongs to pair/hidden state.
+- **Clone** creates a new tab from the selected preset and always starts it
+  **STOPPED**; pair tabs and the `max_instances` cap are refused by the engine.
+- **Flatten tab** uses the same 5 s arm / 0.5 s debounce as the other destructive
+  buttons; a pair/hidden/multileg tab expands to its hedge scope.
+- A stale v3 snapshot disables the tab buttons but leaves the read-only table
+  visible. Observer mode never sends tab commands.
+
 ### Workspace (UI-P1/P2)
 
 Read-only diagnostic workspace for one selected processor. It **never sends an

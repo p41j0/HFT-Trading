@@ -20,6 +20,7 @@
 #include <imgui_stdlib.h>
 
 #include "hft/ui_bridge.hpp"
+#include "hft/ui_bridge_v3.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
 
@@ -2440,6 +2441,73 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
 
 namespace {
 
+// S26: per-tab formatting/status helpers for the additive v3 bridge.
+const char* tab_state_name(std::int32_t state) {
+    switch (state) {
+        case hft::UiInstanceStateRunningV3: return "RUNNING";
+        case hft::UiInstanceStatePausedV3:  return "PAUSED";
+        case hft::UiInstanceStateStoppedV3: return "STOPPED";
+        default: return "UNKNOWN";
+    }
+}
+
+ImU32 tab_state_color(std::int32_t state) {
+    switch (state) {
+        case hft::UiInstanceStateRunningV3: return kColPositive;
+        case hft::UiInstanceStatePausedV3:  return kColWarnFg;
+        case hft::UiInstanceStateStoppedV3: return kColIdle;
+        default: return kColNegative;
+    }
+}
+
+ImU32 pnl_color_d(double value) {
+    return value > 0.0049 ? kColPositive
+                          : (value < -0.0049 ? kColNegative : kColMutedFg);
+}
+
+std::string fmt_points_d(double value) {
+    char b[64];
+    std::snprintf(b, sizeof(b), "%+.2f pt", value);
+    return b;
+}
+
+std::string fmt_money_d(double value) {
+    char b[64];
+    if (value > 0.0049)
+        std::snprintf(b, sizeof(b), "+$%.2f", value);
+    else if (value < -0.0049)
+        std::snprintf(b, sizeof(b), "-$%.2f", -value);
+    else
+        std::snprintf(b, sizeof(b), "$0.00");
+    return b;
+}
+
+std::string fmt_money_plain(double value) {
+    char b[64];
+    std::snprintf(b, sizeof(b), "$%.2f", value);
+    return b;
+}
+
+std::string fmt_decimal_d(double value, int digits) {
+    char b[64];
+    std::snprintf(b, sizeof(b), "%.*f", digits, value);
+    return b;
+}
+
+// Color AND shape: filled dot inside a ring, followed by the state text.
+void tab_state_light(ImU32 color) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float mid = ImGui::GetTextLineHeight() * 0.5f;
+    dl->AddCircleFilled(ImVec2(p.x + 6.0f, p.y + mid), 4.5f, color);
+    dl->AddCircle(ImVec2(p.x + 6.0f, p.y + mid), 6.5f, color, 12, 1.5f);
+    ImGui::Dummy(ImVec2(14.0f, ImGui::GetTextLineHeight()));
+}
+
+} // namespace
+
+namespace {
+
 // The engine may start after this UI: the Connections tab launches hft_mvp
 // as a child process. The bridge mappings cannot be opened once at startup,
 // so retry lazily (500 ms) until they exist, without blocking the frame.
@@ -2476,10 +2544,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     BridgeLink<hft::UiMetaReader> meta_reader(ui_bridge_ns);
     BridgeLink<hft::UiScheduleReader> sched_reader(ui_bridge_ns);
     BridgeLink<hft::UiControls> ui_controls(ui_bridge_ns); // UI -> engine
+    // S26: additive per-tab mapping. Missing on an older engine: the tab
+    // panel simply reports "v3 off" and every v2 control keeps working.
+    BridgeLink<hft::UiInstanceReaderV3> tab_reader(ui_bridge_ns);
+    BridgeLink<hft::UiInstanceControlsV3> tab_controls(ui_bridge_ns);
     hft::UiSnapshot snap{};
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
     hft::UiScheduleBlob sched{};
+    hft::UiInstanceBlobV3 tab_blob{};
+    bool tab_seen = false;
+    int  sel_tab = 0;
+    hft::Nanos tab_flatten_until = 0;
+    hft::Nanos tab_flatten_at = 0;
+    std::string tab_flatten_target;
+    char tab_load_file[96] = {};
+    char tab_clone_name[64] = {};
+    bool tab_clone_ready = false;
     bool meta_seen = false;
 
     // One controlling UI per machine. A second instance is read-only so two
@@ -2578,6 +2659,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         meta_reader.ensure(ui_now);
         sched_reader.ensure(ui_now);
         ui_controls.ensure(ui_now);
+        tab_reader.ensure(ui_now);
+        if (!observer) tab_controls.ensure(ui_now);
         can_control = ui_mutex != nullptr && !observer && ui_controls.valid();
 
         // read engine state (read-only, seqlock-safe, ~100 ms fresh)
@@ -2607,6 +2690,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ui_now >= static_cast<hft::Nanos>(sched.ts_ns) &&
             ui_now - static_cast<hft::Nanos>(sched.ts_ns) < 2000000000LL;
 
+        // S26: additive per-tab snapshot. Absent/stale = v2-only view above.
+        hft::UiInstanceBlobV3 tabs_new{};
+        if (tab_reader.valid() && tab_reader->read_latest(tabs_new)) {
+            tab_blob = tabs_new;
+            tab_seen = true;
+        }
+        const bool tab_fresh =
+            tab_seen && tab_blob.ts_ns > 0 &&
+            ui_now >= static_cast<hft::Nanos>(tab_blob.ts_ns) &&
+            ui_now - static_cast<hft::Nanos>(tab_blob.ts_ns) < 2000000000LL;
+
         // S22: poll the isolated backtest process/log at frame cadence.
         bt_poll();
 
@@ -2621,12 +2715,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             flatten_arm_until = 0;
             flatten_one_until = 0;
             flatten_one_target.clear();
+            tab_flatten_until = 0;
+            tab_flatten_target.clear();
         }
         if (flatten_arm_until != 0 && ui_now >= flatten_arm_until)
             flatten_arm_until = 0;
         if (flatten_one_until != 0 && ui_now >= flatten_one_until) {
             flatten_one_until = 0;
             flatten_one_target.clear();
+        }
+        if (tab_flatten_until != 0 && ui_now >= tab_flatten_until) {
+            tab_flatten_until = 0;
+            tab_flatten_target.clear();
         }
 
         // Window identity: DEMO/LIVE + account + role, so two windows can
@@ -3181,6 +3281,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     flatten_one_at = ui_now;
                     flatten_one_target = tgt;
                     flatten_arm_until = 0;
+                    tab_flatten_until = 0;
+                    tab_flatten_target.clear();
                 }
             }
             ImGui::EndDisabled();
@@ -3219,6 +3321,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     flatten_arm_at = ui_now;
                     flatten_one_until = 0;
                     flatten_one_target.clear();
+                    tab_flatten_until = 0;
+                    tab_flatten_target.clear();
                 }
                 ImGui::PopStyleColor(3);
             }
@@ -3232,6 +3336,378 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::TextDisabled(
                     "Observer mode: close the controlling hft_ui, then restart "
                     "this instance to take control.");
+            ImGui::Spacing();
+            section_label("STRATEGY TABS (S3 / bridge v3)");
+            if (!tab_seen) {
+                ImGui::TextDisabled(
+                    "V3 tab bridge not available - engine is v2-only or not "
+                    "running. Processor controls above remain active.");
+            } else {
+                const int tab_count = clamp_int(
+                    tab_blob.instance_count, 0,
+                    static_cast<int>(hft::kUiV3MaxInstances));
+                const std::int64_t tab_age_ns =
+                    (tab_blob.ts_ns > 0 &&
+                     ui_now >= static_cast<hft::Nanos>(tab_blob.ts_ns))
+                        ? static_cast<std::int64_t>(
+                              ui_now - static_cast<hft::Nanos>(tab_blob.ts_ns))
+                        : 0;
+                if (!tab_fresh) {
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                        "TAB SNAPSHOT STALE - last engine publish %s ago; "
+                        "lifecycle buttons are disabled",
+                        fmt_age_ms(tab_age_ns / 1000000LL).c_str());
+                }
+
+                if (tab_count <= 0) {
+                    sel_tab = -1;
+                    ImGui::TextDisabled("Engine reports no strategy tabs.");
+                } else {
+                    if (sel_tab < 0 || sel_tab >= tab_count) {
+                        sel_tab = 0;
+                        tab_clone_ready = false;
+                    }
+                    ImGui::TextDisabled("Tabs");
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::Text("%d / %d", tab_count, tab_blob.max_instances);
+                    ImGui::SameLine(0.0f, 28.0f);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(pnl_color_d(
+                            tab_blob.session_profit_currency)),
+                        "Session P&L %s  (%s)",
+                        fmt_money_d(tab_blob.session_profit_currency).c_str(),
+                        fmt_points_d(tab_blob.session_profit_points).c_str());
+                    ImGui::SameLine(0.0f, 28.0f);
+                    ImGui::TextDisabled("Equity ~");
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::Text(
+                        "%s",
+                        fmt_money_plain(tab_blob.account_equity).c_str());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(
+                            "Configured sizing baseline plus session P&L. "
+                            "The broker remains the account-equity source of "
+                            "truth.");
+
+                    const float vis_rows =
+                        static_cast<float>(tab_count < 8 ? tab_count : 8);
+                    const float tabs_h =
+                        vis_rows * kRowHeight +
+                        ImGui::GetTextLineHeightWithSpacing() + 6.0f;
+                    const ImGuiTableFlags tab_flags =
+                        ImGuiTableFlags_Borders |
+                        ImGuiTableFlags_RowBg |
+                        ImGuiTableFlags_ScrollY |
+                        ImGuiTableFlags_ScrollX |
+                        ImGuiTableFlags_SizingFixedFit;
+                    if (ImGui::BeginTable("tabs_v3", 12, tab_flags,
+                                          ImVec2(0, tabs_h))) {
+                        ImGui::TableSetupScrollFreeze(1, 1);
+                        ImGui::TableSetupColumn(
+                            "state", ImGuiTableColumnFlags_WidthFixed, 104.0f);
+                        ImGui::TableSetupColumn(
+                            "tab", ImGuiTableColumnFlags_WidthFixed, 125.0f);
+                        ImGui::TableSetupColumn(
+                            "strategy", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+                        ImGui::TableSetupColumn(
+                            "symbol", ImGuiTableColumnFlags_WidthFixed, 72.0f);
+                        ImGui::TableSetupColumn(
+                            "v", ImGuiTableColumnFlags_WidthFixed, 32.0f);
+                        ImGui::TableSetupColumn(
+                            "sig", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                        ImGui::TableSetupColumn(
+                            "ord", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                        ImGui::TableSetupColumn(
+                            "fills/cls", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+                        ImGui::TableSetupColumn(
+                            "real pt", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+                        ImGui::TableSetupColumn(
+                            "float pt", ImGuiTableColumnFlags_WidthFixed,
+                            86.0f);
+                        ImGui::TableSetupColumn(
+                            "P&L $", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                        ImGui::TableSetupColumn(
+                            "mark", ImGuiTableColumnFlags_WidthFixed, 78.0f);
+                        ImGui::TableHeadersRow();
+
+                        for (int i = 0; i < tab_count; ++i) {
+                            const hft::UiInstanceV3& row =
+                                tab_blob.instances[i];
+                            const ImU32 stc = tab_state_color(row.state);
+                            ImGui::PushID(i);
+                            ImGui::TableNextRow(ImGuiTableRowFlags_None,
+                                                kRowHeight);
+                            ImGui::TableNextColumn();
+                            tab_state_light(stc);
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::TextColored(
+                                ImGui::ColorConvertU32ToFloat4(stc), "%s",
+                                tab_state_name(row.state));
+                            ImGui::TableNextColumn();
+                            if (ImGui::Selectable(
+                                    row.name, sel_tab == i,
+                                    ImGuiSelectableFlags_SpanAllColumns |
+                                        ImGuiSelectableFlags_AllowOverlap,
+                                    ImVec2(0, kRowHeight))) {
+                                if (sel_tab != i) {
+                                    sel_tab = i;
+                                    tab_clone_ready = false;
+                                    tab_load_file[0] = '\0';
+                                }
+                                tab_flatten_until = 0;
+                                tab_flatten_target.clear();
+                            }
+                            if (ImGui::IsItemHovered() &&
+                                row.preset[0] != '\0')
+                                ImGui::SetTooltip("%s", row.preset);
+                            ImGui::TableNextColumn();
+                            ImGui::TextDisabled("%s", row.strategy);
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(row.symbol);
+                            ImGui::TableNextColumn();
+                            ImGui::Text("%u", row.trade_venue);
+                            ImGui::TableNextColumn();
+                            right_text("%llu",
+                                       static_cast<unsigned long long>(
+                                           row.signals));
+                            ImGui::TableNextColumn();
+                            right_text("%llu",
+                                       static_cast<unsigned long long>(
+                                           row.orders));
+                            ImGui::TableNextColumn();
+                            right_text(
+                                "%llu / %llu",
+                                static_cast<unsigned long long>(row.fills),
+                                static_cast<unsigned long long>(row.closes));
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(
+                                ImGui::ColorConvertU32ToFloat4(
+                                    pnl_color_d(row.realized_points)),
+                                "%s", fmt_points_d(row.realized_points).c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(
+                                ImGui::ColorConvertU32ToFloat4(
+                                    pnl_color_d(row.floating_points)),
+                                "%s", fmt_points_d(row.floating_points).c_str());
+                            ImGui::TableNextColumn();
+                            const double row_pnl =
+                                row.realized_currency + row.floating_currency;
+                            ImGui::TextColored(
+                                ImGui::ColorConvertU32ToFloat4(
+                                    pnl_color_d(row_pnl)),
+                                "%s", fmt_money_d(row_pnl).c_str());
+                            ImGui::TableNextColumn();
+                            if (row.mark_px > 0.0)
+                                right_text("%s",
+                                           fmt_decimal_d(row.mark_px, 5)
+                                               .c_str());
+                            else
+                                right_text("-");
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
+
+                    const hft::UiInstanceV3& row = tab_blob.instances[sel_tab];
+                    if (!tab_clone_ready) {
+                        std::snprintf(tab_clone_name,
+                                      sizeof(tab_clone_name), "%s-2",
+                                      row.name);
+                        tab_clone_ready = true;
+                    }
+                    const bool can_push =
+                        can_control && tab_controls.valid() && tab_fresh &&
+                        !observer;
+                    const auto queue_tab = [&](std::uint32_t kind,
+                                               const char* arg) {
+                        if (!can_push) return;
+                        tab_controls->push_command(kind, row.name, arg);
+                        tab_flatten_until = 0;
+                        tab_flatten_target.clear();
+                    };
+
+                    ImGui::Spacing();
+                    section_label("TAB ACTIONS");
+                    ImGui::Text("%s", row.name);
+                    ImGui::SameLine(0.0f, 8.0f);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            tab_state_color(row.state)),
+                        "%s", tab_state_name(row.state));
+                    ImGui::SameLine(0.0f, 12.0f);
+                    ImGui::TextDisabled("%s %s  |  v%u  |  %s%s",
+                                        row.strategy, row.symbol,
+                                        row.trade_venue,
+                                        row.scheduler[0] ? row.scheduler
+                                                          : "global",
+                                        row.paired ? "  |  PAIR (clone/load "
+                                                      "rejected)"
+                                                     : "");
+                    ImGui::TextDisabled("preset: %s",
+                                        row.preset[0] ? row.preset : "-");
+                    char tab_next[16] = "-";
+                    const std::int64_t tab_next_ns =
+                        static_cast<std::int64_t>(
+                            row.schedule_next_ns);
+                    if (tab_next_ns > 0)
+                        format_utc_short(
+                            static_cast<std::uint64_t>(tab_next_ns),
+                            tab_next, sizeof(tab_next));
+                    ImGui::TextDisabled(
+                        "scheduler %s  |  %s  |  next %s",
+                        row.scheduler[0] ? row.scheduler : "global",
+                        schedule_state_text(static_cast<hft::ScheduleState>(
+                            row.schedule_state)),
+                        tab_next);
+                    ImGui::Text(
+                        "signals %llu   orders %llu   fills %llu   "
+                        "closes %llu",
+                        static_cast<unsigned long long>(row.signals),
+                        static_cast<unsigned long long>(row.orders),
+                        static_cast<unsigned long long>(row.fills),
+                        static_cast<unsigned long long>(row.closes));
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            pnl_color_d(row.realized_points)),
+                        "realized %s", fmt_points_d(row.realized_points).c_str());
+                    ImGui::SameLine(0.0f, 18.0f);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            pnl_color_d(row.floating_points)),
+                        "floating %s",
+                        fmt_points_d(row.floating_points).c_str());
+                    ImGui::SameLine(0.0f, 18.0f);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            pnl_color_d(row.realized_currency +
+                                       row.floating_currency)),
+                        "currency %s",
+                        fmt_money_d(row.realized_currency +
+                                    row.floating_currency).c_str());
+                    if (row.mark_px > 0.0) {
+                        ImGui::SameLine(0.0f, 18.0f);
+                        ImGui::TextDisabled("mark %.5f", row.mark_px);
+                    }
+                    ImGui::Separator();
+
+                    ImGui::BeginDisabled(
+                        !can_push ||
+                        row.state != hft::UiInstanceStateStoppedV3);
+                    if (ImGui::Button("Start", ImVec2(78, 28)))
+                        queue_tab(hft::UiInstanceCmdStartV3, nullptr);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::BeginDisabled(
+                        !can_push ||
+                        row.state != hft::UiInstanceStateRunningV3);
+                    if (ImGui::Button("Pause", ImVec2(78, 28)))
+                        queue_tab(hft::UiInstanceCmdPauseV3, nullptr);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::BeginDisabled(
+                        !can_push ||
+                        row.state != hft::UiInstanceStatePausedV3);
+                    if (ImGui::Button("Resume", ImVec2(78, 28)))
+                        queue_tab(hft::UiInstanceCmdResumeV3, nullptr);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::BeginDisabled(
+                        !can_push ||
+                        row.state == hft::UiInstanceStateStoppedV3);
+                    if (ImGui::Button("Stop", ImVec2(78, 28)))
+                        queue_tab(hft::UiInstanceCmdStopV3, nullptr);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::BeginDisabled(!can_push);
+                    if (ImGui::Button("Save preset", ImVec2(110, 28)))
+                        queue_tab(hft::UiInstanceCmdSavePresetV3, nullptr);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 18.0f);
+                    ImGui::BeginDisabled(!can_push);
+                    if (tab_flatten_until != 0 &&
+                        tab_flatten_target == row.name) {
+                        const int secs_left = static_cast<int>(
+                            (tab_flatten_until - ui_now + 999999999LL) /
+                            1000000000LL);
+                        char fl[96];
+                        std::snprintf(
+                            fl, sizeof(fl), "CONFIRM FLATTEN TAB (%ds)",
+                            secs_left);
+                        ImGui::PushStyleColor(ImGuiCol_Button,
+                                              kColDangerSolid);
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                              kColDangerHover);
+                        ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
+                        if (ImGui::Button(fl, ImVec2(205, 28)) &&
+                            ui_now >= tab_flatten_at + 500000000LL) {
+                            queue_tab(hft::UiInstanceCmdFlattenV3, nullptr);
+                            tab_flatten_until = 0;
+                            tab_flatten_target.clear();
+                        }
+                        ImGui::PopStyleColor(3);
+                    } else if (ImGui::Button("Flatten tab",
+                                             ImVec2(205, 28))) {
+                        flatten_arm_until = 0;
+                        flatten_one_until = 0;
+                        flatten_one_target.clear();
+                        tab_flatten_until = ui_now + 5000000000LL;
+                        tab_flatten_at = ui_now;
+                        tab_flatten_target = row.name;
+                    }
+                    ImGui::EndDisabled();
+
+                    ImGui::Spacing();
+                    ImGui::SetNextItemWidth(260.0f);
+                    ImGui::InputTextWithHint(
+                        "##tab_load_file",
+                        "preset file (empty = canonical)", tab_load_file,
+                        sizeof(tab_load_file));
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(
+                        !can_push ||
+                        row.state != hft::UiInstanceStateStoppedV3 ||
+                        row.paired != 0);
+                    if (ImGui::Button("Load preset", ImVec2(110, 28)))
+                        queue_tab(hft::UiInstanceCmdLoadPresetV3,
+                                  tab_load_file[0] ? tab_load_file : nullptr);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(
+                            "Engine requires stopped + flat + no in-flight "
+                            "order + no fill/close history.");
+                    ImGui::EndDisabled();
+
+                    ImGui::SetNextItemWidth(260.0f);
+                    ImGui::InputTextWithHint("##tab_clone_name",
+                                             "new tab name", tab_clone_name,
+                                             sizeof(tab_clone_name));
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(
+                        !can_push || row.paired != 0 ||
+                        tab_blob.instance_count >= tab_blob.max_instances);
+                    if (ImGui::Button("Clone tab", ImVec2(110, 28)))
+                        queue_tab(hft::UiInstanceCmdCloneV3,
+                                  tab_clone_name);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        "new tab always starts STOPPED");
+
+                    if (observer) {
+                        ImGui::TextColored(
+                            ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                            "Observer mode: tab lifecycle controls are "
+                            "read-only.");
+                    } else if (!can_push) {
+                        ImGui::TextColored(
+                            ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                            "Tab bridge stale - waiting for the engine "
+                            "before enabling controls.");
+                    }
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                }
+            }
             ImGui::EndChild();
         } else if (current_tab == 2) {
             ImGui::BeginChild("conn", content_sz);

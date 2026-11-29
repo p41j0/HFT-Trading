@@ -441,9 +441,13 @@ replay tab base stopped/running, dan uji bridge proses kedua: Pause
 dipublikasikan sebagai state `paused`, Clone `EURUSD/C` selalu lahir **stopped**,
 Load preset kanonik pada tab stopped/flat berhasil, sedangkan Load ditolak saat
 tab running. Penolakan file kredensial/oversize/nama salah/simbol asing, penolakan
-clone pair, dan cap `max_instances` juga dicek. Tombol Save/Load/Clone interaktif
-serta kartu status per-tab di `hft_ui` menyusul pada tahap S26; acceptance
-feed/MT5/broker hidup belum diklaim dan menunggu market buka.
+clone pair, dan cap `max_instances` juga dicek. Panel **STRATEGY TABS** di
+Processors (`hft_ui`) sekarang membaca bridge v3 dan menampilkan status light,
+equity estimasi, session P&L, signal/order/fill/close per tab, serta tombol
+Start/Pause/Resume/Stop, Save preset, Load preset, Clone, dan Flatten tab dengan
+arm 5 s. Observer tetap read-only dan snapshot v3 yang stale menonaktifkan
+tombol tanpa menyembunyikan tabel. Acceptance feed/MT5/broker hidup belum
+diklaim dan menunggu market buka.
 
 Multi provider / OneLegMulti (S16, single-leg): `fast_venues` menerima CSV id
 venue FAST referensi tambahan (venue utama `fast_venue_id` selalu ikut);
