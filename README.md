@@ -28,7 +28,11 @@ Live-verified on demo accounts (2026-11-21..23):
   second `hft_mvp`). Commands remain one path in Processors: START/STOP,
   Pause/Resume entries and arm+cancel FLATTEN engine/PAIR/ALL. S17 Copier,
   S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-encrypted
-  connection profiles are stored OUTSIDE the repo.
+  connection profiles are stored OUTSIDE the repo. Connections also carries
+  **Catalogue (S1)**: analyze MT5 `servers.dat` / INI exports, filter and
+  latency-sort credential-free routing rows, prefill MT5/cTrade forms with an
+  unsaved-edit guard, and run explicit offline readiness checks. Live Trades
+  Discovery and terminal/broker checks stay deferred until market open.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
@@ -59,6 +63,15 @@ When `Apply baseline at START` is checked, the UI writes the values to
 lot cap before prepending the values to its in-memory config; repo config files
 are never modified and the override contains no ports or passwords.
 
+**Catalogue (S1)** in Connections imports an MT5 `servers.dat` or INI export
+(bounded 8 MiB; credential-like file names are refused), filters by text/kind,
+sorts by name or measured latency, and prefills the MT5/cTrade forms with the
+**Use** action after guarding against unsaved editor fields. **Check** reports
+offline routing/profile readiness and lists live terminal or FIX Trades
+Discovery as deferred; **Ping** is an explicit TCP connect with no payload.
+Rows live in `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` outside the
+repo and never contain logins, passwords or latency values.
+
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
 
@@ -87,9 +100,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 - `docs/runbook.md` — build, startup order, EA attach, tokens, incident
   playbooks, recovery procedures.
 - `docs/ui.md` — desktop UI (UI-P0 + UI-P1/P2): layout, tokens,
-  identity/observer, named connections + START TRADING, feed & guard panels,
-  flatten safety, workspace/Schedule, Options, isolated Backtester,
-  bridge v2 + meta/schedule v1, verification.
+  identity/observer, named connections + START TRADING, catalogue analyzer,
+  feed & guard panels, flatten safety, workspace/Schedule, Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
 - `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
@@ -102,6 +114,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     CMakeLists.txt                 targets: hft_core, hft_mvp, hft_ui,
                                    hft_tests, hft_tests_provider,
                                    hft_tests_strategy_instance,
+                                   hft_tests_connection_catalogue,
                                    hft_tests_roadmap
     include/hft/
       types.hpp                    fixed-point Px (1e-8) / Lots (1e-2) + parse
@@ -125,6 +138,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       ui_schedule.hpp              optional S20 schedule diagnostics mapping
       connections.hpp              legacy single DPAPI profile store
       connection_profiles.hpp      named MT5/cTrade DPAPI profiles (outside repo)
+      connection_catalogue.hpp    S1 credential-free MT5 server catalogue
       metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)

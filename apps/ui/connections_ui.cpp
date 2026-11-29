@@ -1,6 +1,7 @@
 #include "connections_ui.hpp"
 
 #include "hft/config.hpp"
+#include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/types.hpp"
 
@@ -9,6 +10,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +20,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hft::ui {
@@ -66,6 +69,32 @@ EngineChild                 g_child;
 bool                        g_ready = false;
 std::string                 g_notice;
 Nanos                       g_notice_ns = 0;
+
+// S1 connections catalogue. Routing metadata only: no login, password or
+// secret ever enters these fields or the catalogue file on disk.
+std::vector<DiscoveredServer> g_catalogue;
+std::string                 g_catalogue_path;
+bool                        g_catalogue_loaded = false;
+char                        g_scan_path[512] = {};
+std::string                 g_scan_status;
+std::string                 g_cat_filter;
+bool                        g_cat_mt5 = true;
+bool                        g_cat_ctrade = true;
+bool                        g_cat_fix44 = true;
+bool                        g_cat_trade_only = false;
+bool                        g_cat_reachable_only = false;
+int                         g_cat_sort = 0;
+std::string                 g_cat_selected_key;
+std::string                 g_cat_probe;
+char                        g_cat_server[128] = {};
+char                        g_cat_host[256] = {};
+int                         g_cat_port = 0;
+int                         g_cat_kind = 0;
+bool                        g_cat_trade = false;
+char                        g_cat_note[192] = {};
+std::string                 g_saved_filter;
+int                         g_open_tab = 0;
+bool                        g_cat_delete_requested = false;
 
 std::string trim_copy(const std::string& s) {
     std::size_t b = 0;
@@ -457,6 +486,132 @@ const CTradeProfile* find_ctrade(const std::string& name) {
     return nullptr;
 }
 
+bool icontains(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (hay.size() < needle.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool same = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            const auto a = static_cast<unsigned char>(hay[i + j]);
+            const auto b = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(a) != std::tolower(b)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return true;
+    }
+    return false;
+}
+
+std::string catalogue_file_path() {
+    return state_dir() + "\\connection_catalogue.txt";
+}
+
+void load_catalogue_state() {
+    if (g_catalogue_loaded) return;
+    g_catalogue_loaded = true;
+    g_catalogue_path = catalogue_file_path();
+    std::string error;
+    if (!catalogue_load(g_catalogue_path, g_catalogue, &error)) {
+        g_catalogue.clear();
+        notice("Catalogue load failed: " + error);
+    }
+}
+
+void persist_catalogue(const std::string& success_text) {
+    std::string error;
+    if (catalogue_save(g_catalogue_path, g_catalogue, &error))
+        notice(success_text);
+    else
+        notice(success_text + " - save failed: " + error);
+}
+
+ConnectionKind kind_from_index(int index) {
+    if (index == 1) return ConnectionKind::CTrade;
+    if (index == 2) return ConnectionKind::Fix44;
+    return ConnectionKind::Mt5;
+}
+
+int kind_index(ConnectionKind kind) {
+    if (kind == ConnectionKind::CTrade) return 1;
+    if (kind == ConnectionKind::Fix44) return 2;
+    return 0;
+}
+
+const char* kind_ui_name(ConnectionKind kind) {
+    if (kind == ConnectionKind::CTrade) return "cTrade";
+    if (kind == ConnectionKind::Fix44) return "FIX 4.4";
+    return "MT5";
+}
+
+const DiscoveredServer* selected_server_const() {
+    if (g_cat_selected_key.empty()) return nullptr;
+    return catalogue_find(g_catalogue, g_cat_selected_key);
+}
+
+void fill_cat_form(const DiscoveredServer& entry) {
+    std::snprintf(g_cat_server, sizeof(g_cat_server), "%s",
+                  entry.server.c_str());
+    std::snprintf(g_cat_host, sizeof(g_cat_host), "%s", entry.host.c_str());
+    std::snprintf(g_cat_note, sizeof(g_cat_note), "%s", entry.note.c_str());
+    g_cat_port = static_cast<int>(entry.port);
+    g_cat_kind = kind_index(entry.kind);
+    g_cat_trade = entry.trade_discovery;
+}
+
+DiscoveredServer cat_form_entry() {
+    DiscoveredServer entry;
+    entry.server = trim_copy(g_cat_server);
+    entry.host = trim_copy(g_cat_host);
+    entry.port = static_cast<std::uint16_t>(
+        g_cat_port <= 0 ? 0 : (g_cat_port > 65535 ? 65535 : g_cat_port));
+    entry.kind = kind_from_index(g_cat_kind);
+    entry.trade_discovery = g_cat_trade;
+    entry.note = trim_copy(g_cat_note);
+    entry.source = "manual";
+    return entry;
+}
+
+bool mt5_editor_has_work() {
+    if (!g_mt5_edit.active) return false;
+    if (!g_mt5_edit.is_new) return mt5_dirty();
+    const Mt5Profile& p = g_mt5_edit.p;
+    return !(p.login.empty() && p.password.empty() && p.server.empty() &&
+             p.feeder_port == 20003 && p.executor_port == 21003 &&
+             p.name == next_mt5_name(g_mt5));
+}
+
+bool ctrade_editor_has_work() {
+    if (!g_ctrade_edit.active) return false;
+    if (!g_ctrade_edit.is_new) return ctrade_dirty();
+    const CTradeProfile& p = g_ctrade_edit.p;
+    return !(p.host == "demo.cfixapi.com" && p.port == 5201 &&
+             !p.use_ssl && p.password.empty() && p.sender_comp_id.empty() &&
+             p.target_comp_id == "cServer" && p.sender_sub_id == "QUOTE" &&
+             p.name == next_ctrade_name(g_ctrade));
+}
+
+const Mt5Profile* matching_mt5(const DiscoveredServer& entry) {
+    for (const auto& p : g_mt5) {
+        if (p.name == entry.server || p.server == entry.server)
+            return &p;
+        if (!entry.host.empty() &&
+            (p.server == entry.host || p.name == entry.host))
+            return &p;
+    }
+    return nullptr;
+}
+
+const CTradeProfile* matching_ctrade(const DiscoveredServer& entry) {
+    for (const auto& p : g_ctrade) {
+        if (p.name == entry.server || p.host == entry.host ||
+            p.host == entry.server)
+            return &p;
+    }
+    return nullptr;
+}
+
 void reload_lists(ConnectionsPrefs& prefs) {
     std::string err_mt5;
     std::string err_ctrade;
@@ -480,6 +635,7 @@ void init_state(ConnectionsPrefs& prefs) {
         if (g_ctrade.empty()) new_ctrade();
         else select_ctrade(g_ctrade.front().name);
     }
+    load_catalogue_state();
     g_ready = true;
 }
 
@@ -519,6 +675,606 @@ void input_port_field(const char* label, const char* id,
         port = static_cast<std::uint16_t>(value);
     }
     ImGui::Spacing();
+}
+
+std::string catalogue_status_text(const DiscoveredServer& entry) {
+    if (entry.kind == ConnectionKind::Mt5) {
+        const Mt5Profile* match = matching_mt5(entry);
+        if (match == nullptr)
+            return entry.host.empty() ? "MT5 LABEL" : "MT5 ROUTE";
+        return check_mt5_trade_readiness(*match).ready
+                   ? "MT5 PROFILE READY"
+                   : "MT5 PROFILE BLOCKED";
+    }
+    if (entry.kind == ConnectionKind::CTrade) {
+        const CTradeProfile* match = matching_ctrade(entry);
+        if (match == nullptr)
+            return (entry.host.empty() || entry.port == 0)
+                       ? "CTRADE LABEL"
+                       : "CTRADE ROUTE";
+        return check_ctrade_trade_readiness(*match).ready
+                   ? "CTRADE PROFILE READY"
+                   : "CTRADE PROFILE BLOCKED";
+    }
+    return "FIX 4.4 DEFERRED";
+}
+
+ImU32 catalogue_status_color(const std::string& text) {
+    if (text.find("READY") != std::string::npos) return kPositive;
+    if (text.find("BLOCKED") != std::string::npos) return kNegative;
+    if (text.find("ROUTE") != std::string::npos) return kWarn;
+    return kMuted;
+}
+
+void clear_cat_form() {
+    g_cat_server[0] = '\0';
+    g_cat_host[0] = '\0';
+    g_cat_note[0] = '\0';
+    g_cat_port = 0;
+    g_cat_kind = 0;
+    g_cat_trade = false;
+    g_cat_selected_key.clear();
+}
+
+void check_catalogue_entry(const DiscoveredServer& entry) {
+    std::string label = entry.server.empty() ? entry.host : entry.server;
+    if (label.empty()) label = "(unnamed)";
+    std::string text = "CHECK " + label + " | ";
+    if (entry.kind == ConnectionKind::Mt5) {
+        const Mt5Profile* match = matching_mt5(entry);
+        if (match != nullptr) {
+            text += trade_readiness_text(check_mt5_trade_readiness(*match));
+        } else {
+            text += "BLOCKED | no saved MT5 profile matches this server; ";
+            text += entry.host.empty() ? "no host route"
+                                      : "route " + entry.host + ":" +
+                                            std::to_string(entry.port);
+            text += " | deferred: live terminal attach; Trades Discovery "
+                    "is a terminal toggle";
+        }
+    } else if (entry.kind == ConnectionKind::CTrade) {
+        const CTradeProfile* match = matching_ctrade(entry);
+        if (match != nullptr) {
+            text += trade_readiness_text(check_ctrade_trade_readiness(*match));
+        } else {
+            text += "BLOCKED | no saved cTrade profile matches this host; ";
+            text += "deferred: live FIX logon and Trades Discovery";
+        }
+    } else {
+        text += "DEFERRED | FIX 4.4 profiles are postponed in this build";
+    }
+    g_cat_probe = text;
+}
+
+void ping_catalogue_entry(const DiscoveredServer& entry) {
+    if (entry.host.empty() || entry.port == 0) {
+        g_cat_probe = "PING " + (entry.server.empty() ? entry.host : entry.server) +
+                      " | BLOCKED | no host:port to probe";
+        notice("Catalogue entry has no host:port to ping.");
+        return;
+    }
+    const PingResult result = tcp_ping(entry.host, entry.port, 500);
+    const std::string key = catalogue_key(entry.server, entry.host, entry.port);
+    for (auto& row : g_catalogue) {
+        if (catalogue_key(row.server, row.host, row.port) == key) {
+            row.latency_ms = result.ok ? result.latency_ms : -1.0;
+            break;
+        }
+    }
+    g_cat_probe = "PING " + entry.host + ":" +
+                  std::to_string(static_cast<unsigned>(entry.port)) + " | " +
+                  result.text;
+    notice("TCP connect probe only (no payload). Latency is session-only and "
+           "never written to the catalogue file.");
+}
+
+void ping_local_ea_ports() {
+    if (g_mt5.empty()) {
+        g_cat_probe = "LOCAL EA | no saved MT5 profiles";
+        notice("Save an MT5 profile first.");
+        return;
+    }
+    std::string text = "LOCAL EA (127.0.0.1 conf)";
+    int reachable = 0;
+    int total = 0;
+    for (const auto& profile : g_mt5) {
+        const PingResult feeder = tcp_ping("127.0.0.1", profile.feeder_port, 300);
+        const PingResult executor =
+            tcp_ping("127.0.0.1", profile.executor_port, 300);
+        total += 2;
+        if (feeder.ok) ++reachable;
+        if (executor.ok) ++reachable;
+        text += " | " + profile.name + " F " +
+                std::to_string(static_cast<unsigned>(profile.feeder_port)) +
+                (feeder.ok ? " up" : " down") + " E " +
+                std::to_string(static_cast<unsigned>(profile.executor_port)) +
+                (executor.ok ? " up" : " down");
+    }
+    g_cat_probe = text;
+    notice("Local EA listeners reachable: " + std::to_string(reachable) + "/" +
+           std::to_string(total) +
+           ". TCP connect only, no payload; this is not a broker check.");
+}
+
+bool use_catalogue_entry(const DiscoveredServer& entry) {
+    if (entry.kind == ConnectionKind::Fix44) {
+        notice("FIX 4.4 profiles are postponed; there is no form to prefill.");
+        return false;
+    }
+    std::string error;
+    if (entry.kind == ConnectionKind::Mt5) {
+        if (mt5_editor_has_work()) {
+            notice("MT5 editor has unsaved changes. Save, delete or press "
+                   "+ New before Use.");
+            return false;
+        }
+        if (g_mt5_edit.is_new) g_mt5_edit.p.name.clear();
+        if (!prefill_mt5_from_server(g_mt5_edit.p, entry, &error)) {
+            notice("Use failed: " + error);
+            return false;
+        }
+        g_mt5_edit.active = true;
+        g_open_tab = 1;
+        notice("MT5 form prefilled from " + entry.server +
+               ". Ports, login and password were not touched.");
+        return true;
+    }
+    if (ctrade_editor_has_work()) {
+        notice("cTrade editor has unsaved changes. Save, delete or press "
+               "+ New before Use.");
+        return false;
+    }
+    if (g_ctrade_edit.is_new) g_ctrade_edit.p.name.clear();
+    if (!prefill_ctrade_from_server(g_ctrade_edit.p, entry, &error)) {
+        notice("Use failed: " + error);
+        return false;
+    }
+    g_ctrade_edit.active = true;
+    g_open_tab = 2;
+    notice("cTrade form prefilled from " +
+           (entry.host.empty() ? entry.server : entry.host) +
+           ". Comp IDs and password were not touched.");
+    return true;
+}
+
+void catalogue_add_from_form() {
+    DiscoveredServer entry = cat_form_entry();
+    if (entry.server.empty() && entry.host.empty()) {
+        notice("Catalogue entry needs a server label or a host.");
+        return;
+    }
+    const std::string key = catalogue_key(entry.server, entry.host, entry.port);
+    std::string error;
+    bool added = false;
+    if (!catalogue_upsert(g_catalogue, entry, &added, &error)) {
+        notice("Catalogue add failed: " + error);
+        return;
+    }
+    g_cat_selected_key = key;
+    if (const DiscoveredServer* saved = selected_server_const())
+        fill_cat_form(*saved);
+    persist_catalogue(added ? "Catalogue entry added: " + key
+                            : "Catalogue entry updated: " + key);
+}
+
+void catalogue_update_selected() {
+    if (g_cat_selected_key.empty()) {
+        notice("Select a catalogue row first.");
+        return;
+    }
+    DiscoveredServer replacement = cat_form_entry();
+    if (replacement.server.empty() && replacement.host.empty()) {
+        notice("Catalogue entry needs a server label or a host.");
+        return;
+    }
+    const std::string old_key = g_cat_selected_key;
+    const std::string new_key =
+        catalogue_key(replacement.server, replacement.host, replacement.port);
+    if (new_key != old_key &&
+        catalogue_find(g_catalogue, new_key) != nullptr) {
+        notice("Another catalogue entry already uses " + new_key + ".");
+        return;
+    }
+
+    DiscoveredServer old;
+    bool have_old = false;
+    for (auto it = g_catalogue.begin(); it != g_catalogue.end(); ++it) {
+        if (catalogue_key(it->server, it->host, it->port) != old_key) continue;
+        old = *it;
+        have_old = true;
+        g_catalogue.erase(it);
+        break;
+    }
+    if (!have_old) {
+        notice("Selected catalogue row is gone; add a new entry.");
+        g_cat_selected_key.clear();
+        return;
+    }
+    bool added = false;
+    std::string error;
+    if (!catalogue_upsert(g_catalogue, replacement, &added, &error)) {
+        g_catalogue.push_back(old);
+        notice("Catalogue update failed: " + error);
+        return;
+    }
+    g_cat_selected_key = new_key;
+    if (const DiscoveredServer* saved = selected_server_const())
+        fill_cat_form(*saved);
+    persist_catalogue("Catalogue entry updated: " + new_key);
+}
+
+void catalogue_delete_selected() {
+    if (g_cat_selected_key.empty()) {
+        notice("Select a catalogue row first.");
+        return;
+    }
+    const std::string gone = g_cat_selected_key;
+    if (!catalogue_remove(g_catalogue, gone)) {
+        notice("Selected catalogue row is gone.");
+        clear_cat_form();
+        return;
+    }
+    clear_cat_form();
+    persist_catalogue("Catalogue entry deleted: " + gone);
+}
+
+void draw_catalogue_analyzer(bool observer) {
+    section_label("MT5 SERVERS.DAT / INI ANALYZER");
+    ImGui::TextDisabled(
+        "Reads a bounded MT5 server export (8 MiB) and keeps only host-shaped "
+        "or server-label strings. Account/login/password/secret/token leaves "
+        "are refused. Credential fields are never extracted, shown or stored.");
+    ImGui::TextDisabled(
+        "An encoded/opaque terminal file can yield 0 rows; use an exported "
+        "INI/text list or add rows manually.");
+    ImGui::SetNextItemWidth(-190.0f);
+    ImGui::InputTextWithHint("##cat_scan_path",
+                             "path to servers.dat or servers.ini",
+                             g_scan_path, sizeof(g_scan_path));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(observer || g_scan_path[0] == '\0');
+    if (ImGui::Button("Analyze##cat_scan", ImVec2(90.0f, 0.0f))) {
+        ServerScan scan;
+        std::string error;
+        if (!scan_mt5_server_file(std::string(g_scan_path), scan, &error)) {
+            g_scan_status = "Analyze failed: " + error;
+            notice("Analyze failed: " + error);
+        } else {
+            std::size_t added = 0;
+            std::size_t updated = 0;
+            for (const auto& found : scan.servers) {
+                bool is_new = false;
+                std::string add_error;
+                if (!catalogue_upsert(g_catalogue, found, &is_new,
+                                       &add_error)) {
+                    g_scan_status = "Analyze stopped: " + add_error;
+                    break;
+                }
+                if (is_new) ++added;
+                else ++updated;
+            }
+            g_scan_status =
+                "Analyzed " + std::to_string(scan.servers.size()) +
+                " candidate(s), " + std::to_string(added) + " new, " +
+                std::to_string(updated) + " updated; bytes=" +
+                std::to_string(static_cast<unsigned long long>(
+                    scan.bytes_read)) +
+                (scan.binary ? " binary=yes" : " binary=no") +
+                (scan.truncated ? " entry-cap-hit" : "");
+            persist_catalogue(g_scan_status);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Clear scan##cat_clear", ImVec2(95.0f, 0.0f))) {
+        g_scan_path[0] = '\0';
+        g_scan_status.clear();
+    }
+    if (!g_scan_status.empty())
+        ImGui::TextWrapped("%s", g_scan_status.c_str());
+}
+
+void draw_catalogue_form(bool observer) {
+    const bool have_selection = selected_server_const() != nullptr;
+    section_label("CATALOGUE ENTRY");
+    ImGui::BeginDisabled(observer);
+    if (ImGui::Button("New blank##cat_new")) clear_cat_form();
+    ImGui::SameLine();
+    if (have_selection) {
+        ImGui::TextDisabled("selected:");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(g_cat_selected_key.c_str());
+    } else {
+        ImGui::TextDisabled("no row selected - Add creates a new entry");
+    }
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("Server label");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##cat_server", "e.g. TradeQuo-Demo",
+                             g_cat_server, sizeof(g_cat_server));
+    ImGui::TextDisabled("Host (bare network name; no scheme, path or port)");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##cat_host", "e.g. live.tradequo.com", g_cat_host,
+                             sizeof(g_cat_host));
+    ImGui::SetNextItemWidth(140.0f);
+    ImGui::InputInt("##cat_port", &g_cat_port);
+    ImGui::SameLine();
+    ImGui::TextDisabled("Port (0 = unknown)");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(170.0f);
+    ImGui::Combo("##cat_kind", &g_cat_kind, "MT5\0cTrade\0FIX 4.4\0");
+    ImGui::SameLine();
+    ImGui::Checkbox("Trades Discovery hint", &g_cat_trade);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(explicit source flag only)");
+    ImGui::TextDisabled("Note");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##cat_note", "no account, login or secret text",
+                             g_cat_note, sizeof(g_cat_note));
+
+    ImGui::Spacing();
+    if (ImGui::Button("Add / upsert##cat_add", ImVec2(130.0f, 0.0f)))
+        catalogue_add_from_form();
+    ImGui::SameLine();
+    if (ImGui::Button("Update selected##cat_update", ImVec2(150.0f, 0.0f)))
+        catalogue_update_selected();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!have_selection);
+    if (ImGui::Button("Delete selected##cat_del", ImVec2(145.0f, 0.0f)))
+        g_cat_delete_requested = true;
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(!have_selection);
+    if (ImGui::Button("Use selected##cat_use", ImVec2(120.0f, 0.0f))) {
+        if (const DiscoveredServer* current = selected_server_const())
+            use_catalogue_entry(*current);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Prefill the MT5 or cTrade form. Refuses when the "
+                          "editor has unsaved fields.");
+    ImGui::SameLine();
+    if (ImGui::Button("Check selected##cat_check", ImVec2(130.0f, 0.0f))) {
+        if (const DiscoveredServer* current = selected_server_const())
+            check_catalogue_entry(*current);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Offline readiness only. Trades Discovery and the "
+                          "live session stay deferred.");
+    ImGui::SameLine();
+    if (ImGui::Button("Ping selected##cat_ping", ImVec2(125.0f, 0.0f))) {
+        if (const DiscoveredServer* current = selected_server_const())
+            ping_catalogue_entry(*current);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("One explicit TCP connect. No payload, no handshake; "
+                          "result is session-only.");
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    if (ImGui::Button("Ping local EA##cat_ping_ea", ImVec2(130.0f, 0.0f))) {
+        ping_local_ea_ports();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Probe the saved MT5 profiles' feeder/executor ports "
+                          "on 127.0.0.1 only.");
+    ImGui::SameLine();
+    if (ImGui::Button("Save file##cat_save", ImVec2(100.0f, 0.0f)))
+        persist_catalogue("Catalogue saved (" +
+                           std::to_string(g_catalogue.size()) + " entries)");
+
+    if (!g_cat_probe.empty()) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", g_cat_probe.c_str());
+    }
+    if (observer)
+        ImGui::TextDisabled("Observer UI: catalogue edits are disabled.");
+    ImGui::EndDisabled();
+
+    if (g_cat_delete_requested) {
+        g_cat_delete_requested = false;
+        ImGui::OpenPopup("Delete catalogue entry");
+    }
+    ImGui::SetNextWindowSize(ImVec2(390.0f, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Delete catalogue entry", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Delete catalogue entry '%s'?",
+                    g_cat_selected_key.c_str());
+        ImGui::TextDisabled("Only this local routing row is removed. "
+                            "Saved profiles are not touched.");
+        ImGui::Spacing();
+        if (ImGui::Button("Delete", ImVec2(110.0f, 30.0f))) {
+            catalogue_delete_selected();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100.0f, 30.0f)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+void draw_catalogue_table(const std::vector<const DiscoveredServer*>& view,
+                          bool observer) {
+    section_label("CATALOGUE");
+    ImGui::TextDisabled(
+        "%zu visible / %zu stored (cap %zu). Latency is session-only.",
+        view.size(), g_catalogue.size(),
+        static_cast<std::size_t>(kCatalogueMaxEntries));
+    const ImGuiTableFlags flags =
+        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+        ImGuiTableFlags_SizingFixedFit;
+    const float height = ImGui::GetTextLineHeightWithSpacing() * 10.0f;
+    if (ImGui::BeginTable("catalogue_table_s1", 9, flags,
+                          ImVec2(0.0f, height))) {
+        ImGui::TableSetupColumn("state",
+                                ImGuiTableColumnFlags_WidthFixed, 140.0f);
+        ImGui::TableSetupColumn("kind",
+                                ImGuiTableColumnFlags_WidthFixed, 60.0f);
+        ImGui::TableSetupColumn("server",
+                                ImGuiTableColumnFlags_WidthFixed, 135.0f);
+        ImGui::TableSetupColumn("host:port",
+                                ImGuiTableColumnFlags_WidthFixed, 180.0f);
+        ImGui::TableSetupColumn("source",
+                                ImGuiTableColumnFlags_WidthFixed, 80.0f);
+        ImGui::TableSetupColumn("trade",
+                                ImGuiTableColumnFlags_WidthFixed, 65.0f);
+        ImGui::TableSetupColumn("latency",
+                                ImGuiTableColumnFlags_WidthFixed, 65.0f);
+        ImGui::TableSetupColumn("note",
+                                ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("actions",
+                                ImGuiTableColumnFlags_WidthFixed, 220.0f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        for (const DiscoveredServer* entry : view) {
+            if (entry == nullptr) continue;
+            const std::string key =
+                catalogue_key(entry->server, entry->host, entry->port);
+            ImGui::PushID(key.c_str());
+            ImGui::TableNextRow();
+
+            ImGui::TableSetColumnIndex(0);
+            const std::string state = catalogue_status_text(*entry);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(catalogue_status_color(state)),
+                "%s", state.c_str());
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(kind_ui_name(entry->kind));
+
+            ImGui::TableSetColumnIndex(2);
+            const bool selected = key == g_cat_selected_key;
+            if (ImGui::Selectable(entry->server.c_str(), selected,
+                                  ImGuiSelectableFlags_AllowOverlap)) {
+                g_cat_selected_key = key;
+                fill_cat_form(*entry);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", key.c_str());
+
+            ImGui::TableSetColumnIndex(3);
+            std::string route = entry->host.empty() ? "(label only)" :
+                                entry->host;
+            if (!entry->host.empty() && entry->port != 0)
+                route += ":" + std::to_string(entry->port);
+            ImGui::TextUnformatted(route.c_str());
+
+            ImGui::TableSetColumnIndex(4);
+            ImGui::TextUnformatted(entry->source.empty()
+                                       ? "-"
+                                       : entry->source.c_str());
+            ImGui::TableSetColumnIndex(5);
+            if (entry->trade_discovery)
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(kPositive), "EXPLICIT");
+            else
+                ImGui::TextDisabled("-");
+
+            ImGui::TableSetColumnIndex(6);
+            if (entry->latency_ms >= 0.0)
+                ImGui::Text("%.1f", entry->latency_ms);
+            else
+                ImGui::TextDisabled("n/a");
+
+            ImGui::TableSetColumnIndex(7);
+            ImGui::TextUnformatted(entry->note.empty() ? "-"
+                                                       : entry->note.c_str());
+
+            ImGui::TableSetColumnIndex(8);
+            ImGui::BeginDisabled(observer);
+            if (ImGui::SmallButton("Use")) {
+                g_cat_selected_key = key;
+                fill_cat_form(*entry);
+                use_catalogue_entry(*entry);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Check")) {
+                g_cat_selected_key = key;
+                fill_cat_form(*entry);
+                check_catalogue_entry(*entry);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Ping")) {
+                g_cat_selected_key = key;
+                fill_cat_form(*entry);
+                ping_catalogue_entry(*entry);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Del")) {
+                g_cat_selected_key = key;
+                fill_cat_form(*entry);
+                g_cat_delete_requested = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (view.empty())
+        ImGui::TextDisabled("No catalogue rows match the current filters.");
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "Trades Discovery is a terminal/broker toggle, not a file fact. The "
+        "trade column only mirrors an explicit flag found in the source; the "
+        "final check stays deferred until market open.");
+    ImGui::Spacing();
+    ImGui::TextDisabled(
+        "Catalogue file: %s (no credentials, no latency values).",
+        g_catalogue_path.c_str());
+}
+
+void draw_catalogue_tab(bool observer) {
+    draw_catalogue_analyzer(observer);
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextDisabled("FILTER / SORT");
+    ImGui::SetNextItemWidth(240.0f);
+    ImGui::InputTextWithHint("##cat_filter",
+                             "server / host / source / note",
+                             &g_cat_filter);
+    ImGui::SameLine();
+    ImGui::Checkbox("MT5", &g_cat_mt5);
+    ImGui::SameLine();
+    ImGui::Checkbox("cTrade", &g_cat_ctrade);
+    ImGui::SameLine();
+    ImGui::Checkbox("FIX 4.4", &g_cat_fix44);
+    ImGui::Checkbox("Trade hint only", &g_cat_trade_only);
+    ImGui::SameLine();
+    ImGui::Checkbox("Reachable only", &g_cat_reachable_only);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(150.0f);
+    ImGui::Combo("##cat_sort", &g_cat_sort, "Name\0Latency\0");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset filter##cat_reset")) {
+        g_cat_filter.clear();
+        g_cat_mt5 = true;
+        g_cat_ctrade = true;
+        g_cat_fix44 = true;
+        g_cat_trade_only = false;
+        g_cat_reachable_only = false;
+        g_cat_sort = 0;
+    }
+
+    CatalogueFilter filter;
+    filter.text = g_cat_filter;
+    filter.mt5 = g_cat_mt5;
+    filter.ctrade = g_cat_ctrade;
+    filter.fix44 = g_cat_fix44;
+    filter.trade_only = g_cat_trade_only;
+    filter.reachable_only = g_cat_reachable_only;
+    const auto view = catalogue_view(
+        g_catalogue, filter,
+        g_cat_sort == 1 ? CatalogueSort::Latency : CatalogueSort::Name);
+    draw_catalogue_table(view, observer);
+
+    ImGui::Separator();
+    ImGui::Spacing();
+    draw_catalogue_form(observer);
 }
 
 void save_mt5(ConnectionsPrefs& prefs) {
@@ -888,14 +1644,30 @@ bool engine_snapshot_fresh(const UiSnapshot& s, Nanos ui_now) {
 }
 
 void draw_saved_list() {
-    ImGui::TextDisabled("SAVED MT5 (%zu)", g_mt5.size());
+    ImGui::TextDisabled("SAVED PROFILES");
+    ImGui::SetNextItemWidth(-70.0f);
+    ImGui::InputTextWithHint("##saved_filter", "filter by profile name",
+                             &g_saved_filter);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Clear##saved_clear")) {
+        g_saved_filter.clear();
+    }
+    ImGui::Separator();
+
+    std::size_t mt5_shown = 0;
+    for (const auto& p : g_mt5)
+        if (icontains(p.name, g_saved_filter)) ++mt5_shown;
+    ImGui::TextDisabled("SAVED MT5 (%zu/%zu)", mt5_shown, g_mt5.size());
     ImGui::Separator();
     if (g_mt5.empty()) {
         ImGui::TextDisabled("None yet. Press + New and Save.");
+    } else if (mt5_shown == 0) {
+        ImGui::TextDisabled("No saved MT5 profile matches the filter.");
     } else {
         for (std::size_t i = 0; i < g_mt5.size(); ++i) {
-            ImGui::PushID(static_cast<int>(i));
             const auto& p = g_mt5[i];
+            if (!icontains(p.name, g_saved_filter)) continue;
+            ImGui::PushID(static_cast<int>(i));
             const bool selected = !g_mt5_edit.is_new &&
                                   p.name == g_mt5_edit.original;
             if (ImGui::Selectable(p.name.c_str(), selected))
@@ -909,14 +1681,22 @@ void draw_saved_list() {
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
-    ImGui::TextDisabled("SAVED cTRADE (%zu)", g_ctrade.size());
+
+    std::size_t ctrade_shown = 0;
+    for (const auto& p : g_ctrade)
+        if (icontains(p.name, g_saved_filter)) ++ctrade_shown;
+    ImGui::TextDisabled("SAVED cTRADE (%zu/%zu)", ctrade_shown,
+                        g_ctrade.size());
     ImGui::Separator();
     if (g_ctrade.empty()) {
         ImGui::TextDisabled("None yet. Press + New and Save.");
+    } else if (ctrade_shown == 0) {
+        ImGui::TextDisabled("No saved cTrade profile matches the filter.");
     } else {
         for (std::size_t i = 0; i < g_ctrade.size(); ++i) {
-            ImGui::PushID(static_cast<int>(i) + 10000);
             const auto& p = g_ctrade[i];
+            if (!icontains(p.name, g_saved_filter)) continue;
+            ImGui::PushID(static_cast<int>(i) + 10000);
             const bool selected = !g_ctrade_edit.is_new &&
                                   p.name == g_ctrade_edit.original;
             if (ImGui::Selectable(p.name.c_str(), selected))
@@ -1416,14 +2196,26 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     ImGui::Separator();
     ImGui::Spacing();
 
+    const int requested_tab = g_open_tab;
+    g_open_tab = 0;
     if (ImGui::BeginTabBar("connections_tabs",
                            ImGuiTabBarFlags_FittingPolicyScroll)) {
-        if (ImGui::BeginTabItem("MT5")) {
+        if (ImGui::BeginTabItem(
+                "MT5", nullptr, requested_tab == 1
+                                   ? ImGuiTabItemFlags_SetSelected
+                                   : 0)) {
             draw_mt5_section(prefs, observer);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("cTrade")) {
+        if (ImGui::BeginTabItem(
+                "cTrade", nullptr, requested_tab == 2
+                                       ? ImGuiTabItemFlags_SetSelected
+                                       : 0)) {
             draw_ctrade_section(prefs, observer);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Catalogue (S1)")) {
+            draw_catalogue_tab(observer);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("FIX 4.4 - postponed")) {

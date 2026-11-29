@@ -312,7 +312,8 @@ account/host, ready/entries, point, stale limit). Temporary UI state
 
 Profile manager plus the only engine launcher in the UI.
 
-- Sub-tabs: `MT5`, `cTrade`, `FIX 4.4 - postponed`, `Strategy Trading`.
+- Sub-tabs: `MT5`, `cTrade`, `Catalogue (S1)`, `FIX 4.4 - postponed`,
+  `Strategy Trading`.
 - `+` creates a draft. **Save** writes it, **Delete** removes it after
   confirmation. Delete is disabled for a draft that was never saved.
 - MT5: Profile name, Feeder port (MqlPriceFeeder), Executor port
@@ -323,6 +324,35 @@ Profile manager plus the only engine launcher in the UI.
   Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
   in `cfix_username` in the engine config; the port is the plain-TCP quote
   port (demo cFIX 5201).
+- **Catalogue (S1)** is a credential-free inventory of endpoints discovered
+  from an MT5 `servers.dat` / INI export or entered by hand. **Analyze** reads
+  one bounded source (8 MiB) and the leaf-name gate refuses account/login/
+  password/secret/token/credential stores. The INI path understands sections
+  plus `server`/`servers` (CSV), `host`, `port` and `trade`/`trade_discovery`;
+  the binary path extracts host-shaped ASCII and UTF-16LE runs and server
+  labels. It is a discovery helper, not an MT5 protocol parser: a source with
+  no recognizable strings yields 0 rows.
+  - Rows show a route/readiness state, kind, server label, `host:port`, source,
+    explicit Trades Discovery hint, session latency and a bounded note.
+    **Check** validates a matching saved profile offline (ports, host, comp
+    IDs, password presence) and always lists live terminal/FIX logon and
+    Trades Discovery as deferred; **Ping** is an explicit TCP connect with no
+    payload and no protocol handshake.
+  - Filters: text over server/host/source/note, kind checkboxes, trade-hint only
+    and reachable only; sort by name or measured latency (reachable first,
+    unknown last). Failed probes clear the row latency; latency is never
+    persisted.
+  - **Add / upsert**, **Update selected** and **Delete selected** (confirmation)
+    edit only routing metadata. The note field rejects credential-like text.
+  - **Use selected** prefills the MT5 form (server, and the name only when it
+    is still blank) or the cTrade form (host, port; TLS only for the known
+    5201/5211 cFIX pair). It refuses when the editor has unsaved input, so
+    ports, login, comp IDs and passwords are never overwritten.
+  - **Ping local EA** probes the saved MT5 profiles' feeder/executor ports on
+    `127.0.0.1` only. The catalogue is stored outside the repo at
+    `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt`; it contains no
+    account, login, password, token or DPAPI value.
+  - The saved MT5/cTrade lists share a case-insensitive name filter.
 - FIX 4.4: the requested form is visible read-only (Profile name, Host,
   Port, Transport, Protocol, SenderCompID, TargetCompID, SenderSubID,
   TargetSubID, Username, Password, HeartBtInt); Save/Delete are disabled.
@@ -332,7 +362,8 @@ Profile manager plus the only engine launcher in the UI.
   the next Save removes it from disk.
 - Profiles are keyed by name. Save validates a portable 1-64 character file
   name and rejects reserved Windows characters/devices. The saved names are
-  listed on the right (`SAVED MT5`, `SAVED cTRADE`) and clicking one loads it.
+  listed on the right (`SAVED MT5`, `SAVED cTRADE`) behind a shared
+  case-insensitive name filter, and clicking one loads it.
 - **Strategy Trading** picks `OneLeg` (cTrade quote + MT5 A execution) or
   `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
   config path.
@@ -573,6 +604,11 @@ and similar ASCII are expected (the name is appended verbatim).
   one-leg momentum/meanrev and `twoleg`/`oneleghidden`/`multileg` pairs, but
   not S12 broker specs, fill modes/partial rejects, S7 reconciliation or the
   S20 entry gate.
+- Catalogue (S1) is an offline discovery/inventory surface: it does not log in
+  to MT5 or send a FIX session, and a Trades Discovery hint is only the explicit
+  flag found in the export. The final Trades Discovery check stays in the live
+  terminal/broker session after market open. Probe latency is session-only and
+  is not persisted.
 - S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally out of
   scope for this UI. There is no remote control surface beyond the local
   shared-memory command ring.

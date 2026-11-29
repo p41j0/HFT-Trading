@@ -528,6 +528,7 @@ Kebijakan repo: **tidak ada secret di file config**.
 | Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat penandatangan anchor (bukan isi key; di luar repo) |
 | UI **Connections** → profil bernama | MT5 dan cTrade/cFIX; password DPAPI di `%LOCALAPPDATA%\hft-platform\profiles\{mt5,ctrade}\<nama>.json` (di luar repo) |
 | UI **Connections** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
+| UI **Connections** → **Catalogue (S1)** | routing metadata dari `servers.dat`/INI atau input manual di `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` (di luar repo; tanpa login/password/token/latency) |
 
 Engine membaca store DPAPI **hanya bila file benar-benar ada** (default built-in
 tidak pernah menimpa config repo). Password store tidak pernah ditulis ke repo.
@@ -615,9 +616,14 @@ Di jendela UI:
    Executor port, Login/Password/Server (referensi terminal), lalu **Save**.
 2. **Connections -> cTrade -> `+`**. Isi Profile name, Host name, Port,
    Password, SenderCompID, TargetCompID, SenderSubID, lalu **Save**.
-3. **Connections -> Strategy Trading**. Pilih **OneLeg** (MT5 A + cTrade)
+3. Opsional **Connections -> Catalogue (S1)**. Tempel path `servers.dat` /
+   INI export MT5, tekan **Analyze**, lalu filter/sort. **Use selected**
+   mem-prefill form MT5/cTrade dan ditolak bila editor masih punya input
+   belum disimpan. **Check** hanya readiness offline; Trades Discovery dan
+   logon tetap deferred. **Ping** adalah TCP connect eksplisit tanpa payload.
+4. **Connections -> Strategy Trading**. Pilih **OneLeg** (MT5 A + cTrade)
    atau **TwoLeg** (MT5 A + MT5 B), profil, dan path config engine.
-4. Tekan **START TRADING**.
+5. Tekan **START TRADING**.
 
 UI menjalankan `hft_mvp.exe` sebagai child process hidden (bukan dirinya
 sendiri), menulis stdout/stderr ke
@@ -689,7 +695,7 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 |---|---|
 | Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, FLATTEN PAIR / FLATTEN engine, FLATTEN ALL |
-| Connections | profil bernama MT5 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, daftar profil di kanan; password di-mask, indikator stored/empty; FIX 4.4 read-only **postponed**; sub-tab **Strategy Trading** (OneLeg = cTrade + MT5 A, TwoLeg = MT5 A + B) + **START TRADING** yang menjalankan `hft_mvp.exe` terpisah |
+| Connections | profil bernama MT5 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, daftar profil di kanan; password di-mask, indikator stored/empty; FIX 4.4 read-only **postponed**; sub-tab **Catalogue (S1)** untuk impor `servers.dat`/INI MT5, filter/sort latency, prefill form dengan guard editor, dan readiness offline; sub-tab **Strategy Trading** (OneLeg = cTrade + MT5 A, TwoLeg = MT5 A + B) + **START TRADING** yang menjalankan `hft_mvp.exe` terpisah |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
 | Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
