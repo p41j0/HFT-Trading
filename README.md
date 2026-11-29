@@ -26,7 +26,7 @@ Live-verified on demo accounts (2026-11-21..23):
   read-only UTC Schedule), persistent layout presets/options outside the repo,
   and an isolated `hft_backtest` runner (separate process, captured output; no
   second `hft_mvp`). Commands remain one path in Processors: START/STOP,
-  Pause/Resume entries and arm+cancel FLATTEN engine/PAIR/ALL. S17 Copier,
+  Pause/Resume entries, and press-and-hold FLATTEN engine/PAIR/ALL. S17 Copier,
   S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-encrypted
   connection profiles are stored OUTSIDE the repo. Connections also carries
   **Catalogue (S1)**: analyze MT5 `servers.dat` / INI exports, filter and
@@ -464,12 +464,18 @@ entries, guard trips, stale feeds and clock drift; Datafeed Analyse per leg
 (source, bid/ask, spread, last-tick age, TPS, FRESH/STALE/NEVER); per-engine
 Processors table with Protection (execution/slippage counters, spacing and open
 positions); Pause/Resume entries, START/STOP, FLATTEN engine / PAIR (twoleg expands
-to the sibling leg) / ALL with a 5 s arm, countdown and Esc cancel; Connections is a
+to the sibling leg) / ALL with a 5 s arm, a 0.8 s press-and-hold on both the arm and
+the confirm click, countdown and Esc cancel; Connections is a
 named-profile manager (`+`, Save, Delete with confirmation, saved list) for MT5 and
-cTrade/cFIX, plus Strategy Trading (OneLeg/TwoLeg) and START TRADING. START launches
+cTrade/cFIX; **Test ports** reports loopback EA listeners without connecting,
+**Test TCP** probes the cFIX quote endpoint without logon, and a profile save
+while an engine is live raises **RESTART REQUIRED**. Strategy Trading
+(OneLeg/TwoLeg) selects the mode; START TRADING launches
 `hft_mvp.exe` as a hidden child with profile **names** only; the password stays DPAPI,
 outside argv and the repo. FIX 4.4 is shown read-only and postponed. Orders/Audit is
 newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
+risk-reject and guard-trip rows use the `REJECT` kind with a `RISK` prefix and are
+throttled to one row per engine/gate per 30 s while the gate keeps rejecting;
 Backtester is isolated: RUN spawns `hft_backtest.exe` (never a second `hft_mvp`)
 with stdout/stderr captured under `%LOCALAPPDATA%\hft-platform`, shows PID/
 exit status and a read-only output pane, and has STOP for that child only.

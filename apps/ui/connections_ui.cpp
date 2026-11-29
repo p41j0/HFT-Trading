@@ -9,6 +9,7 @@
 #include <imgui.h>
 #include <imgui_stdlib.h>
 #include <windows.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -71,6 +72,12 @@ EngineChild                 g_child;
 bool                        g_ready = false;
 std::string                 g_notice;
 Nanos                       g_notice_ns = 0;
+bool                        g_engine_active = false;
+bool                        g_restart_required = false;
+int                         g_mt5_probe_state = 0; // 1 ok, 2 partial, 3 fail
+std::string                 g_mt5_probe_text;
+int                         g_ct_probe_state = 0;
+std::string                 g_ct_probe_text;
 
 // S1 connections catalogue. Routing metadata only: no login, password or
 // secret ever enters these fields or the catalogue file on disk.
@@ -365,6 +372,97 @@ void text_colored(ImU32 color, const std::string& text) {
                        text.c_str());
 }
 
+// UI-P0 Test button. Read-only probes; never open a connection to an EA port
+// (that would look like a second EA) and never send a credential.
+bool tcp_v4_listener(std::uint16_t port) {
+    if (port == 0) return false;
+    DWORD size = 0;
+    DWORD rc = GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                                   TCP_TABLE_OWNER_PID_LISTENER, 0);
+    if (rc != ERROR_INSUFFICIENT_BUFFER || size == 0) return false;
+    std::vector<unsigned char> buf(size);
+    rc = GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
+                             TCP_TABLE_OWNER_PID_LISTENER, 0);
+    if (rc != NO_ERROR) return false;
+    const auto* table =
+        reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const DWORD raw = table->table[i].dwLocalPort;
+        const std::uint16_t host_port = static_cast<std::uint16_t>(
+            ((raw & 0x000000FFu) << 8) | ((raw & 0x0000FF00u) >> 8));
+        if (host_port == port) return true;
+    }
+    return false;
+}
+
+bool tcp_v4_reachable(const std::string& host, std::uint16_t port,
+                      std::string* detail) {
+    if (host.empty() || port == 0) {
+        *detail = "host/port is empty";
+        return false;
+    }
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        *detail = "Winsock init failed";
+        return false;
+    }
+    hostent* he = gethostbyname(host.c_str());
+    if (he == nullptr || he->h_addrtype != AF_INET || he->h_length != 4 ||
+        he->h_addr_list == nullptr || he->h_addr_list[0] == nullptr) {
+        *detail = "name resolution failed";
+        WSACleanup();
+        return false;
+    }
+    in_addr addr{};
+    std::memcpy(&addr, he->h_addr_list[0], sizeof(addr));
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        *detail = "socket creation failed";
+        WSACleanup();
+        return false;
+    }
+    u_long nonblocking = 1;
+    if (ioctlsocket(s, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        *detail = "nonblocking setup failed";
+        closesocket(s);
+        WSACleanup();
+        return false;
+    }
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr = addr;
+    bool ok = false;
+    const int rc = connect(s, reinterpret_cast<sockaddr*>(&sa),
+                           static_cast<int>(sizeof(sa)));
+    if (rc == 0) {
+        ok = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wr{};
+        fd_set ex{};
+        FD_ZERO(&wr);
+        FD_ZERO(&ex);
+        FD_SET(s, &wr);
+        FD_SET(s, &ex);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 600000;
+        const int sel = select(0, nullptr, &wr, &ex, &tv);
+        if (sel > 0) {
+            int err = 0;
+            int len = sizeof(err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR,
+                           reinterpret_cast<char*>(&err), &len) == 0)
+                ok = (err == 0);
+        }
+    }
+    closesocket(s);
+    WSACleanup();
+    *detail = ok ? "TCP connect ok; TLS and FIX logon not tested"
+                 : "TCP connect failed or timed out";
+    return ok;
+}
+
 void section_label(const char* text) {
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s", text);
 }
@@ -391,6 +489,8 @@ void poll_child() {
 }
 
 void select_mt5(const std::string& name) {
+    g_mt5_probe_state = 0;
+    g_mt5_probe_text.clear();
     for (const auto& p : g_mt5) {
         if (p.name == name) {
             g_mt5_edit.p = p;
@@ -404,6 +504,8 @@ void select_mt5(const std::string& name) {
 }
 
 void select_ctrade(const std::string& name) {
+    g_ct_probe_state = 0;
+    g_ct_probe_text.clear();
     for (const auto& p : g_ctrade) {
         if (p.name == name) {
             g_ctrade_edit.p = p;
@@ -417,6 +519,8 @@ void select_ctrade(const std::string& name) {
 }
 
 void new_mt5() {
+    g_mt5_probe_state = 0;
+    g_mt5_probe_text.clear();
     g_mt5_edit.p = Mt5Profile{};
     g_mt5_edit.p.name = next_mt5_name(g_mt5);
     g_mt5_edit.original.clear();
@@ -425,6 +529,8 @@ void new_mt5() {
 }
 
 void new_ctrade() {
+    g_ct_probe_state = 0;
+    g_ct_probe_text.clear();
     g_ctrade_edit.p = CTradeProfile{};
     g_ctrade_edit.p.name = next_ctrade_name(g_ctrade);
     g_ctrade_edit.original.clear();
@@ -1749,6 +1855,10 @@ void draw_connectors_tab(bool observer) {
         ImGui::TextDisabled("Select a connector row to inspect its template.");
 }
 
+void profiles_changed() {
+    if (g_engine_active) g_restart_required = true;
+}
+
 void save_mt5(ConnectionsPrefs& prefs) {
     g_mt5_edit.p.name = trim_copy(g_mt5_edit.p.name);
     std::string error;
@@ -1759,6 +1869,7 @@ void save_mt5(ConnectionsPrefs& prefs) {
     const std::string saved = g_mt5_edit.p.name;
     reload_lists(prefs);
     select_mt5(saved);
+    profiles_changed();
     notice("MT5 profile saved: " + saved);
 }
 
@@ -1777,6 +1888,7 @@ void save_ctrade(ConnectionsPrefs& prefs) {
     const std::string saved = g_ctrade_edit.p.name;
     reload_lists(prefs);
     select_ctrade(saved);
+    profiles_changed();
     notice("cTrade profile saved: " + saved);
 }
 
@@ -1830,8 +1942,31 @@ void draw_mt5_editor(ConnectionsPrefs& prefs, bool observer) {
     if (ImGui::Button("Delete##mt5_delete", ImVec2(100.0f, 30.0f)))
         ImGui::OpenPopup("Delete MT5 profile");
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Test ports##mt5_test", ImVec2(110.0f, 30.0f))) {
+        const bool feed = tcp_v4_listener(p.feeder_port);
+        const bool exec = tcp_v4_listener(p.executor_port);
+        g_mt5_probe_state = feed && exec ? 1 : (feed || exec ? 2 : 3);
+        char probe[160];
+        std::snprintf(probe, sizeof(probe),
+                      "feeder %u %s  |  executor %u %s",
+                      static_cast<unsigned>(p.feeder_port),
+                      feed ? "LISTENING" : "closed",
+                      static_cast<unsigned>(p.executor_port),
+                      exec ? "LISTENING" : "closed");
+        g_mt5_probe_text = probe;
+    }
     ImGui::EndDisabled();
     ImGui::Spacing();
+    if (g_mt5_probe_state != 0) {
+        text_colored(g_mt5_probe_state == 1
+                         ? kPositive
+                         : (g_mt5_probe_state == 2 ? kWarn : kNegative),
+                     g_mt5_probe_text);
+        if (g_mt5_probe_state == 1)
+            ImGui::TextDisabled(
+                "Listener only - open AUDIT to confirm this EA is attached.");
+    }
     if (!g_mt5_edit.is_new) {
         text_colored(kMuted, "Editing: " + g_mt5_edit.original);
         if (mt5_dirty()) {
@@ -1859,6 +1994,7 @@ void draw_mt5_editor(ConnectionsPrefs& prefs, bool observer) {
                 reload_lists(prefs);
                 if (!g_mt5.empty()) select_mt5(g_mt5.front().name);
                 else new_mt5();
+                profiles_changed();
                 notice("MT5 profile deleted: " + gone);
             } else {
                 notice("MT5 delete failed: " + error);
@@ -1914,8 +2050,21 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     if (ImGui::Button("Delete##ct_delete", ImVec2(100.0f, 30.0f)))
         ImGui::OpenPopup("Delete cTrade profile");
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Test TCP##ct_test", ImVec2(100.0f, 30.0f))) {
+        std::string detail;
+        const bool ok = tcp_v4_reachable(p.host, p.port, &detail);
+        g_ct_probe_state = ok ? 1 : 3;
+        g_ct_probe_text = detail;
+    }
     ImGui::EndDisabled();
     ImGui::Spacing();
+    if (g_ct_probe_state != 0) {
+        text_colored(g_ct_probe_state == 1 ? kPositive : kNegative,
+                     g_ct_probe_text);
+        ImGui::TextDisabled(
+            "Plain TCP probe only; no FIX logon or password was sent.");
+    }
     if (!g_ctrade_edit.is_new) {
         text_colored(kMuted, "Editing: " + g_ctrade_edit.original);
         if (ctrade_dirty()) {
@@ -1940,6 +2089,7 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
                 reload_lists(prefs);
                 if (!g_ctrade.empty()) select_ctrade(g_ctrade.front().name);
                 else new_ctrade();
+                profiles_changed();
                 notice("cTrade profile deleted: " + gone);
             } else {
                 notice("cTrade delete failed: " + error);
@@ -2450,6 +2600,8 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                       ImVec2(240.0f, 42.0f))) {
         std::string error;
         if (launch_engine(prefs, &error)) {
+            g_restart_required = false;
+            g_engine_active = true;
             notice("engine launched by UI (PID " +
                    std::to_string(g_child.pid) + ")");
             prefs.dirty = true;
@@ -2640,6 +2792,8 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                            ConnectionsPrefs& prefs) {
     init_state(prefs);
     poll_child();
+    g_engine_active = live || g_child.process != nullptr;
+    if (!g_engine_active) g_restart_required = false;
 
     ImGui::TextUnformatted("Connections");
     ImGui::SameLine();
@@ -2663,6 +2817,18 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         ui_now - g_notice_ns < 9000000000LL) {
         ImGui::Spacing();
         text_colored(kInfo, g_notice);
+    }
+    if (g_restart_required) {
+        ImGui::Spacing();
+        text_colored(kWarn,
+                    "RESTART REQUIRED - profile store changed while the "
+                    "engine is running.");
+        ImGui::TextDisabled(
+            g_child.process != nullptr
+                ? "Stop this engine, then press START TRADING again to load "
+                  "the new profile and ports."
+                : "Engine-first workflow: restart hft_mvp manually, then "
+                  "attach this UI or START TRADING with the new profile.");
     }
     ImGui::Spacing();
     ImGui::Separator();

@@ -148,9 +148,14 @@ explanatory line.
     together; a single leg is never flattened (that would be naked).
   - **FLATTEN <engine> (n)** — oneleg/ML/other selected engine only.
   - **FLATTEN ALL (n)** — all tickets on every engine, with red arm state.
-  - Arming: the first click arms for 5 s, the label becomes
-    `CONFIRM ...` with a countdown, **Esc** cancels, leaving the tab cancels,
-    and a click within 0.5 s of arming is ignored (double-click protection).
+  - The danger group is separated from Pause/Resume and START/STOP by a rule
+    and an `EMERGENCY CLOSE` heading, so a routine click cannot arm it.
+  - Arming is hold-to-confirm: press and hold the arm button for 0.8 s, then
+    press and hold the `CONFIRM ...` button for 0.8 s. A quick click on either
+    step is ignored. The arm expires after 5 s, **Esc** cancels, leaving the
+    tab cancels, and a confirm press within 0.5 s of arming is ignored.
+  - The per-tab `Flatten tab` control in the v3 workspace uses the same 0.8 s
+    hold and 5 s arm; it queues `UiInstanceCmdFlattenV3` for that tab only.
   - On a v2-only engine (no metadata) the per-engine flatten is disabled
     (FLATTEN ALL remains the only actionable control), because v2 cannot
     identify which engine a targeted command would hit.
@@ -387,6 +392,19 @@ Profile manager plus the only engine launcher in the UI.
   name and rejects reserved Windows characters/devices. The saved names are
   listed on the right (`SAVED MT5`, `SAVED cTRADE`) behind a shared
   case-insensitive name filter, and clicking one loads it.
+- **Test ports** reads the Windows IPv4 listener table and reports whether a
+  local listener owns the entered feeder/executor ports. It never opens a
+  socket to an EA port (that would look like a second EA). `LISTENING` proves a local
+  listener, not that MT5 attached this profile; AUDIT remains the attach proof.
+- **Test TCP** resolves the cTrade host and performs one 600 ms plain-TCP
+  connect. It sends no bytes, reads no password and does not claim TLS or FIX
+  logon. A server that accepts TCP but closes immediately still reports
+  reachable; the engine log is the protocol-level truth.
+- Saving or deleting a profile while an engine is live sets **RESTART
+  REQUIRED** on the Connections tab. The banner tells the UI-launched case to
+  stop the child and press START TRADING again, and the engine-first case to
+  restart `hft_mvp` manually and re-attach. The marker clears on a successful
+  START or when no engine is live; it is not persisted across a UI restart.
 - **Strategy Trading** picks `OneLeg` (cTrade quote + MT5 A execution) or
   `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
   config path.
@@ -424,6 +442,14 @@ Profile manager plus the only engine launcher in the UI.
 - Filters: engine, kind, substring text (case-insensitive); timestamp column
   fixed-width, text stretches, kind colored (reject/revert red, fill green,
   hold/skip amber, open/pair info).
+- Risk-manager and guard rejections are real rows under kind `REJECT`, not
+  only counters: `RISK <gate>: <reason>` covers session drawdown, execution /
+  slippage guards, max drawdown, volatility, margin, notional, daily loss,
+  pair slots / twin state / twin grid, stale feeds and the risk-manager.
+  The same engine/gate row repeats at most once per 30 s while the gate keeps
+  rejecting; the counter still increments on every blocked signal.
+- Row tooltip shows the full UTC timestamp, engine, kind and 160-character text;
+  hovering a row pauses the list so it cannot move out from under the pointer.
 - **Hold updates** freezes the visible list (the engine keeps auditing into
   the ring; dropped events are reported when it resumes).
 - **Copy latest 200** copies the filtered rows as `ts | engine | kind | text`
@@ -556,9 +582,10 @@ and similar ASCII are expected (the name is appended verbatim).
 4. Latency chart is min/max-decimated per pixel column before drawing.
 5. CPU/MEM sampled at >=1 s cadence on the render thread (cheap OS counters);
    DISK is C: used space; UTC clock derives from the engine snapshot timestamp.
-6. Status bar shows bridge age and per-feed last-tick age — the engine keeps
-   trading if the UI lags or dies, and the UI tells you when the data it shows
-   is old.
+6. Status bar shows CPU/MEM/DISK, env/mode, engine, uptime, PID, bridge age,
+   each feed's source + `ok`/`wait`/`down` link + last-tick age, remaining order
+   spacing and UTC — the engine keeps trading if the UI lags or dies, and the
+   UI tells you when the data it shows is old.
 
 ## Verification
 

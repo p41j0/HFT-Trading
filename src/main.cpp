@@ -3946,6 +3946,27 @@ int main(int argc, char** argv) {
         ui_publisher.push_audit(kind, eng_name.c_str(), text.c_str());
     };
 
+    // Risk and guard gates run on every signal. Put the reason in the operator
+    // audit log without flooding its finite ring: one row when the gate starts
+    // rejecting and at most one reminder every 30 s. The stdout diagnostics and
+    // Prometheus counters keep their existing per-event cadence.
+    std::map<std::string, Nanos> risk_audit_last;
+    const auto risk_audit = [&](const std::string& eng_name, const char* gate,
+                                const std::string& text) {
+        const Nanos t = now_ns();
+        std::string key = eng_name;
+        key += '|';
+        key += gate;
+        const auto it = risk_audit_last.find(key);
+        if (it != risk_audit_last.end() &&
+            t - it->second < 30000000000LL)
+            return;
+        risk_audit_last[key] = t;
+        char line[160];
+        std::snprintf(line, sizeof(line), "RISK %s: %s", gate, text.c_str());
+        ui_audit(hft::UiAudit_Reject, eng_name, line);
+    };
+
     // S20: schedule diagnostics (optional mapping) + transition audit.
     // The schedule gates NEW entries only; exits are never blocked.
     hft::ScheduleState last_schedule_state = hft::ScheduleState::Disabled;
@@ -6876,6 +6897,8 @@ int main(int argc, char** argv) {
                     sess_it->second.blocked()) {
                     metrics_snap.risk_rejected.fetch_add(1,
                         std::memory_order_relaxed);
+                    risk_audit(eng->name, "session-control",
+                               "points drawdown latched; restart to resume");
                     continue;
                 }
                 // S5 external-provider Execution Control is folded into the
@@ -6894,10 +6917,16 @@ int main(int argc, char** argv) {
                                                      : "slippage control");
                     }
                     metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
+                    risk_audit(eng->name,
+                               own_exec_blocked ? "exec-control"
+                                                : "slip-control",
+                               "guard latched; restart to resume");
                     continue;
                 }
                 if (dd_guard.breached(cfg.max_drawdown_pct)) {
                     metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
+                    risk_audit(eng->name, "drawdown",
+                               "max drawdown breached");
                     continue;
                 }
                 if (cfg.max_vol_points > 0) {
@@ -6906,6 +6935,8 @@ int main(int argc, char** argv) {
                         !vf->second.ok(point_px, cfg.max_vol_points)) {
                         metrics_snap.risk_rejected.fetch_add(1,
                             std::memory_order_relaxed);
+                        risk_audit(eng->name, "volatility",
+                                   "max_vol_points filter rejected entry");
                         continue;
                     }
                 }
@@ -6928,6 +6959,11 @@ int main(int argc, char** argv) {
                     if (need > cfg.max_margin) {
                         metrics_snap.risk_rejected.fetch_add(1,
                             std::memory_order_relaxed);
+                        char why[96];
+                        std::snprintf(why, sizeof(why),
+                                      "need %.2f > max_margin %.2f",
+                                      need, cfg.max_margin);
+                        risk_audit(eng->name, "margin", why);
                         continue;
                     }
                 }
@@ -6939,6 +6975,11 @@ int main(int argc, char** argv) {
                     if (!hft::CreditLimit::allow(notional, cfg.max_notional)) {
                         metrics_snap.risk_rejected.fetch_add(1,
                             std::memory_order_relaxed);
+                        char why[96];
+                        std::snprintf(why, sizeof(why),
+                                      "notional %.2f > max %.2f",
+                                      notional, cfg.max_notional);
+                        risk_audit(eng->name, "notional", why);
                         continue;
                     }
                 }
@@ -7084,6 +7125,8 @@ int main(int argc, char** argv) {
                         stale_warned = true;
                     }
                     metrics_snap.stale_gated.fetch_add(1, std::memory_order_relaxed);
+                    risk_audit(eng->name, "stale-feed",
+                               "venue data older than stale_limit");
                     continue;
                 }
                 stale_warned = false;
@@ -7093,6 +7136,10 @@ int main(int argc, char** argv) {
                 if (total_realized < -limits.max_daily_loss) {
                     std::printf("REJECT [%s] max daily loss breached\n",
                                 eng->name.c_str());
+                    metrics_snap.risk_rejected.fetch_add(
+                        1, std::memory_order_relaxed);
+                    risk_audit(eng->name, "daily-loss",
+                               "max daily loss breached");
                     continue;
                 }
                 // The mirror leg is a real entry on another account: it must
@@ -7111,6 +7158,8 @@ int main(int argc, char** argv) {
                                     limits.max_open_positions);
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(eng->name, "pair-slots",
+                                   "hedge pair needs 2 open slots");
                         continue;
                     }
                     if (twin->stopped) {
@@ -7118,6 +7167,9 @@ int main(int argc, char** argv) {
                                     eng->name.c_str(), twin->name.c_str());
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(eng->name, "twin-stopped",
+                                   "hedge leg " + twin->name +
+                                       " is stopped");
                         continue;
                     }
                     if (twin->spec_fill_blocked) {
@@ -7126,6 +7178,8 @@ int main(int argc, char** argv) {
                                     eng->name.c_str(), twin->name.c_str());
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(eng->name, "twin-fill",
+                                   "hedge leg fill mode unsupported");
                         continue;
                     }
                     // S12: both legs must be legal on the twin's real broker
@@ -7147,6 +7201,12 @@ int main(int argc, char** argv) {
                             lots_to_string(twin->spec_lot_step).c_str());
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        char why[96];
+                        std::snprintf(
+                            why, sizeof(why),
+                            "qty %s outside twin broker grid",
+                            lots_to_string(sig->qty).c_str());
+                        risk_audit(eng->name, "twin-grid", why);
                         continue;
                     }
                     if (twin->keeper.busy(now_ns())) {
@@ -7165,6 +7225,10 @@ int main(int argc, char** argv) {
                                 : "slippage control");
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(twin->name, "guard",
+                                   twin->exec_guard.blocked()
+                                       ? "execution control latched"
+                                       : "slippage control latched");
                         continue;
                     }
                     msig = *sig;
@@ -7208,6 +7272,11 @@ int main(int argc, char** argv) {
                                 cfg.max_margin);
                             metrics_snap.risk_rejected.fetch_add(
                                 1, std::memory_order_relaxed);
+                            char why[96];
+                            std::snprintf(why, sizeof(why),
+                                          "pair margin %.2f > %.2f",
+                                          need, cfg.max_margin);
+                            risk_audit(eng->name, "margin", why);
                             continue;
                         }
                     }
@@ -7226,6 +7295,12 @@ int main(int argc, char** argv) {
                                 mirror_notional, cfg.max_notional);
                             metrics_snap.risk_rejected.fetch_add(
                                 1, std::memory_order_relaxed);
+                            char why[96];
+                            std::snprintf(
+                                why, sizeof(why),
+                                "mirror notional %.2f > max %.2f",
+                                mirror_notional, cfg.max_notional);
+                            risk_audit(twin->name, "notional", why);
                             continue;
                         }
                     }
@@ -7243,6 +7318,8 @@ int main(int argc, char** argv) {
                                     rej ? rej->detail : "?");
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(eng->name, "risk-manager",
+                                   rej ? rej->detail : "risk check rejected");
                         continue;
                     }
                     if (!twin->risk.check(msig, twin->keeper.net_lots(),
@@ -7254,6 +7331,9 @@ int main(int argc, char** argv) {
                                     rej ? rej->detail : "?");
                         metrics_snap.risk_rejected.fetch_add(
                             1, std::memory_order_relaxed);
+                        risk_audit(twin->name, "risk-manager",
+                                   rej ? rej->detail :
+                                         "mirror risk check rejected");
                         continue;
                     }
                     eng->risk.record_accept(risk_now);
@@ -7266,6 +7346,8 @@ int main(int argc, char** argv) {
                                 rej ? rej->detail : "?");
                     metrics_snap.risk_rejected.fetch_add(
                         1, std::memory_order_relaxed);
+                    risk_audit(eng->name, "risk-manager",
+                               rej ? rej->detail : "risk check rejected");
                     continue;
                 }
                 bool sor_routed = false;

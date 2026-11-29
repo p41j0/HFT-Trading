@@ -39,6 +39,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -433,6 +434,54 @@ std::string fmt_money_cents(std::int64_t cents) {
                   static_cast<unsigned long long>(a / 100),
                   static_cast<unsigned long long>(a % 100));
     return b;
+}
+
+// Destructive controls must be held, not clicked. ImGui::Button reports the
+// release, so this draws the button and fires once while the mouse is still
+// down after hold_s. A click shorter than hold_s returns false. The bottom
+// three pixels are the hold-progress bar.
+struct HoldButtonState {
+    hft::Nanos started_ns = 0;
+    bool       fired = false;
+};
+
+bool hold_button(const char* label, const ImVec2& size, float hold_s,
+                 ImU32 base, ImU32 hover, ImU32 text) {
+    static std::map<ImGuiID, HoldButtonState> states;
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(base));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                          ImGui::ColorConvertU32ToFloat4(hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                          ImGui::ColorConvertU32ToFloat4(hover));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(text));
+    ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+
+    const ImGuiID id = ImGui::GetItemID();
+    bool fired = false;
+    if (ImGui::IsItemActive()) {
+        HoldButtonState& st = states[id];
+        if (st.started_ns == 0) st.started_ns = hft::now_ns();
+        const double elapsed =
+            static_cast<double>(hft::now_ns() - st.started_ns);
+        const double need = static_cast<double>(hold_s) * 1e9;
+        const float progress = need > 0.0
+            ? static_cast<float>((std::min)(1.0, elapsed / need)) : 1.0f;
+        if (!st.fired && progress >= 1.0f) {
+            st.fired = true;
+            fired = true;
+        }
+        const ImVec2 mn = ImGui::GetItemRectMin();
+        const ImVec2 mx = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(mn.x, mx.y - 3.0f),
+            ImVec2(mn.x + (mx.x - mn.x) * progress, mx.y),
+            IM_COL32(0xF8, 0xFA, 0xFC, 200));
+    } else {
+        states.erase(id);
+    }
+    return fired;
 }
 
 void draw_feeds_table(const hft::UiEngineMeta& e, std::uint64_t now_ns,
@@ -3236,7 +3285,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                          tgt);
             }
             ImGui::EndDisabled();
+            ImGui::EndDisabled();
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            section_label("EMERGENCY CLOSE - PRESS AND HOLD 0.8 s");
             ImGui::SameLine();
+            ImGui::TextDisabled("quick click is ignored - Esc cancels the arm");
+
+            ImGui::BeginDisabled(!can_control);
             ImGui::BeginDisabled(open_tgt <= 0 || sel == nullptr);
             if (sel != nullptr && flatten_one_until != 0 &&
                 flatten_one_target == tgt) {
@@ -3250,18 +3307,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 else
                     std::snprintf(fl, sizeof(fl), "CONFIRM FLATTEN %s (%d)",
                                   tgt, open_tgt);
-                ImGui::PushStyleColor(ImGuiCol_Button, kColDangerSolid);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColDangerHover);
-                ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
-                if (ImGui::Button(fl, ImVec2(200, 28))) {
-                    if (ui_now >= flatten_one_at + 500000000LL) {
-                        ui_controls->push_command(hft::UiCmdFlattenAll, tgt);
-                        flatten_one_until = 0;
-                        flatten_one_target.clear();
-                        flatten_arm_until = 0;
-                    }
+                if (hold_button(fl, ImVec2(200, 28), 0.8f, kColDangerSolid,
+                                kColDangerHover, kColForeground) &&
+                    ui_now >= flatten_one_at + 500000000LL) {
+                    ui_controls->push_command(hft::UiCmdFlattenAll, tgt);
+                    flatten_one_until = 0;
+                    flatten_one_target.clear();
+                    flatten_arm_until = 0;
                 }
-                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "Press and hold 0.8 s to flatten %s.\n"
+                        "A quick click is ignored. Esc cancels.",
+                        tgt);
                 ImGui::SameLine();
                 ImGui::TextColored(
                     ImGui::ColorConvertU32ToFloat4(kColWarnFg),
@@ -3276,7 +3334,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                   open_tgt);
                 else
                     std::snprintf(fl, sizeof(fl), "FLATTEN ENGINE");
-                if (ImGui::Button(fl, ImVec2(200, 28))) {
+                if (hold_button(fl, ImVec2(200, 28), 0.8f,
+                                kColDangerSolid, kColDangerHover,
+                                kColForeground)) {
                     flatten_one_until = ui_now + 5000000000LL;
                     flatten_one_at = ui_now;
                     flatten_one_target = tgt;
@@ -3284,6 +3344,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     tab_flatten_until = 0;
                     tab_flatten_target.clear();
                 }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "Press and hold 0.8 s to arm. A quick click is "
+                        "ignored. Esc cancels.");
             }
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 24.0f);
@@ -3292,20 +3356,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 char fl[96];
                 const int secs_left = static_cast<int>(
                     (flatten_arm_until - ui_now + 999999999LL) / 1000000000LL);
-                std::snprintf(fl, sizeof(fl), "CONFIRM FLATTEN ALL (%d)",
+                std::snprintf(fl, sizeof(fl), "CONFIRM ALL (%d)",
                               open_all);
-                ImGui::PushStyleColor(ImGuiCol_Button, kColDangerSolid);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColDangerHover);
-                ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
-                if (ImGui::Button(fl, ImVec2(200, 28))) {
-                    if (ui_now >= flatten_arm_at + 500000000LL) {
-                        ui_controls->push_command(hft::UiCmdFlattenAll);
-                        flatten_arm_until = 0;
-                        flatten_one_until = 0;
-                        flatten_one_target.clear();
-                    }
+                if (hold_button(fl, ImVec2(200, 28), 0.8f, kColDangerSolid,
+                                kColDangerHover, kColForeground) &&
+                    ui_now >= flatten_arm_at + 500000000LL) {
+                    ui_controls->push_command(hft::UiCmdFlattenAll);
+                    flatten_arm_until = 0;
+                    flatten_one_until = 0;
+                    flatten_one_target.clear();
                 }
-                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "Press and hold 0.8 s to close every position.\n"
+                        "A quick click is ignored. Esc cancels.");
                 ImGui::SameLine();
                 ImGui::TextColored(
                     ImGui::ColorConvertU32ToFloat4(kColWarnFg),
@@ -3313,10 +3377,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             } else {
                 char fl[64];
                 std::snprintf(fl, sizeof(fl), "FLATTEN ALL (%d)", open_all);
-                ImGui::PushStyleColor(ImGuiCol_Button, kColDangerSolid);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColDangerHover);
-                ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
-                if (ImGui::Button(fl, ImVec2(200, 28))) {
+                if (hold_button(fl, ImVec2(200, 28), 0.8f, kColDangerSolid,
+                                kColDangerHover, kColForeground)) {
                     flatten_arm_until = ui_now + 5000000000LL;
                     flatten_arm_at = ui_now;
                     flatten_one_until = 0;
@@ -3324,7 +3386,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     tab_flatten_until = 0;
                     tab_flatten_target.clear();
                 }
-                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "Press and hold 0.8 s to arm FLATTEN ALL. A quick "
+                        "click is ignored. Esc cancels.");
             }
             ImGui::EndDisabled();
             ImGui::EndDisabled();
@@ -3632,22 +3697,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                             1000000000LL);
                         char fl[96];
                         std::snprintf(
-                            fl, sizeof(fl), "CONFIRM FLATTEN TAB (%ds)",
+                            fl, sizeof(fl), "CONFIRM TAB (%ds) - HOLD",
                             secs_left);
-                        ImGui::PushStyleColor(ImGuiCol_Button,
-                                              kColDangerSolid);
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                              kColDangerHover);
-                        ImGui::PushStyleColor(ImGuiCol_Text, kColForeground);
-                        if (ImGui::Button(fl, ImVec2(205, 28)) &&
+                        if (hold_button(fl, ImVec2(205, 28), 0.8f,
+                                        kColDangerSolid, kColDangerHover,
+                                        kColForeground) &&
                             ui_now >= tab_flatten_at + 500000000LL) {
                             queue_tab(hft::UiInstanceCmdFlattenV3, nullptr);
                             tab_flatten_until = 0;
                             tab_flatten_target.clear();
                         }
-                        ImGui::PopStyleColor(3);
-                    } else if (ImGui::Button("Flatten tab",
-                                             ImVec2(205, 28))) {
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip(
+                                "Press and hold 0.8 s to flatten tab %s.\n"
+                                "A quick click is ignored. Esc cancels.",
+                                row.name);
+                    } else if (hold_button("Flatten tab - HOLD",
+                                           ImVec2(205, 28), 0.8f,
+                                           kColDangerSolid,
+                                           kColDangerHover, kColForeground)) {
                         flatten_arm_until = 0;
                         flatten_one_until = 0;
                         flatten_one_target.clear();
@@ -3731,6 +3799,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                 g_audit_tail_len);
 
             static bool audit_hold = false;
+            static bool audit_hover_pause = false;
             static int  audit_eng = -1;
             static int  audit_kind = -1;
             static char audit_text[64] = {};
@@ -3877,7 +3946,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                      audit_text, sizeof(audit_text));
 
             std::uint64_t missed = 0;
-            if (!audit_hold) {
+            if (!audit_hold && !audit_hover_pause) {
                 hft::UiAuditEvent ev[128];
                 const std::size_t n =
                     ui_reader.valid() ? ui_reader->drain_audit(ev, 128, &missed)
@@ -3893,6 +3962,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::TextColored(
                     ImGui::ColorConvertU32ToFloat4(kColWarnFg),
                     "HOLD - list frozen; the engine keeps auditing");
+            else if (audit_hover_pause)
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                    "PAUSED while the pointer is over a row - move away to "
+                    "resume");
 
             ImGui::Spacing();
             const float table_h = ImGui::GetContentRegionAvail().y - 8.0f;
@@ -3914,6 +3988,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 ImGui::TableHeadersRow();
 
                 int visible_rows = 0;
+                bool row_hovered = false;
                 for (int i = static_cast<int>(g_audit_tail_len) - 1; i >= 0;
                      --i) {
                     const auto& e = g_audit_tail[i];
@@ -3926,12 +4001,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     if (!contains_ci(e.text, audit_text)) continue;
                     ++visible_rows;
                     ImGui::TableNextRow(ImGuiTableRowFlags_None, kRowHeight);
-                    ImGui::TableNextColumn();
                     char ts[64];
                     format_utc(e.ts_ns, ts, sizeof(ts));
+                    const auto cell_tip = [&] {
+                        if (!ImGui::IsItemHovered()) return;
+                        row_hovered = true;
+                        ImGui::SetTooltip(
+                            "UTC    %s\nengine %s\nkind   %s\n\n%s",
+                            ts, e.engine, audit_kind_name(e.kind), e.text);
+                    };
+                    ImGui::TableNextColumn();
                     ImGui::TextDisabled("%s", ts);
+                    cell_tip();
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(e.engine);
+                    cell_tip();
                     ImGui::TableNextColumn();
                     ImU32 kc = kColMutedFg;
                     if (e.kind == hft::UiAudit_Reject ||
@@ -3948,8 +4032,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     ImGui::TextColored(
                         ImGui::ColorConvertU32ToFloat4(kc), "%s",
                         audit_kind_name(e.kind));
+                    cell_tip();
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(e.text);
+                    cell_tip();
                 }
                 if (visible_rows == 0) {
                     ImGui::TableNextRow();
@@ -3957,6 +4043,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     ImGui::TextDisabled("No audit events match the filter.");
                 }
                 ImGui::EndTable();
+                audit_hover_pause = row_hovered;
             }
             ImGui::EndChild();
         } else if (current_tab == 5) {
@@ -3994,16 +4081,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 fmt_age_ns(ui_now, se.fast.last_tick_ns);
             const std::string slow_age =
                 fmt_age_ns(ui_now, se.slow.last_tick_ns);
+            const char* fast_link =
+                !se.fast.connected ? "down"
+                                   : (se.fast.subscribed ? "ok" : "wait");
+            const char* slow_link =
+                !se.slow.connected ? "down"
+                                   : (se.slow.subscribed ? "ok" : "wait");
             std::snprintf(
                 status, sizeof(status),
                 "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  %s %s  |  engine %s  "
-                "|  up %s  |  PID %u  |  bridge %s  |  FAST %s / SLOW %s  |  "
-                "signals %llu  |  orders %llu  |  %s",
+                "|  up %s  |  PID %u  |  bridge %s  |  FAST %s %s %s / "
+                "SLOW %s %s %s  |  space %dms  |  signals %llu  |  "
+                "orders %llu  |  %s",
                 g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
                 M.env, M.mode, se.name,
                 fmt_uptime_ns(s.uptime_ns).c_str(), M.pid,
-                fmt_age_ms(bridge_ms).c_str(), fast_age.c_str(),
-                slow_age.c_str(),
+                fmt_age_ms(bridge_ms).c_str(),
+                se.fast.source[0] ? se.fast.source : "-",
+                fast_link, fast_age.c_str(),
+                se.slow.source[0] ? se.slow.source : "-",
+                slow_link, slow_age.c_str(),
+                se.spacing_remain_ms,
                 static_cast<unsigned long long>(se.signals),
                 static_cast<unsigned long long>(s.orders_sent), utc);
         } else {
