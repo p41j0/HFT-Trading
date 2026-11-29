@@ -173,13 +173,23 @@ optional `EA_AUTH_TOKEN`).
   on entering `CLOSED`/`NEWS BLACKOUT` (WP7 Scheduler Close All);
   an enabled malformed block is fatal exit `2`. The UI Schedule view is
   read-only and the optional mapping is absent-safe.
-- Emergency reconciler (S7, `order_venue: "ea"` only):
+- Emergency close reconciler (S7, `order_venue: "ea"` only):
   `emergency_reconciler_sec` (seconds, default `5`, `0` = off) asks the
   terminal for `POS`/`AUDITEND` and compares that list with the
   report-driven book. A mismatch closes every broker ticket on the symbol,
   clears the local book and pauses new entries for `emergency_resume_sec`
   (default `60`). Requests are skipped while any order, close or pair is in
   flight; stale snapshots are discarded. Disabled in account fan-out mode.
+- Session Control (S7, all order venues): per symbol,
+  `session_initial_balance_pt` and `session_max_drawdown_pct` (both default
+  `0`; the gate needs both `> 0`) define a synthetic session balance in
+  **price points**, not money. Equity is `initial + closed profit + floating
+  profit` in points; the threshold trails the session peak at
+  `peak - peak * pct/100`. At or below it, **new entries** latch off until
+  engine restart, while exits/TP/SL/recovery keep running. `initial=0` with a
+  non-zero percentage is a fatal config error rather than an immediate silent
+  stop; `0/0` disables the feature. `--check-config` prints the effective
+  session line.
 - Smart Close (S10, off by default): `smart_close_enabled` closes a leg (or
   the whole hedge pair, judged on both legs) as soon as the adverse
   difference between the signal price and the fill reaches
@@ -291,7 +301,23 @@ optional `EA_AUTH_TOKEN`).
   `exec_guard_max_consecutive` pause new entries on slow fills;
   `slip_guard_enabled`, `slip_guard_points`, `slip_guard_max_total`,
   `slip_guard_max_consecutive` pause on excess adverse slippage. Exits are
-  never blocked.
+  never blocked. `slip_guard_*` keeps working in external-provider mode.
+- External-provider Execution Control (S5, off by default, real test account):
+  `exec_probe_enabled`, `exec_probe_port`, `exec_probe_symbol` (empty = first
+  strategy symbol), `exec_probe_lot` (minimum `0.01`, default `0.01`),
+  `exec_probe_threshold_ms` (default `1500`), `exec_probe_period_sec` (default
+  `30`), `exec_probe_timeout_ms` (default `5000`, must be `>= threshold` and
+  `<= period`) and `exec_probe_magic` (default `990099`). A **dedicated EA
+  listener on a separate test account** receives a real Buy market order and
+  an immediate close; the slower of the two execution times is compared with
+  the threshold. Slow / offline / ambiguous fails closed: new entries pause.
+  A later fast probe reopens entries automatically (no restart needed for a
+  clean slow probe). `exec_probe_enabled` and own-trades `exec_guard_enabled`
+  are mutually exclusive; the probe port is rejected if another listener
+  already owns it. Probe orders never enter the strategy keeper, risk,
+  journal, compliance or fan-out path. An ambiguous probe (lost link or
+  timeout while a test position/close is unconfirmed) latches until restart
+  and requires checking the test account manually.
 - Holding-time masking: `min_hold_sec` (MinOrderTime) plus
   `random_close_from_sec` / `random_close_to_sec` (Randomized
   Closure) gate every exit of that engine. All keys accept

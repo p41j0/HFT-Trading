@@ -172,6 +172,33 @@ void handle_scrape(int client, const MetricsSnap& snap,
           static_cast<double>(snap.exec_guard_blocked.load(std::memory_order_relaxed)));
     gauge("hft_slip_guard_blocked", "Slippage Control currently blocking entries (0/1)",
           static_cast<double>(snap.slip_guard_blocked.load(std::memory_order_relaxed)));
+    gauge("hft_session_dd_trips_total",
+          "entries paused by Session Control (equity-points drawdown)",
+          static_cast<double>(snap.session_dd_trips.load(std::memory_order_relaxed)));
+    gauge("hft_session_dd_blocked",
+          "Session Control drawdown gate blocking entries (0/1)",
+          static_cast<double>(snap.session_dd_blocked.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_runs_total",
+          "external-provider execution probes completed",
+          static_cast<double>(snap.exec_probe_runs.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_slow_total",
+          "external-provider probes above the execution threshold",
+          static_cast<double>(snap.exec_probe_slow.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_failures_total",
+          "external-provider probes rejected or unresolved",
+          static_cast<double>(snap.exec_probe_failures.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_blocked",
+          "external-provider Execution Control blocking entries (0/1)",
+          static_cast<double>(snap.exec_probe_blocked.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_ready",
+          "external-provider probe attached and proven (0/1)",
+          static_cast<double>(snap.exec_probe_ready.load(std::memory_order_relaxed)));
+    gauge("hft_exec_probe_open_ms",
+          "last external-provider open execution time (ms)",
+          static_cast<double>(snap.exec_probe_open_us.load(std::memory_order_relaxed)) / 1000.0);
+    gauge("hft_exec_probe_close_ms",
+          "last external-provider close execution time (ms)",
+          static_cast<double>(snap.exec_probe_close_us.load(std::memory_order_relaxed)) / 1000.0);
 
     for (std::size_t i = 0; i < count && i < kMaxMetricSymbols; ++i) {
         if (snap.sym_active[i].load(std::memory_order_relaxed) == 0) continue;

@@ -163,6 +163,23 @@ struct AppConfig {
     double slip_guard_points          = 150.0;
     int    slip_guard_max_total       = 10;
     int    slip_guard_max_consecutive = 3;
+    // S7 Session Control (WP7): synthetic session equity in price points.
+    // initial > 0 and pct > 0 enables the trailing drawdown gate; 0/0 = off.
+    // The gate blocks NEW entries until restart; exits keep running.
+    double session_initial_balance_pt = 0.0;
+    double session_max_drawdown_pct   = 0.0;
+    // S5 Execution Control external-provider probe. When enabled, a dedicated
+    // EA listener receives a real Buy test trade every period; the slower of
+    // open/close execution times is compared with exec_probe_threshold_ms.
+    // Own-trades mode (exec_guard_enabled) and this mode are mutually exclusive.
+    bool          exec_probe_enabled     = false;
+    std::uint16_t exec_probe_port        = 0; // 0 = no listener
+    std::string   exec_probe_symbol;          // empty = first cfg symbol
+    double        exec_probe_lot         = 0.01;
+    int           exec_probe_threshold_ms = 1500;
+    double        exec_probe_period_sec  = 30.0;
+    double        exec_probe_timeout_ms  = 5000.0;
+    std::uint32_t exec_probe_magic       = 990099;
     // WP7 holding-time masking: MinOrderTime + Randomized Closure (seconds).
     double min_hold_sec           = 0.0;
     double random_close_from_sec = 0.0;

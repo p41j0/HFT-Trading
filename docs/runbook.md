@@ -164,11 +164,19 @@ un_supervisor.ps1 ^
 | TradeQuo | MqlTradeExecutor | 21003 | `ea_port` |
 | IC Markets (broker B / twoleg) | MqlPriceFeeder | 20004 | `legb_tcp_port` |
 | IC Markets | MqlTradeExecutor | 21004 | `ea_port_b` |
+| Separate test account (S5 probe replica) | MqlTradeExecutor | choose, e.g. 21055 | `exec_probe_port` (off when `0`) |
 
 - Feeder sends the CHART symbol name. TradeQuo gold is `XAUUSDs`; use the
   exact name in `"symbols"` (or map it with `"symbol_map": "FROM=TO"`).
 - One feeder + one executor per terminal; a second EA on the same port is
   rejected loudly (`SECOND EA rejected`).
+- The S5 external-provider probe deliberately needs a **second executor on a
+  separate test account**. `exec_probe_port` must not equal any feeder,
+  strategy EA, metrics or UI port; startup rejects a collision. The strategy
+  EA must have `exec_guard_enabled: 0` while `exec_probe_enabled: 1` (own-trades
+  and external-provider modes are exclusive). The probe sends a real
+  minimum-lot Buy and closes it immediately, so never point it at the primary
+  account and never run it without supervision.
 
 ## 5. Daily operation (UI)
 
@@ -263,6 +271,10 @@ Log lines and actions:
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
 | `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
 | `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
+| `SESSION [SYM] drawdown reached ... NEW entries blocked until restart` | S7 Session Control latched at the trailing points threshold. Exits/TP/SL/recovery still run; inspect the session and restart the engine only when ready to reset the synthetic balance |
+| `GUARD [exec probe] entries paused (external provider slow)` | S5 probe measured open/close slower than `exec_probe_threshold_ms`; entries resume automatically on a later fast probe. Check the test account and EA latency |
+| `GUARD [exec probe] entries paused (external probe offline)` | S5 has not completed a probe yet or the test EA disconnected. Entries stay fail-closed until a fast probe completes |
+| `GUARD [exec probe] entries paused (external probe ambiguous - restart)` | S5 lost the link/timeout while a test open or close was unconfirmed. Inspect the separate test account manually, close any leftover minimum-lot position, then restart the engine |
 | audit `schedule CLOSED` / `NEWS BLACKOUT` | S20 entry gate is working: new entries are blocked, exits continue. Check `schedule_*` and UTC; not an incident unless the window is wrong |
 | UI `SCHEDULE MAPPING OFF` | engine build predates the S20 diagnostics mapping, or no engine is attached. It does not mean entries are open; check the engine log/`--check-config` |
 | Backtester exits non-zero | captured output in the tab and `%LOCALAPPDATA%\hft-platform\backtest_last.log`; validate config and tick paths (TFW1 `.tfx` or S20 HFTTICK1 `.ticks`; directories are scanned non-recursively). Exit `1` = no usable ticks matched `symbols`, exit `2` = config/input/report error. Zero trades with a clean exit is a valid result |
@@ -279,13 +291,28 @@ Engine stdout/log captures live in `logs/` (operator-managed); the UI Audit
 tab mirrors engine events via shared memory. Tick archive: `ticks/*.tfx`
 (TFW1). Scan a file with `python tools/scan_tfx.py <file.tfx>`.
 
+S7 Session Control metrics: `hft_session_dd_trips_total` (latches entered),
+`hft_session_dd_blocked` (`1` = new entries blocked). S5 external-provider
+metrics: `hft_exec_probe_runs_total`, `hft_exec_probe_slow_total`,
+`hft_exec_probe_failures_total`, `hft_exec_probe_blocked` (`1` = slow or
+ambiguous), `hft_exec_probe_ready` (`1` = attached and proven, `0` = fail
+closed), `hft_exec_probe_open_ms`, `hft_exec_probe_close_ms`.
+
+`--check-config` prints `session <SYM>` only when enabled, and
+`exec probe : external ...` when enabled (never passwords). A probe block is
+not a broker error: an attached but unproven probe holds entries closed until
+its first fast cycle.
+
 ## 9. Shutdown
 
 1. UI: **FLATTEN ALL** if positions are open (double-confirm), or STOP the
    engines and let exits run.
 2. Verify `ea audit` count 0 in both terminals.
-3. Stop the engine (Ctrl-C / taskkill), then close the UI and terminals.
-4. Keep `state/positions.journal` — it is empty (all closed) or will be
+3. If the S5 external probe is enabled, verify the separate test account is
+   flat too. After an `AMBIGUOUS` probe, check that account manually before
+   restarting the engine.
+4. Stop the engine (Ctrl-C / taskkill), then close the UI and terminals.
+5. Keep `state/positions.journal` — it is empty (all closed) or will be
    reconciled on the next start.
 
 ## 10. Secrets hygiene
@@ -337,7 +364,19 @@ bring-up still requires a bare-metal host; nothing in the repo needs changing:
   one-leg and `twoleg` / `oneleghidden` / S14 `multileg` pairs. Inputs are TFW1
   `.tfx`, S20 provider `.ticks`, or a directory of them; trace input is merged
   on the host receive clock. It is a research simulator, not a live-feed
-  substitute: S12 broker specs, fill modes/partial fills, S7 reconciler and the
-  S20 entry gate are not modelled.
+  substitute: S12 broker specs, fill modes/partial fills, S7 reconciler,
+  S7 Session Control points gate, the S20 entry gate and S5 external probe are
+  not modelled.
+- S5 external-provider Execution Control needs a second MT5 terminal on a
+  **separate test account**, a real EA attach on `exec_probe_port`, and
+  `exec_guard_enabled: 0` on the strategy EA. It has only been exercised with
+  deterministic fake-venue unit tests and a loopback fake-EA smoke test here;
+  live EA acceptance is still pending a market-open session. The probe sends
+  real orders, so do not leave it enabled
+  unattended on an account that is not meant to trade.
+- S7 Session Control equity points are a strategy-level guard, not broker
+  equity: they use configured `point` and track closed/floating price moves
+  normalized to the lots opened in the current cycle. They do not replace the
+  account-level drawdown breaker or the broker statement reconciliation.
 - Multi-venue execution limited to configured EA venues (2 in twoleg +
   cFIX/cTrader paths); SOR/VaR/MiFID tooling are roadmap items.

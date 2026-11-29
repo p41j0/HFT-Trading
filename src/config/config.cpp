@@ -198,6 +198,26 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_int(s, "slip_guard_max_total", cfg.slip_guard_max_total);
     cfg.slip_guard_max_consecutive =
         get_int(s, "slip_guard_max_consecutive", cfg.slip_guard_max_consecutive);
+    cfg.session_initial_balance_pt = get_num(
+        s, "session_initial_balance_pt", cfg.session_initial_balance_pt);
+    cfg.session_max_drawdown_pct = get_num(
+        s, "session_max_drawdown_pct", cfg.session_max_drawdown_pct);
+    cfg.exec_probe_enabled =
+        get_int(s, "exec_probe_enabled", cfg.exec_probe_enabled ? 1 : 0) != 0;
+    cfg.exec_probe_port = get_u16(
+        s, "exec_probe_port", cfg.exec_probe_port);
+    cfg.exec_probe_symbol = get_str(
+        s, "exec_probe_symbol", cfg.exec_probe_symbol);
+    cfg.exec_probe_lot = get_num(
+        s, "exec_probe_lot", cfg.exec_probe_lot);
+    cfg.exec_probe_threshold_ms = get_int(
+        s, "exec_probe_threshold_ms", cfg.exec_probe_threshold_ms);
+    cfg.exec_probe_period_sec = get_num(
+        s, "exec_probe_period_sec", cfg.exec_probe_period_sec);
+    cfg.exec_probe_timeout_ms = get_num(
+        s, "exec_probe_timeout_ms", cfg.exec_probe_timeout_ms);
+    cfg.exec_probe_magic = static_cast<std::uint32_t>(get_int(
+        s, "exec_probe_magic", static_cast<int>(cfg.exec_probe_magic)));
     cfg.min_hold_sec          = get_num(s, "min_hold_sec", cfg.min_hold_sec);
     cfg.random_close_from_sec = get_num(s, "random_close_from_sec",
                                         cfg.random_close_from_sec);

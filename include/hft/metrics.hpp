@@ -60,6 +60,17 @@ struct MetricsSnap {
     std::atomic<std::uint64_t> slip_guard_trips{0};
     std::atomic<int>           exec_guard_blocked{0};
     std::atomic<int>           slip_guard_blocked{0};
+    // S7 Session Control: equity-in-points trailing drawdown gate.
+    std::atomic<std::uint64_t> session_dd_trips{0};
+    std::atomic<int>           session_dd_blocked{0};
+    // S5 Execution Control external-provider probe.
+    std::atomic<std::uint64_t> exec_probe_runs{0};
+    std::atomic<std::uint64_t> exec_probe_slow{0};
+    std::atomic<std::uint64_t> exec_probe_failures{0};
+    std::atomic<int>           exec_probe_blocked{0};
+    std::atomic<int>           exec_probe_ready{0};
+    std::atomic<std::int64_t>  exec_probe_open_us{0};
+    std::atomic<std::int64_t>  exec_probe_close_us{0};
 
     // per-symbol gauges (slot index = engine index)
     std::atomic<std::uint64_t> sym_orders[kMaxMetricSymbols];

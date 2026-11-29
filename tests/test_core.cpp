@@ -8,6 +8,7 @@
 #include "hft/ea_executor.hpp"
 #include "hft/execution.hpp"
 #include "hft/execution_policy.hpp"
+#include "hft/execution_probe.hpp"
 #include "hft/metrics.hpp"
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
@@ -21,6 +22,7 @@
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
+#include "hft/session_control.hpp"
 #include "hft/strategy.hpp"
 #include "hft/volume.hpp"
 #include "hft/trace.hpp"
@@ -34,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -60,6 +63,50 @@ static TickData make_tick(std::uint32_t venue, Px bid, Px ask) {
     t.receive_ts_ns = now_ns();
     return t;
 }
+
+// S5 probe tests: deterministic venue, no sockets. The engine side treats the
+// returned id as the owner key, exactly like EaOrderVenue does after send.
+struct ProbeFakeVenue final : IOrderVenue {
+    struct Sent {
+        OrderRequest  request{};
+        std::uint64_t id = 0;
+    };
+
+    std::vector<Sent>           sent;
+    std::deque<ExecutionReport> reports;
+    std::uint64_t               next_id = 100;
+
+    std::uint64_t send_order(const OrderRequest& request) override {
+        const std::uint64_t id =
+            request.client_order_id != 0 ? request.client_order_id : next_id++;
+        Sent item{};
+        item.request = request;
+        item.id      = id;
+        sent.push_back(item);
+        return id;
+    }
+
+    std::optional<ExecutionReport> poll_report() override {
+        if (reports.empty()) return std::nullopt;
+        const ExecutionReport report = reports.front();
+        reports.pop_front();
+        return report;
+    }
+
+    void fill(std::uint64_t id, const char* status, Lots lots, Px price,
+              std::uint64_t position, double latency_ms) {
+        ExecutionReport report{};
+        report.client_order_id = id;
+        std::snprintf(report.status, sizeof(report.status), "%s", status);
+        report.filled_qty = lots;
+        report.avg_price  = price;
+        report.position_id = position;
+        report.done_ns    = 1;
+        report.latency_ns =
+            static_cast<Nanos>(std::llround(latency_ms * 1e6));
+        reports.push_back(report);
+    }
+};
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0); // survive crashes: see how far we got
@@ -2797,6 +2844,348 @@ int main() {
 
         std::error_code cleanup_error;
         std::filesystem::remove_all(root, cleanup_error);
+    }
+
+    // 43. S7 Session Control: equity-in-points trailing drawdown plus the
+    // PositionKeeper point ledger shared by every engine and the backtester.
+    {
+        hft::SessionControlConfig off{};
+        std::string error;
+        CHECK(off.validate(&error));
+        CHECK(!off.enabled());
+        hft::SessionControl off_ctl;
+        off_ctl.configure(off);
+        CHECK(!off_ctl.update(-100000.0));
+        CHECK(!off_ctl.blocked());
+
+        hft::SessionControlConfig bad_zero{};
+        bad_zero.max_drawdown_pct = 10.0;
+        CHECK(!bad_zero.validate(&error));
+        CHECK(!error.empty());
+
+        hft::SessionControlConfig bad_pct{};
+        bad_pct.initial_balance_pt = 10000.0;
+        bad_pct.max_drawdown_pct   = 101.0;
+        error.clear();
+        CHECK(!bad_pct.validate(&error));
+        CHECK(!error.empty());
+
+        hft::SessionControlConfig bad_negative{};
+        bad_negative.initial_balance_pt = -1.0;
+        CHECK(!bad_negative.validate(&error));
+
+        hft::SessionControlConfig good{};
+        good.initial_balance_pt = 10000.0;
+        good.max_drawdown_pct   = 10.0;
+        error.clear();
+        CHECK(good.validate(&error));
+        CHECK(error.empty());
+        CHECK(good.enabled());
+
+        hft::SessionControl ctl;
+        ctl.configure(good);
+        CHECK(!ctl.blocked());
+        CHECK(!ctl.update(10000.0));
+        CHECK(!ctl.update(9500.0));
+        CHECK(std::fabs(ctl.threshold_pt() - 9000.0) < 1e-9);
+        CHECK(!ctl.update(12000.0)); // peak trails up, threshold -> 10800
+        CHECK(std::fabs(ctl.threshold_pt() - 10800.0) < 1e-9);
+        CHECK(!ctl.update(10801.0));
+        CHECK(ctl.update(10800.0)); // trips exactly at the threshold
+        CHECK(ctl.blocked());
+        CHECK(ctl.peak_pt() == 12000.0);
+        CHECK(!ctl.update(20000.0)); // latched: good equity cannot reopen
+        CHECK(ctl.blocked());
+
+        hft::PositionKeeper keeper(100.0);
+        keeper.set_point_px(1000000); // 0.01 in Px (1e-8)
+        const auto fill = [&](std::uint64_t id, hft::Lots lots, hft::Px px) {
+            hft::ExecutionReport rep{};
+            rep.client_order_id = id;
+            std::strcpy(rep.status, "FILLED");
+            rep.filled_qty = lots;
+            rep.avg_price  = px;
+            rep.done_ns    = 1;
+            rep.cumulative = false;
+            keeper.on_report(rep);
+        };
+
+        // Open 2.00 lots at 100.00, close 1.00 at 100.05 and 1.00 at 100.10.
+        // Price-point P&L is half of each move: 2.5 + 5.0 = 7.5 points.
+        keeper.register_order(1, false, hft::Side::Buy, 200,
+                              static_cast<hft::Px>(10000000000LL));
+        fill(1, 200, static_cast<hft::Px>(10000000000LL));
+        CHECK(std::fabs(keeper.realized_points()) < 1e-9);
+        CHECK(std::fabs(keeper.unrealized_points(
+                            static_cast<hft::Px>(10005000000LL)) -
+                        5.0) < 1e-9);
+
+        keeper.register_order(2, true, hft::Side::Sell, 100,
+                              static_cast<hft::Px>(10005000000LL));
+        fill(2, 100, static_cast<hft::Px>(10005000000LL));
+        CHECK(std::fabs(keeper.realized_points() - 2.5) < 1e-9);
+        CHECK(std::fabs(keeper.unrealized_points(
+                            static_cast<hft::Px>(10005000000LL)) -
+                        2.5) < 1e-9);
+
+        keeper.register_order(3, true, hft::Side::Sell, 100,
+                              static_cast<hft::Px>(10010000000LL));
+        fill(3, 100, static_cast<hft::Px>(10010000000LL));
+        CHECK(std::fabs(keeper.realized_points() - 7.5) < 1e-9);
+        CHECK(!keeper.open());
+        CHECK(std::fabs(keeper.unrealized_points(
+                            static_cast<hft::Px>(10010000000LL))) < 1e-9);
+    }
+
+    // 44. S5 Execution Control external-provider probe: fast cycle, slow
+    // cycle with automatic recovery, rejected open, bounded close retry,
+    // disconnect/timeout ambiguity, and config validation.
+    {
+        const auto make_cfg = []() {
+            ExecutionProbeConfig cfg{};
+            cfg.enabled = true;
+            std::snprintf(cfg.symbol, sizeof(cfg.symbol), "%s", "EURUSD");
+            cfg.lots          = 1; // 0.01 lot
+            cfg.magic         = 42;
+            cfg.threshold_ns  = 100000000LL;  // 100 ms
+            cfg.period_ns     = 10000000000LL; // 10 s
+            cfg.timeout_ns    = 2000000000LL;  // 2 s
+            cfg.max_close_attempts = 3;
+            cfg.log_events    = false;
+            return cfg;
+        };
+
+        ExecutionProbeConfig disabled{};
+        disabled.enabled = false;
+        ExecutionProbe off_probe(disabled);
+        ProbeFakeVenue off_venue;
+        off_probe.step(0, off_venue, true);
+        CHECK(off_probe.ready());
+        CHECK(!off_probe.blocked());
+        CHECK(off_venue.sent.empty());
+
+        ExecutionProbeConfig invalid = make_cfg();
+        invalid.lots = 0;
+        CHECK(!invalid.validate());
+        invalid = make_cfg();
+        invalid.timeout_ns = invalid.threshold_ns - 1;
+        CHECK(!invalid.validate());
+        invalid = make_cfg();
+        invalid.timeout_ns = invalid.period_ns + 1;
+        CHECK(!invalid.validate());
+        invalid = make_cfg();
+        invalid.max_close_attempts = 0;
+        CHECK(!invalid.validate());
+
+        ExecutionProbeConfig cfg = make_cfg();
+        ExecutionProbe probe(cfg);
+        ProbeFakeVenue venue;
+        Nanos t = 1000000;
+
+        probe.step(t, venue, false);
+        CHECK(venue.sent.empty());
+        CHECK(probe.enabled());
+        CHECK(!probe.ready());
+        CHECK(!probe.blocked());
+
+        probe.step(t, venue, true); // first probe goes immediately
+        CHECK(venue.sent.size() == 1);
+        CHECK(venue.sent[0].request.side == Side::Buy);
+        CHECK(venue.sent[0].request.qty == 1);
+        CHECK(venue.sent[0].request.magic == 42);
+        CHECK(venue.sent[0].request.position_id == 0);
+        CHECK(std::strcmp(venue.sent[0].request.comment, "HFT_PROBE") == 0);
+        CHECK(venue.sent[0].request.policy_set);
+        CHECK(probe.state() == ExecutionProbeState::Opening);
+        CHECK(probe.in_flight());
+        CHECK(!probe.ready());
+
+        const auto open_id = venue.sent[0].id;
+        venue.fill(open_id, "FILLED", 1, 110000000, 777, 20.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(venue.sent.size() == 2);
+        CHECK(venue.sent[1].request.side == Side::Sell);
+        CHECK(venue.sent[1].request.qty == 1);
+        CHECK(venue.sent[1].request.position_id == 777);
+        CHECK(probe.state() == ExecutionProbeState::Closing);
+
+        const auto close_id = venue.sent[1].id;
+        venue.fill(close_id, "FILLED", 1, 110010000, 777, 30.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(probe.state() == ExecutionProbeState::Idle);
+        CHECK(probe.ready());
+        CHECK(!probe.blocked());
+        CHECK(probe.runs() == 1);
+        CHECK(probe.slow_runs() == 0);
+        CHECK(std::fabs(probe.last_open_ms() - 20.0) < 1e-9);
+        CHECK(std::fabs(probe.last_close_ms() - 30.0) < 1e-9);
+        CHECK(venue.sent.size() == 2); // next probe waits for the period
+
+        // A slow open (150 ms) blocks entries even if the close is fast.
+        t += cfg.period_ns;
+        probe.step(t, venue, true);
+        CHECK(venue.sent.size() == 3);
+        const auto slow_open_id = venue.sent[2].id;
+        venue.fill(slow_open_id, "FILLED", 1, 110000000, 778, 150.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(venue.sent.size() == 4);
+        const auto slow_close_id = venue.sent[3].id;
+        venue.fill(slow_close_id, "FILLED", 1, 110010000, 778, 10.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(probe.ready());
+        CHECK(probe.blocked());
+        CHECK(probe.runs() == 2);
+        CHECK(probe.slow_runs() == 1);
+
+        // The next fast probe lifts the block without a restart.
+        t += cfg.period_ns;
+        probe.step(t, venue, true);
+        CHECK(venue.sent.size() == 5);
+        const auto fast_open_id = venue.sent[4].id;
+        venue.fill(fast_open_id, "FILLED", 1, 110000000, 779, 10.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(venue.sent.size() == 6);
+        const auto fast_close_id = venue.sent[5].id;
+        venue.fill(fast_close_id, "FILLED", 1, 110010000, 779, 20.0);
+        t += 1000000;
+        probe.step(t, venue, true);
+        CHECK(probe.ready());
+        CHECK(!probe.blocked());
+        CHECK(probe.runs() == 3);
+        CHECK(probe.slow_runs() == 1);
+        CHECK(std::fabs(probe.last_open_ms() - 10.0) < 1e-9);
+        CHECK(std::fabs(probe.last_close_ms() - 20.0) < 1e-9);
+
+        // A lost link invalidates readiness; entries stay off until reconnect
+        // and a fresh complete probe.
+        probe.step(t, venue, false);
+        CHECK(!probe.ready());
+        probe.step(t + 1, venue, true);
+        CHECK(probe.state() == ExecutionProbeState::Opening);
+        CHECK(venue.sent.size() == 7);
+    }
+
+    // 45. S5 ambiguity paths: open rejection, bounded close retry, open
+    // timeout, close timeout, and link loss while the open is unconfirmed.
+    {
+        const auto make_cfg = []() {
+            ExecutionProbeConfig cfg{};
+            cfg.enabled = true;
+            std::snprintf(cfg.symbol, sizeof(cfg.symbol), "%s", "EURUSD");
+            cfg.lots          = 1;
+            cfg.magic         = 7;
+            cfg.threshold_ns  = 100000000LL;
+            cfg.period_ns     = 10000000000LL;
+            cfg.timeout_ns    = 2000000000LL;
+            cfg.max_close_attempts = 3;
+            cfg.log_events    = false;
+            return cfg;
+        };
+
+        {
+            ExecutionProbeConfig cfg = make_cfg();
+            ExecutionProbe probe(cfg);
+            ProbeFakeVenue venue;
+            probe.step(0, venue, true);
+            CHECK(venue.sent.size() == 1);
+            venue.fill(venue.sent[0].id, "REJECTED", 0, 0, 0, 1.0);
+            probe.step(1, venue, true);
+            CHECK(probe.blocked());
+            CHECK(probe.ready());
+            CHECK(probe.runs() == 0);
+            CHECK(probe.failures() == 1);
+            CHECK(venue.sent.size() == 1); // no close for a rejected open
+            probe.step(1 + cfg.period_ns, venue, true);
+            CHECK(venue.sent.size() == 2); // retries after the period
+        }
+
+        {
+            ExecutionProbeConfig cfg = make_cfg();
+            cfg.max_close_attempts = 2;
+            ExecutionProbe probe(cfg);
+            ProbeFakeVenue venue;
+            Nanos t = 0;
+            probe.step(t, venue, true);
+            venue.fill(venue.sent[0].id, "FILLED", 1, 100000000, 900, 10.0);
+            t += 1000000;
+            probe.step(t, venue, true);
+            CHECK(venue.sent.size() == 2);
+            venue.fill(venue.sent[1].id, "REJECTED", 0, 0, 0, 1.0);
+            t += 1000000;
+            probe.step(t, venue, true);
+            CHECK(probe.blocked());
+            CHECK(probe.close_attempts() == 1);
+            CHECK(venue.sent.size() == 2); // retry is delayed 250 ms
+
+            t += 200000000;
+            probe.step(t, venue, true);
+            CHECK(venue.sent.size() == 2);
+            t += 60000000; // now just past the retry deadline
+            probe.step(t, venue, true);
+            CHECK(venue.sent.size() == 3);
+            CHECK(probe.close_attempts() == 2);
+
+            venue.fill(venue.sent[2].id, "FILLED", 1, 100010000, 900, 10.0);
+            t += 1000000;
+            probe.step(t, venue, true);
+            CHECK(probe.ready());
+            CHECK(!probe.blocked());
+            CHECK(probe.runs() == 1);
+            CHECK(probe.close_attempts() == 2);
+        }
+
+        {
+            ExecutionProbeConfig cfg = make_cfg();
+            cfg.timeout_ns = 500000000LL; // 500 ms, still <= period
+            ExecutionProbe probe(cfg);
+            ProbeFakeVenue venue;
+            probe.step(0, venue, true);
+            CHECK(venue.sent.size() == 1);
+            probe.step(cfg.timeout_ns + 1, venue, true);
+            CHECK(probe.ambiguous());
+            CHECK(probe.blocked());
+            CHECK(!probe.ready());
+            CHECK(!probe.in_flight());
+            CHECK(probe.failures() == 1);
+            probe.step(cfg.period_ns * 2, venue, true);
+            CHECK(venue.sent.size() == 1); // never opens a second test trade
+        }
+
+        {
+            ExecutionProbeConfig cfg = make_cfg();
+            cfg.timeout_ns    = 500000000LL;
+            cfg.max_close_attempts = 1;
+            ExecutionProbe probe(cfg);
+            ProbeFakeVenue venue;
+            probe.step(0, venue, true);
+            venue.fill(venue.sent[0].id, "FILLED", 1, 100000000, 901, 10.0);
+            probe.step(1000000, venue, true);
+            CHECK(venue.sent.size() == 2);
+            CHECK(probe.state() == ExecutionProbeState::Closing);
+            probe.step(cfg.timeout_ns + 2000000, venue, true);
+            CHECK(probe.ambiguous());
+            CHECK(probe.blocked());
+            CHECK(!probe.ready());
+            CHECK(probe.failures() == 1);
+        }
+
+        {
+            ExecutionProbeConfig cfg = make_cfg();
+            ExecutionProbe probe(cfg);
+            ProbeFakeVenue venue;
+            probe.step(0, venue, true);
+            CHECK(probe.state() == ExecutionProbeState::Opening);
+            probe.step(1, venue, false);
+            CHECK(probe.ambiguous());
+            CHECK(probe.blocked());
+            CHECK(!probe.ready());
+            CHECK(probe.failures() == 1);
+        }
     }
 
     if (failures == 0) {

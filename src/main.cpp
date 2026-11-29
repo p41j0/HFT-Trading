@@ -19,6 +19,7 @@
 #include "hft/ea_executor.hpp"
 #include "hft/ctrader_session.hpp"
 #include "hft/execution.hpp"
+#include "hft/execution_probe.hpp"
 #include "hft/fix_order_session.hpp"
 #include "hft/fix_session.hpp"
 #include "hft/market_data.hpp"
@@ -36,6 +37,7 @@
 #include "hft/execution_policy.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
+#include "hft/session_control.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
 #include "hft/volume.hpp"
@@ -1443,6 +1445,134 @@ int main(int argc, char** argv) {
         pair_settings[nm] = ps;
     }
 
+    // S7 Session Control: per-symbol equity-in-points drawdown setup. Parsed
+    // before --check-config exits, so a bad percentage cannot hide until the
+    // first signal arrives.
+    struct SessionSetup {
+        std::string               symbol;
+        hft::SessionControlConfig cfg;
+    };
+    std::vector<SessionSetup> session_setups;
+    session_setups.reserve(symbol_names.size());
+    for (const auto& nm : symbol_names) {
+        const std::string pf = nm + ".";
+        double initial_pt = 0.0;
+        double max_pct    = 0.0;
+        if (!strict_config_number(cfg.raw, pf + "session_initial_balance_pt",
+                                  cfg.session_initial_balance_pt,
+                                  initial_pt) ||
+            !strict_config_number(cfg.raw, pf + "session_max_drawdown_pct",
+                                  cfg.session_max_drawdown_pct,
+                                  max_pct)) {
+            std::printf("FATAL config: %ssession_* must be finite numbers\n",
+                        pf.c_str());
+            return 2;
+        }
+        hft::SessionControlConfig scc{};
+        scc.initial_balance_pt = initial_pt;
+        scc.max_drawdown_pct   = max_pct;
+        std::string session_error;
+        if (!scc.validate(&session_error)) {
+            std::printf("FATAL config: %s%s\n", pf.c_str(),
+                        session_error.c_str());
+            return 2;
+        }
+        if (cfg.exec_probe_enabled) {
+            const double own_guard = lookup_num(
+                cfg.raw, pf + "exec_guard_enabled",
+                cfg.exec_guard_enabled ? 1.0 : 0.0);
+            if (own_guard != 0.0) {
+                std::printf("FATAL config: %sexec_guard_enabled is "
+                            "own-trades mode; external probe needs it off\n",
+                            pf.c_str());
+                return 2;
+            }
+        }
+        session_setups.push_back({nm, scc});
+    }
+
+    // S5 Execution Control external-provider probe. A dedicated EA listener
+    // opens and immediately closes a minimum-lot Buy on a separate account;
+    // the slower of the two execution times is compared with the threshold.
+    // Own-trades mode (exec_guard_enabled) and external mode are exclusive.
+    std::string exec_probe_symbol =
+        cfg.exec_probe_symbol.empty() ? symbol_names.front()
+                                      : cfg.exec_probe_symbol;
+    if (cfg.exec_probe_enabled) {
+        if (cfg.exec_guard_enabled) {
+            std::printf(
+                "FATAL config: exec_guard_enabled is own-trades Execution "
+                "Control; disable it when exec_probe_enabled=1\n");
+            return 2;
+        }
+        if (cfg.exec_probe_port == 0) {
+            std::printf("FATAL config: exec_probe_port must be 1..65535 "
+                        "when exec_probe_enabled=1\n");
+            return 2;
+        }
+        if (exec_probe_symbol.size() >= sizeof(OrderRequest::symbol)) {
+            std::printf("FATAL config: exec_probe_symbol '%s' is too long "
+                        "(max 11)\n", exec_probe_symbol.c_str());
+            return 2;
+        }
+        const double probe_lots = cfg.exec_probe_lot * LOT_SCALE;
+        if (!std::isfinite(cfg.exec_probe_lot) || cfg.exec_probe_lot <= 0.0 ||
+            !std::isfinite(probe_lots) || probe_lots < 1.0 ||
+            probe_lots > 1.0e7) {
+            std::printf("FATAL config: exec_probe_lot must be a finite "
+                        "0.01..100000 lot multiple\n");
+            return 2;
+        }
+        if (cfg.exec_probe_threshold_ms <= 0 ||
+            cfg.exec_probe_threshold_ms > 600000) {
+            std::printf("FATAL config: exec_probe_threshold_ms must be "
+                        "1..600000\n");
+            return 2;
+        }
+        if (!std::isfinite(cfg.exec_probe_period_sec) ||
+            cfg.exec_probe_period_sec < 1.0 ||
+            cfg.exec_probe_period_sec > 3600.0) {
+            std::printf("FATAL config: exec_probe_period_sec must be "
+                        "1..3600\n");
+            return 2;
+        }
+        const double period_ms = cfg.exec_probe_period_sec * 1000.0;
+        if (!std::isfinite(cfg.exec_probe_timeout_ms) ||
+            cfg.exec_probe_timeout_ms <
+                static_cast<double>(cfg.exec_probe_threshold_ms) ||
+            cfg.exec_probe_timeout_ms > 600000.0 ||
+            cfg.exec_probe_timeout_ms > period_ms) {
+            std::printf("FATAL config: exec_probe_timeout_ms must be "
+                        ">= threshold and <= period_ms (max 600000)\n");
+            return 2;
+        }
+        const auto port_in_csv = [](const std::string& csv,
+                                    unsigned port) noexcept {
+            for (const auto& item : split_list(csv)) {
+                const unsigned value = static_cast<unsigned>(
+                    std::strtoul(item.c_str(), nullptr, 10));
+                if (value == port) return true;
+            }
+            return false;
+        };
+        const unsigned pp = static_cast<unsigned>(cfg.exec_probe_port);
+        const bool port_clash =
+            pp == static_cast<unsigned>(cfg.ea_port) ||
+            pp == static_cast<unsigned>(cfg.ea_port_b) ||
+            pp == static_cast<unsigned>(cfg.slow_tcp_port) ||
+            pp == static_cast<unsigned>(cfg.legb_tcp_port) ||
+            (cfg.metrics_port != 0 &&
+             pp == static_cast<unsigned>(cfg.metrics_port)) ||
+            port_in_csv(cfg.extra_ea_ports, pp) ||
+            port_in_csv(cfg.fanout_ea_ports, pp) ||
+            port_in_csv(cfg.extra_feed_ports, pp);
+        if (port_clash) {
+            std::printf("FATAL config: exec_probe_port %u already used by "
+                        "another listener\n", pp);
+            return 2;
+        }
+    }
+
     // --check-config: print the effective setup and exit before any socket,
     // thread or journal is opened. Never prints passwords.
     if (check_config) {
@@ -1596,6 +1726,23 @@ int main(int argc, char** argv) {
                         : (cfg.fanout_ea_ports.empty()
                                ? ""
                                : " (off: account fanout)"));
+        if (cfg.exec_probe_enabled)
+            std::printf("  exec probe : external :%u %s lot=%.2f "
+                        "threshold=%dms period=%.0fs timeout=%.0fms "
+                        "magic=%u\n",
+                        static_cast<unsigned>(cfg.exec_probe_port),
+                        exec_probe_symbol.c_str(), cfg.exec_probe_lot,
+                        cfg.exec_probe_threshold_ms,
+                        cfg.exec_probe_period_sec,
+                        cfg.exec_probe_timeout_ms, cfg.exec_probe_magic);
+        for (const auto& setup : session_setups) {
+            if (setup.cfg.enabled())
+                std::printf("  session %-7s: initial=%.0fpt maxDD=%.1f%% "
+                            "(new entries stop until restart)\n",
+                            setup.symbol.c_str(),
+                            setup.cfg.initial_balance_pt,
+                            setup.cfg.max_drawdown_pct);
+        }
         std::printf("  smart close : %s pct=%.0f%% adjust_tpsl=%s\n",
                     cfg.smart_close_enabled ? "on" : "off",
                     cfg.smart_close_slippage_pct,
@@ -2041,6 +2188,7 @@ int main(int argc, char** argv) {
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
             e->trade_venue = venue_i;
+            e->keeper.set_point_px(point_px);
             if (e->multi_leg && multi_specs.count(nm) != 0) {
                 for (const auto& s : multi_specs[nm]) {
                     if (s.venue_id == e->trade_venue)
@@ -2077,6 +2225,19 @@ int main(int argc, char** argv) {
             ++group_idx;
         }
     }
+    // S7: per-symbol Session Control state, configured before the hot loop.
+    std::map<std::string, hft::SessionControl> session_controls;
+    for (const auto& setup : session_setups) {
+        hft::SessionControl control;
+        control.configure(setup.cfg);
+        if (control.enabled())
+            std::printf("session [%s] initial=%.0fpt maxDD=%.1f%% "
+                        "(new entries block until restart)\n",
+                        setup.symbol.c_str(), setup.cfg.initial_balance_pt,
+                        setup.cfg.max_drawdown_pct);
+        session_controls.emplace(setup.symbol, std::move(control));
+    }
+
     // Tick path: route_all hands back strategy pointers — map each strategy
     // to its owning engine (keying by NAME here broke A/B routing: names are
     // "EURUSD/A" while the lookup used symbol_name() == "EURUSD", so every
@@ -2265,6 +2426,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<FixOrderSession> fix_venue;
     std::unique_ptr<EaOrderVenue>    ea_venue;
     std::unique_ptr<EaOrderVenue>    ea_venue_b;
+    std::unique_ptr<EaOrderVenue>    probe_venue;
+    hft::ExecutionProbe              execution_probe;
     std::vector<std::unique_ptr<EaOrderVenue>> extra_eas;
     std::vector<std::unique_ptr<EaOrderVenue>> fanout_venues;
     std::unique_ptr<hft::AccountFanout> fanout;
@@ -2420,6 +2583,43 @@ int main(int argc, char** argv) {
         }
     }
 
+    // S5: external-provider probe. A dedicated second EA is the canary, so a
+    // test order never touches the strategy account or PositionKeeper book.
+    if (cfg.exec_probe_enabled) {
+        probe_venue = std::make_unique<EaOrderVenue>(
+            cfg.exec_probe_port, exec_probe_symbol, 5000000,
+            std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
+        probe_venue->set_report_rate_limit(0); // never queue probe reports
+        hft::ExecutionProbeConfig pc{};
+        pc.enabled = true;
+        std::snprintf(pc.symbol, sizeof(pc.symbol), "%s",
+                      exec_probe_symbol.c_str());
+        pc.lots = static_cast<Lots>(std::llround(
+            cfg.exec_probe_lot * static_cast<double>(LOT_SCALE)));
+        pc.magic = cfg.exec_probe_magic;
+        std::snprintf(pc.comment, sizeof(pc.comment), "%s", "HFT_PROBE");
+        pc.threshold_ns = static_cast<Nanos>(std::llround(
+            static_cast<double>(cfg.exec_probe_threshold_ms) * 1e6));
+        pc.period_ns = static_cast<Nanos>(std::llround(
+            cfg.exec_probe_period_sec * 1e9));
+        pc.timeout_ns = static_cast<Nanos>(std::llround(
+            cfg.exec_probe_timeout_ms * 1e6));
+        std::string probe_error;
+        if (!pc.validate(&probe_error)) {
+            std::printf("FATAL config: exec_probe: %s\n",
+                        probe_error.c_str());
+            return 2;
+        }
+        execution_probe.configure(pc);
+        std::printf(
+            "exec probe: listening :%u %s lot=%s threshold=%dms "
+            "period=%.0fs timeout=%.0fms (external test account EA)\n",
+            static_cast<unsigned>(cfg.exec_probe_port),
+            exec_probe_symbol.c_str(),
+            lots_to_string(pc.lots).c_str(), cfg.exec_probe_threshold_ms,
+            cfg.exec_probe_period_sec, cfg.exec_probe_timeout_ms);
+    }
+
     // S12: ask every executor for its real contract spec, after the fan-out
     // wrapper exists so follower EAs receive the request too. EaOrderVenue
     // keeps it queued while the terminal is detached and re-sends on attach.
@@ -2549,6 +2749,9 @@ int main(int argc, char** argv) {
             if (!ev->ea_connected()) return false;
         for (const auto& fv : fanout_venues)
             if (!fv->ea_connected()) return false;
+        // The S5 probe EA is an entry-risk canary, not the strategy executor.
+        // It must not gate journal recovery/emergency AUDIT: an offline test
+        // account may pause NEW entries, but exits and broker reconciles run.
         return true;
     };
     // S7 reads broker truth, not market data: this gate intentionally
@@ -2778,9 +2981,13 @@ int main(int argc, char** argv) {
         s.ts_ns = static_cast<std::uint64_t>(nowp);
         s.uptime_ns = static_cast<std::uint64_t>(nowp - t_start_ns);
         s.ready = ready_since != 0 ? 1 : 0;
+        const bool exec_probe_ok =
+            !cfg.exec_probe_enabled ||
+            (execution_probe.ready() && !execution_probe.blocked());
         s.entries_enabled =
-            (ready_since != 0 && nowp - ready_since >=
-                static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL)
+            (ready_since != 0 && exec_probe_ok &&
+             nowp - ready_since >=
+                 static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL)
                 ? 1 : 0;
         s.ticks_popped = metrics_snap.ticks_popped.load(std::memory_order_relaxed);
         s.ticks_pushed = metrics_snap.ticks_pushed.load(std::memory_order_relaxed);
@@ -3621,6 +3828,32 @@ int main(int argc, char** argv) {
             }
         });
 
+        // S5: drive the external-provider execution probe. It runs even when
+        // no market tick arrives, because the EA reports are the clock here.
+        if (probe_venue != nullptr) {
+            execution_probe.step(now_ns(), *probe_venue,
+                                 probe_venue->ea_connected());
+            metrics_snap.exec_probe_ready.store(
+                execution_probe.ready() ? 1 : 0, std::memory_order_relaxed);
+            metrics_snap.exec_probe_blocked.store(
+                execution_probe.blocked() ? 1 : 0,
+                std::memory_order_relaxed);
+            metrics_snap.exec_probe_runs.store(execution_probe.runs(),
+                                               std::memory_order_relaxed);
+            metrics_snap.exec_probe_slow.store(
+                execution_probe.slow_runs(), std::memory_order_relaxed);
+            metrics_snap.exec_probe_failures.store(
+                execution_probe.failures(), std::memory_order_relaxed);
+            metrics_snap.exec_probe_open_us.store(
+                static_cast<std::int64_t>(std::llround(
+                    execution_probe.last_open_ms() * 1000.0)),
+                std::memory_order_relaxed);
+            metrics_snap.exec_probe_close_us.store(
+                static_cast<std::int64_t>(std::llround(
+                    execution_probe.last_close_ms() * 1000.0)),
+                std::memory_order_relaxed);
+        }
+
         if (recon_enabled) {
             const Nanos rn = now_ns();
             const Nanos interval_ns = static_cast<Nanos>(
@@ -4442,6 +4675,50 @@ int main(int argc, char** argv) {
         vol_filters[tick.symbol].on_mid((tick.bid + tick.ask) / 2);
         venue_quotes[tick.venue_id] = hft::VenueQuote(tick.venue_id, tick.bid,
                                                        tick.ask, tick.receive_ts_ns, true);
+        // S7 Session Control: session equity is InitialBalancePt plus closed
+        // and floating result, all in price points. Update the trailing peak
+        // on every accepted tick; a breach latches the entry gate until the
+        // engine is restarted. Exits below are never gated by this.
+        bool any_session_blocked = false;
+        for (auto& [sess_symbol, sess] : session_controls) {
+            if (!sess.enabled()) continue;
+            double closed_pts = 0.0;
+            double floating_pts = 0.0;
+            SymbolEngine* rep = nullptr;
+            for (const auto& e : engines) {
+                if (e->symbol != sess_symbol) continue;
+                if (rep == nullptr) rep = e.get();
+                closed_pts += e->keeper.realized_points();
+                Px mark = e->last_trade_px;
+                const auto qit = venue_quotes.find(e->trade_venue);
+                if (qit != venue_quotes.end()) {
+                    const hft::VenueQuote& q = qit->second;
+                    if (e->keeper.net_lots() > 0 && q.bid > 0)
+                        mark = q.bid;
+                    else if (e->keeper.net_lots() < 0 && q.ask > 0)
+                        mark = q.ask;
+                }
+                floating_pts += e->keeper.unrealized_points(mark);
+            }
+            if (rep == nullptr) continue;
+            const double equity_pt =
+                sess.initial_balance_pt() + closed_pts + floating_pts;
+            if (sess.update(equity_pt)) {
+                metrics_snap.session_dd_trips.fetch_add(
+                    1, std::memory_order_relaxed);
+                std::printf(
+                    "SESSION [%s] drawdown reached equity=%.1fpt peak=%.1fpt "
+                    "limit=%.1fpt - NEW entries blocked until restart\n",
+                    sess_symbol.c_str(), equity_pt, sess.peak_pt(),
+                    sess.threshold_pt());
+                ui_audit(hft::UiAudit_Reject, rep->name,
+                         "SessionControl max drawdown - entries blocked");
+            }
+            if (sess.blocked()) any_session_blocked = true;
+        }
+        metrics_snap.session_dd_blocked.store(any_session_blocked ? 1 : 0,
+                                              std::memory_order_relaxed);
+
         {
             static Nanos last_risk = 0;
             const Nanos rn = now_ns();
@@ -4531,10 +4808,28 @@ int main(int argc, char** argv) {
         const bool clock_ok =
             cfg.max_clock_offset_ms <= 0.0 ||
             !clock_guard.breached(cfg.max_clock_offset_ms);
+        const bool probe_blocks_entries =
+            cfg.exec_probe_enabled &&
+            (!execution_probe.ready() || execution_probe.blocked());
         const bool entries_enabled =
             sys_conn && rec_done && ready_since != 0 && clock_ok &&
+            !probe_blocks_entries &&
             now_ns() - ready_since >=
                 static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
+        if (probe_blocks_entries && sys_conn) {
+            static Nanos last_probe_gate_log = 0;
+            const Nanos pn = now_ns();
+            if (last_probe_gate_log == 0 ||
+                pn - last_probe_gate_log > 5000000000LL) {
+                last_probe_gate_log = pn;
+                std::printf("GUARD [exec probe] entries paused (%s)\n",
+                            execution_probe.ambiguous()
+                                ? "external probe ambiguous - restart"
+                                : (!execution_probe.ready()
+                                       ? "external probe offline"
+                                       : "external provider slow"));
+            }
+        }
         if (sys_conn && !ready_announced && entries_enabled) {
             ready_announced = true;
             std::printf("SYSTEM  entries ENABLED\n");
@@ -5225,16 +5520,29 @@ int main(int argc, char** argv) {
                 if (cfg.schedule.enabled &&
                     !hft::schedule_entries_open(cfg.schedule, now_ns()))
                     continue;
-                // Phase 0 protective guards: latch new entries off (exits keep
-                // running above). Own-trades mode -> a restart clears them.
-                if (eng->exec_guard.blocked() || eng->slip_guard.blocked()) {
+                // S7 Session Control: a latched points drawdown keeps NEW
+                // entries off until restart. Exits above already ran.
+                const auto sess_it = session_controls.find(eng->symbol);
+                if (sess_it != session_controls.end() &&
+                    sess_it->second.blocked()) {
+                    metrics_snap.risk_rejected.fetch_add(1,
+                        std::memory_order_relaxed);
+                    continue;
+                }
+                // S5 external-provider Execution Control is folded into the
+                // per-tick entries_enabled gate above, so a slow/offline
+                // probe pauses NEW entries globally but never stops exits,
+                // recovery, or the reconciler.
+                const bool own_exec_blocked =
+                    !cfg.exec_probe_enabled && eng->exec_guard.blocked();
+                if (own_exec_blocked || eng->slip_guard.blocked()) {
                     static Nanos last_guard_log = 0;
                     if (now_ns() - last_guard_log > 5000000000LL) {
                         last_guard_log = now_ns();
                         std::printf("GUARD [%s] entries paused (%s) - restart to resume\n",
                                     eng->name.c_str(),
-                                    eng->exec_guard.blocked() ? "execution control"
-                                                              : "slippage control");
+                                    own_exec_blocked ? "execution control"
+                                                     : "slippage control");
                     }
                     metrics_snap.risk_rejected.fetch_add(1, std::memory_order_relaxed);
                     continue;

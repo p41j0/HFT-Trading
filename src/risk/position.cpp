@@ -35,11 +35,13 @@ void PositionKeeper::apply_fill(std::uint64_t /*id*/, Side side, Lots fill_micro
         if (before == 0) {
             avg_entry_ = px;
             side_      = side;
+            cycle_lots_ = fill_micro;
         } else {
             const Lots old_abs = before < 0 ? -before : before;
             // weighted average in Px: keeps the exact 1e-8 grid
             avg_entry_ = (avg_entry_ * old_abs + px * fill_micro) /
                          (old_abs + fill_micro);
+            cycle_lots_ += fill_micro;
         }
         net_lots_ = after;
     } else {
@@ -50,13 +52,21 @@ void PositionKeeper::apply_fill(std::uint64_t /*id*/, Side side, Lots fill_micro
                                                : avg_entry_ - px;
         realized_pnl_ += static_cast<double>(diff * closed) *
                          (contract_ * 1e-10);
+        if (point_px_ > 0 && cycle_lots_ > 0)
+            realized_points_ +=
+                static_cast<double>(diff) /
+                static_cast<double>(point_px_) *
+                (static_cast<double>(closed) /
+                 static_cast<double>(cycle_lots_));
         net_lots_ = after;
         if (net_lots_ == 0) {
             avg_entry_ = 0;
+            cycle_lots_ = 0;
         } else if ((net_lots_ > 0) != (before > 0)) {
             // position flipped: the remainder opens at this fill's price
             avg_entry_ = px;
             side_      = side;
+            cycle_lots_ = net_lots_ > 0 ? net_lots_ : -net_lots_;
         }
     }
     (void)is_exit;

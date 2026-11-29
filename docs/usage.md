@@ -182,6 +182,40 @@ Proteksi eksekusi (Fase 0; latch sampai engine restart, exit tetap jalan):
 Metrik: `hft_exec_guard_trips_total`, `hft_slip_guard_trips_total`,
 `hft_exec_guard_blocked`, `hft_slip_guard_blocked`.
 
+Session Control (S7, default off): `session_initial_balance_pt` > 0 dan
+`session_max_drawdown_pct` > 0 mengaktifkan gate; `pct > 0` membutuhkan
+initial > 0, sedangkan `0/0` = off. Keduanya dihitung dalam **poin harga**,
+bukan uang, dan dapat
+di-override per simbol (`<SYM>.session_*`). Session equity =
+`initial_balance_pt + closed profit + floating profit` dalam poin; threshold
+mengikuti puncak: `peak - peak * pct/100`. Bila equity `<=` threshold, semua
+**entry baru** untuk simbol tersebut terkunci sampai engine restart —
+exit/TP/SL, smart close, hold policy, dan emergency close tetap berjalan.
+Nilai yang bukan angka, `pct` di luar 0..100, atau `pct > 0` dengan
+`initial = 0` = fatal exit `2` (bukan blokir diam-diam); `0/0` = off.
+Posisi yang ditutup sebagian menyisakan floating poin sebanding lot tersisa.
+Metrik: `hft_session_dd_trips_total`, `hft_session_dd_blocked`.
+
+Execution Control external provider (S5, default off; **akun test nyata**):
+`exec_probe_enabled: 1`, `exec_probe_port`, `exec_probe_symbol` (kosong =
+simbol pertama), `exec_probe_lot` (minimal `0.01`), `exec_probe_threshold_ms`,
+`exec_probe_period_sec` (1..3600), `exec_probe_timeout_ms` (>= threshold,
+<= period) dan `exec_probe_magic`. Engine membuka listener EA terpisah pada
+`exec_probe_port`; setiap periode EA tersebut diminta membuka **Buy market
+order** minimum lalu menutupnya segera. Waktu `open` dan `close`
+dibandingkan dengan threshold; yang lebih lambat menentukan blokir. Bila lambat,
+EA offline, atau link hilang saat order belum terkonfirmasi, entry baru pause
+(fail closed); probe cepat berikutnya membuka entry lagi otomatis.
+`exec_probe_enabled` dan
+`exec_guard_enabled` (own-trades) saling eksklusif — pakai salah satu.
+Order probe tidak masuk keeper/risk/journal/compliance/fan-out strategi, dan
+port-nya ditolak bila bentrok dengan listener lain. Timeout/reject berulang
+yang membuat posisi test tidak terkonfirmasi men-latch `AMBIGUOUS` sampai
+restart: periksa akun test secara manual, jangan biarkan posisi terbuka.
+Metrik: `hft_exec_probe_runs_total`, `hft_exec_probe_slow_total`,
+`hft_exec_probe_failures_total`, `hft_exec_probe_blocked`,
+`hft_exec_probe_ready`, `hft_exec_probe_open_ms`, `hft_exec_probe_close_ms`.
+
 Masking holding time: `min_hold_sec` (MinOrderTime) +
 `random_close_from_sec`/`random_close_to_sec` (Randomized Closure). Exit untuk
 engine tersebut (TP/SL, reverse gap, timer, forced close) menunggu deadline

@@ -59,6 +59,34 @@ public:
     Lots          net_lots()     const noexcept { return net_lots_; }
     double        realized_pnl() const noexcept { return realized_pnl_; }
 
+    // S7 Session Control: the same position book expressed in price points.
+    // Points are the price distance / point size of each reducing fill; they
+    // are deliberately not multiplied by volume or contract size (WP7
+    // Session Control is a strategy-level desync/runaway guard, not a money
+    // P&L replacement). Set once at startup before the first fill.
+    void   set_point_px(Px point_px) noexcept { point_px_ = point_px; }
+    Px     point_px() const noexcept { return point_px_; }
+    double realized_points() const noexcept { return realized_points_; }
+
+    // Floating price-point P&L at `mark`, signed like unrealized_pnl() and
+    // normalized to the size the position cycle was opened with. A half-closed
+    // cycle therefore keeps half of the remaining price move, so realized and
+    // floating points stay additive (no double count).
+    double unrealized_points(Px mark) const noexcept {
+        if (net_lots_ == 0 || mark <= 0 || avg_entry_ <= 0 || point_px_ <= 0)
+            return 0.0;
+        const Px diff = net_lots_ > 0 ? mark - avg_entry_
+                                     : avg_entry_ - mark;
+        double points = static_cast<double>(diff) /
+                        static_cast<double>(point_px_);
+        if (cycle_lots_ > 0) {
+            const Lots abs_lots = net_lots_ > 0 ? net_lots_ : -net_lots_;
+            points *= static_cast<double>(abs_lots) /
+                      static_cast<double>(cycle_lots_);
+        }
+        return points;
+    }
+
     // Mark-to-market unrealized P&L at `mark` (dollars, signed).
     double unrealized_pnl(Px mark) const noexcept {
         if (net_lots_ == 0 || mark <= 0 || avg_entry_ <= 0) return 0.0;
@@ -77,6 +105,7 @@ public:
         net_lots_  = 0;
         avg_entry_ = 0;
         side_      = Side::Buy;
+        cycle_lots_ = 0;
         pending_.clear();
     }
     std::uint64_t fills()        const noexcept { return fills_; }
@@ -102,6 +131,9 @@ private:
     Lots   net_lots_     = 0;   // signed: + long, - short (micro-lots)
     Px     avg_entry_    = 0;   // weighted entry price (Px)
     double realized_pnl_ = 0.0; // booked on reducing fills (dollars)
+    Px     point_px_     = 0;     // S7: price unit for realized point P&L
+    double realized_points_ = 0.0; // S7: sum of reducing-fill price moves
+    Lots   cycle_lots_   = 0;     // S7: lots opened in the current position cycle
     Side   side_         = Side::Buy;
     std::uint64_t fills_ = 0;
     std::uint64_t rejects_ = 0;
