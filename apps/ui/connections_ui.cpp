@@ -1330,7 +1330,8 @@ void fill_connector_defaults(const ConnectorDescriptor& desc) {
     } else if (desc.id == "generic_fix44") {
         g_conn_route.password_env = "FIXORDER_PASSWORD";
     }
-    if (desc.protocol == ConnectorProtocol::Mt5Ea)
+    if (desc.protocol == ConnectorProtocol::Mt5Ea ||
+        desc.protocol == ConnectorProtocol::Mt4Ea)
         g_conn_route.token_env = "EA_AUTH_TOKEN";
 
     if (desc.session == ConnectorSessionKind::Fix44) {

@@ -635,14 +635,16 @@ and similar ASCII are expected (the name is appended verbatim).
 - Connectors (S25) is an offline descriptor/template surface: it opens no
   socket, reads no credential and persists nothing. `native` rows point at
   adapters already in this repository (IC Markets cFIX, cTrader, generic
-  FIX/hftfeed, MT5 EA, UDP/DPDK, replay); every other row is `template`
+  FIX/hftfeed, MT5 EA, MT4 EA, UDP/DPDK, replay); every other row is `template`
   (validated routing text only), `catalogued` (no settings body or wire codec)
-  or `deferred` (remote relay). This phase adds no venue adapter:
-  Binance/Bitfinex crypto, FastMatch ITCH, LMAX/PrimeXM/oneZero/Integral/
-  FlexTrade/Fortex/Dukascopy/Saxo/CFH/Exante/Celer/CBOE/Euronext/dxFeed, M4/M5
-  server bridges and MQL4 EAs are not implemented or certified. Live logon,
-  quote subscription, order routing and Trades Discovery remain deferred until
-  market open with real accounts.
+  or `deferred` (remote relay). The MT4 MQL4 source is shipped and
+  compile-verified, but terminal attach, live fills, partial-close behaviour and
+  broker-side PROTECT acceptance are not tested. Venue-specific FIX adapters
+  (LMAX/PrimeXM/oneZero/Integral/FlexTrade/Fortex/Dukascopy/Saxo/CFH/Exante/
+  Celer/CBOE/Euronext/dxFeed), crypto adapters (Binance/Bitfinex) and
+  FastMatch ITCH, M4/M5 server bridges remain template/catalogued only.
+  Live logon, quote subscription, order routing and Trades Discovery remain
+  deferred until market open with real accounts.
 - S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally out of
   scope for this UI. There is no remote control surface beyond the local
   shared-memory command ring.

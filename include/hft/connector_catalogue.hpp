@@ -144,7 +144,9 @@ std::string connector_default_token_env(std::string_view id);
 // secret value (lowercase, punctuation span, space) is rejected.
 bool connector_env_name_valid(std::string_view name) noexcept;
 
-// Loopback-only EA bridges (127.0.0.0/8, ::1, localhost).
+// Loopback-only EA bridges: an IPv4 127.0.0.0/8 literal. The MQL4/MQL5
+// EA host field used by this repository is an IPv4 literal, so a hostname or
+// IPv6 spelling would validate here but fail in the terminal.
 bool connector_loopback_host(std::string_view host) noexcept;
 
 struct ConnectorFilter {

@@ -290,13 +290,14 @@ const std::vector<ConnectorDescriptor>& build_catalogue() {
             "connectors/mt5 MqlPriceFeeder + MqlTradeExecutor; loopback only; "
             "EA_AUTH_TOKEN env carries the shared token."));
         out.push_back(make_descriptor(
-            "mt4_ea", "MT4 EA bridge (template)",
+            "mt4_ea", "MT4 EA bridge (native)",
             ConnectorProtocol::Mt4Ea, ConnectorFamily::Ea,
-            ConnectorDirection::Both, ConnectorMaturity::Template,
-            ConnectorSessionKind::MetaTraderEa, 0, false, "",
+            ConnectorDirection::Both, ConnectorMaturity::Native,
+            ConnectorSessionKind::MetaTraderEa, 21003, false, "ea",
             "mt-ea-connector",
-            "MT4 socket bridge contract: same quote/report/ORDER framing, "
-            "loopback only; an MQL4 EA is not shipped by this phase."));
+            "connectors/mt4 MqlPriceFeeder + MqlTradeExecutor; loopback only; "
+            "WinSock needs Allow DLL imports; Auto fill only; separate port "
+            "from mt5_ea."));
         out.push_back(make_descriptor(
             "udp_feed", "UDP market-data feed (native)",
             ConnectorProtocol::Udp, ConnectorFamily::NativeFeed,
@@ -555,7 +556,7 @@ const std::vector<ConnectorDescriptor>& build_catalogue() {
             ConnectorMaturity::Catalogued, ConnectorSessionKind::None,
             0, false, "", "m5-server-connector",
             "WP7 server-side connector; page body is empty in this mirror. "
-            "This engine ships the MT5 EA bridge, not an M5 server plugin."));
+            "This engine ships MetaTrader EA bridges (MT5/MT4), not an M5 server plugin."));
         out.push_back(make_descriptor(
             "okx", "OKX", ConnectorProtocol::Api,
             ConnectorFamily::Api, ConnectorDirection::Unknown,
@@ -837,6 +838,7 @@ std::string connector_default_api_secret_env(std::string_view id) {
 }
 
 std::string connector_default_token_env(std::string_view id) {
+    if (id == "mt4_ea" || id == "mt5_ea") return "EA_AUTH_TOKEN";
     return env_prefix(id) + "_TOKEN";
 }
 
@@ -855,8 +857,6 @@ bool connector_env_name_valid(std::string_view name) noexcept {
 bool connector_loopback_host(std::string_view host) noexcept {
     const std::string value = lower_copy(trim_view(host));
     if (value.empty()) return false;
-    if (value == "localhost" || value == "::1" || value == "[::1]")
-        return true;
     return loopback_ipv4(value);
 }
 
@@ -1173,7 +1173,7 @@ ConnectorValidation validate_connector_route(const ConnectorDescriptor& desc,
         case ConnectorSessionKind::MetaTraderEa:
             if (!connector_loopback_host(route.host))
                 block("EA bridge must bind a loopback host "
-                      "(127.0.0.1/localhost)");
+                      "(127.x.x.x IPv4 literal)");
             if (!connector_env_name_valid(route.token_env))
                 block("token_env must be an environment NAME (A-Z, 0-9, _), "
                       "never a token value");
@@ -1228,11 +1228,12 @@ ConnectorValidation validate_connector_route(const ConnectorDescriptor& desc,
             "exercised offline");
     } else if (desc.session == ConnectorSessionKind::MetaTraderEa) {
         v.deferred.emplace_back(
-            "MT4/MT5 terminal attach, EA compile, live fills and Trades "
-            "Discovery are not run offline");
+            "MT4/MT5 terminal attach, live fills and Trades Discovery are "
+            "not run offline");
         if (desc.protocol == ConnectorProtocol::Mt4Ea)
             v.deferred.emplace_back(
-                "an MQL4 EA is not shipped by this phase");
+                "MT4 EA uses Windows ws2_32.dll imports and needs Allow DLL "
+                "imports; the MQL4 source is compile-verified, not live-tested");
     } else if (desc.session == ConnectorSessionKind::CtOpenApi) {
         v.deferred.emplace_back(
             "cTrader TLS logon, account/symbol discovery and live quotes are "
@@ -1384,6 +1385,9 @@ bool render_connector_template(const ConnectorDescriptor& desc,
         text.push_back('\n');
         append_comment(text, "Attach the feeder/executor EA inside the terminal; "
                              "the shared token is resolved from auth_token_env.");
+        if (mt4)
+            append_comment(text, "MT4 EA: enable Allow DLL imports (ws2_32); "
+                                 "the EA is compile-verified, not live-certified.");
     } else if (desc.session == ConnectorSessionKind::CtOpenApi) {
         const std::string host = trim_copy(route.host);
         const std::string port = std::to_string(route.port);

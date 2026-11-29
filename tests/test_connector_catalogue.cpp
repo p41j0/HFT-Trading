@@ -177,9 +177,9 @@ int main() {
 
         CHECK(hft::connector_loopback_host("127.0.0.1"));
         CHECK(hft::connector_loopback_host("127.9.8.7"));
-        CHECK(hft::connector_loopback_host("LOCALHOST"));
-        CHECK(hft::connector_loopback_host("::1"));
-        CHECK(hft::connector_loopback_host("[::1]"));
+        CHECK(!hft::connector_loopback_host("LOCALHOST"));
+        CHECK(!hft::connector_loopback_host("::1"));
+        CHECK(!hft::connector_loopback_host("[::1]"));
         CHECK(!hft::connector_loopback_host("192.168.1.2"));
         CHECK(!hft::connector_loopback_host("127.0.0.256"));
         CHECK(!hft::connector_loopback_host("127.0.0"));
@@ -195,7 +195,8 @@ int main() {
               "BINANCE_API_KEY");
         CHECK(hft::connector_default_api_secret_env("binance") ==
               "BINANCE_API_SECRET");
-        CHECK(hft::connector_default_token_env("mt4_ea") == "MT4_EA_TOKEN");
+        CHECK(hft::connector_default_token_env("mt4_ea") == "EA_AUTH_TOKEN");
+        CHECK(hft::connector_default_token_env("mt5_ea") == "EA_AUTH_TOKEN");
         CHECK(hft::connector_default_password_env("24exchange") ==
               "HFT_24EXCHANGE_PASSWORD");
 
@@ -281,8 +282,8 @@ int main() {
             }
         }
 
-        CHECK(native_count == 9);
-        CHECK(template_count == 31);
+        CHECK(native_count == 10);
+        CHECK(template_count == 30);
         CHECK(catalogued_count == 8);
         CHECK(deferred_count == 1);
         CHECK(docs.size() == 41);
@@ -393,7 +394,7 @@ int main() {
         native_only.deferred = false;
         CHECK(hft::connector_view(native_only,
                                   hft::ConnectorSort::Maturity)
-                  .size() == 9);
+                  .size() == 10);
 
         hft::ConnectorFilter template_only;
         template_only.native = false;
@@ -401,7 +402,7 @@ int main() {
         template_only.deferred = false;
         CHECK(hft::connector_view(template_only,
                                   hft::ConnectorSort::Maturity)
-                  .size() == 31);
+                  .size() == 30);
 
         hft::ConnectorFilter catalogued_only;
         catalogued_only.native = false;
@@ -713,14 +714,16 @@ int main() {
         if (mt4 == nullptr || mt5 == nullptr) return 1;
 
         const hft::ConnectorRoute good = ea_route();
+        CHECK(mt4->maturity == hft::ConnectorMaturity::Native);
+        CHECK(mt4->provider_connector == "ea");
         const auto mt4_ready = hft::validate_connector_route(*mt4, good);
         CHECK(mt4_ready.ready);
-        CHECK(has_deferred(mt4_ready, "MQL4 EA"));
+        CHECK(has_deferred(mt4_ready, "ws2_32.dll"));
         CHECK(has_deferred(mt4_ready, "Trades Discovery"));
 
         const auto mt5_ready = hft::validate_connector_route(*mt5, good);
         CHECK(mt5_ready.ready);
-        CHECK(!has_deferred(mt5_ready, "MQL4 EA"));
+        CHECK(!has_deferred(mt5_ready, "ws2_32.dll"));
 
         auto bad = good;
         bad.host = "192.168.1.2";
@@ -753,7 +756,11 @@ int main() {
 
         bad = good;
         bad.host = "localhost";
-        CHECK(hft::validate_connector_route(*mt4, bad).ready);
+        CHECK(has_blocker(hft::validate_connector_route(*mt4, bad), "loopback"));
+
+        bad = good;
+        bad.host = "[::1]";
+        CHECK(has_blocker(hft::validate_connector_route(*mt4, bad), "loopback"));
     }
 
     // 12. cTrader Open API route validation.

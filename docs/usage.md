@@ -82,7 +82,8 @@ scenario, dan libFuzzer 30 dtk.
 | `twoleg` | MT5 feeder broker A | MT5 feeder broker B + 2 EA executor |
 
 Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
-`ea` (MT5 EA bridge; loopback).
+`ea` (MetaTrader EA bridge; MT5 live path, MT4 source compile-verified;
+loopback).
 
 Contoh config siap pakai:
 - `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
@@ -568,7 +569,7 @@ session plain TCP, demo cFIX `5201`.
 
 ---
 
-## 5. Menyiapkan MT5 (slow leg / eksekusi)
+## 5. Menyiapkan MT5/MT4 (slow leg / eksekusi)
 
 1. Login terminal secara manual (TradeQuo `TradeQuo-Demo`, IC Markets
    `ICMarketsSC-Demo`). Engine tidak menyimpan kredensial MT5.
@@ -581,18 +582,26 @@ session plain TCP, demo cFIX `5201`.
 5. Attach `connectors/mt5/MqlPriceFeeder.mq5` (feeder, default port `20003`
    untuk broker A; `20004` untuk broker B) dan
    `connectors/mt5/MqlTradeExecutor.mq5` (executor, default `21003` /
-   `21004`).
+   `21004`). Untuk **MT4**, sumber ada di `connectors/mt4/`
+   (`MqlPriceFeeder.mq4`, `MqlTradeExecutor.mq4`): compile di MetaEditor 4
+   dengan **Allow DLL imports** aktif, lalu attach. Jalur MT4 baru
+   compile-verified; attach dan live fill belum diuji.
 6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
    value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
    menolak dan mengabaikan report palsu sampai token benar.
-7. Untuk broker-side TP/SL (S8), compile ulang `MqlTradeExecutor.mq5` di
-   MetaEditor lalu attach versi baru: perintah `PROTECT|ticket|sl|tp` hanya
-   dipahami EA yang memuat handler ini. EA lama akan mencatat
-   `unknown line from engine` di Experts log dan tidak memasang bracket;
-   engine tidak bisa membedakannya (TP/SL internal tetap aktif), jadi cek log
-   EA setelah entry pertama sebelum mengandalkan bracket broker.
+7. Untuk broker-side TP/SL (S8), compile ulang `MqlTradeExecutor.mq5` (MT5)
+   atau `MqlTradeExecutor.mq4` (MT4) di MetaEditor lalu attach versi baru:
+   perintah `PROTECT|ticket|sl|tp` hanya dipahami EA yang memuat handler ini.
+   EA lama akan mencatat `unknown line from engine` di Experts log dan tidak
+   memasang bracket; engine tidak bisa membedakannya (TP/SL internal tetap
+   aktif), jadi cek log EA setelah entry pertama sebelum mengandalkan bracket
+   broker.
 8. Satu feeder + satu executor per terminal; EA kedua pada port yang sama
    akan ditolak secara eksplisit (`SECOND EA rejected`).
+9. MT4 memakai import `ws2_32.dll` (Allow DLL imports) dan hanya menerima
+   fill policy `auto`; fok/ioc/return ditolak. Jangan memakai port yang sama
+   untuk MT4 dan MT5. Terminal attach, fill dan partial-close MT4 belum
+   live-tested; uji di demo dulu.
 
 ---
 
@@ -624,9 +633,11 @@ Di jendela UI:
    logon tetap deferred. **Ping** adalah TCP connect eksplisit tanpa payload.
 4. Opsional **Connections -> Connectors (S25)**. Pilih venue, lalu
    **Validate route** dan **Render template** untuk teks routing offline
-   (FIX 4.4 / crypto API / ITCH / MT4-MT5 EA / cTrader Open API). Kolom
+   (FIX 4.4 / crypto API / ITCH / MT4/MT5 EA / cTrader Open API). Kolom
    kredensial hanya menerima **nama env**; tab ini tidak membuka socket,
-   tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue.
+   tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
+   MQL4 native ada di `connectors/mt4/`; compile-verified, attach/live fill
+   tetap deferred.
 5. **Connections -> Strategy Trading**. Pilih **OneLeg** (MT5 A + cTrade)
    atau **TwoLeg** (MT5 A + MT5 B), profil, dan path config engine.
 6. Tekan **START TRADING**.

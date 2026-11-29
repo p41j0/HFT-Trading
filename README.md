@@ -36,8 +36,9 @@ Live-verified on demo accounts (2026-11-21..23):
   Connections also carries **Connector SDK (S25)**: a catalogue of all 41 WP7
   connector pages plus the native adapters, each labelled native / template /
   catalogued / deferred, with validated offline routing templates for FIX 4.4,
-  crypto REST+WebSocket, ITCH, MT4/MT5 EA and cTrader Open API. A template opens
-  no socket, stores no credential and is not venue certification.
+  crypto REST+WebSocket, ITCH and cTrader Open API, plus the native MT5/MT4 EA
+  bridges. A template opens no socket, stores no credential and is not venue
+  certification.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
@@ -81,14 +82,18 @@ repo and never contain logins, passwords or latency values.
 live adapter switch. It lists all 41 WP7 connector pages plus the native
 adapters, labels each row `native` / `template` / `catalogued` / `deferred`, and
 validates a routing spec before rendering bounded ASCII starter text for
-FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA or cTrader Open API. `native`
-means the adapter exists in this repository (cFIX, cTrader, generic FIX, MT5 EA,
-UDP/DPDK, replay); `template` means only the offline text exists and the venue
-has not been certified. A `READY` result means the template fields are
-complete, never that a logon, quote or Trades Discovery check passed. Password,
-API-key and token inputs accept environment-variable NAMES only; only the
-NAME is rendered and nothing is persisted. Live venue work stays deferred until
-market opens with the real accounts.
+FIX 4.4, crypto REST+WebSocket, ITCH and cTrader Open API, plus the native
+MT5/MT4 EA bridges. `native` means the adapter exists in this repository (cFIX,
+cTrader, generic FIX, MT5/MT4 EA, UDP/DPDK, replay); `template` means only the
+offline text exists and the venue has not been certified. A `READY` result means
+the template fields are complete, never that a logon, quote or Trades Discovery
+check passed. Password, API-key and token inputs accept environment-variable
+NAMES only; only the NAME is rendered and nothing is persisted. Live venue work
+stays deferred until market opens with the real accounts.
+
+The native MT4 feeder/executor sources are in `connectors/mt4/`. Both compile
+clean under MetaEditor 4 (Allow DLL imports); terminal attach, live fills,
+partial close and broker-side PROTECT are not verified yet.
 
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
@@ -122,7 +127,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
   connector SDK, feed & guard panels, flatten safety, workspace/Schedule,
   Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
-- `docs/usage.md` — end-to-end usage: build, MT5 EA attach, live startup,
+- `docs/usage.md` — end-to-end usage: build, MT5/MT4 EA attach, live startup,
   UI controls, recovery/watchdog playbook, compliance exports, backtest,
   bench, chaos/fuzz, CI, troubleshooting.
 - `docs/code-review-2026-11-24.md` — full core review before the UI/UX stage:
@@ -164,6 +169,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
+    connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (compile-verified)
+    connectors/mt4/README.md       MQL4 DLL-import, protocol and non-live caveats
     connectors/ctrader/README.md   cTrader connector notes
     config/                        run configs + risk_limits.json
     tests/test_core.cpp            core suite (39)
@@ -198,8 +205,9 @@ from the REPO ROOT (the ML fixture `models/` is resolved relative to CWD).
 | `twoleg` | MT5 feeder A | MT5 feeder B + EA executors A/B |
 
 Execution venues (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`,
-`ctrader`, `ea` (MT5 EA bridge, multi-venue in twoleg mode; loopback only,
-optional `EA_AUTH_TOKEN`).
+`ctrader`, `ea` (MetaTrader EA bridge, MT5 or MT4, multi-venue in twoleg mode;
+loopback only, optional `EA_AUTH_TOKEN`; MT4 source is compile-verified; terminal
+attach and live fills are not tested).
 
 ## Configuration highlights
 
