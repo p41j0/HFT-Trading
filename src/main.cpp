@@ -17,6 +17,7 @@
 
 #include "hft/config.hpp"
 #include "hft/provider_registry.hpp"
+#include "hft/strategy_instance.hpp"
 #include "hft/ea_executor.hpp"
 #include "hft/ctrader_session.hpp"
 #include "hft/execution.hpp"
@@ -46,6 +47,7 @@
 #include "hft/ml_strategy.hpp"
 #include "hft/online_learner.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -64,6 +66,7 @@
 #include <optional>
 #include <vector>
 #include "hft/ui_bridge.hpp"
+#include "hft/ui_bridge_v3.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
 #include "hft/connections.hpp"
@@ -89,6 +92,10 @@ struct SymbolEngine {
     std::string  exit_mode = "tpsl";
     bool         hedge_mirror = false; // twoleg: mirror opposite leg on sibling venue
     bool         stopped = false;      // UI control: stop entries (exits continue)
+    bool         paused  = false;      // S3: operator hold, entries off, exits on
+    // S3: stable tab identity + per-instance P&L/signal counters. Owned by the
+    // process-wide StrategyInstanceRegistry, outlives engine vector growth.
+    hft::StrategyInstance* instance = nullptr;
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
@@ -188,6 +195,200 @@ struct ProtectState {
     Px            best_px   = 0;
     Nanos         last_send = 0;
 };
+
+// S3: Build one independent, self-contained strategy tab from a saved
+// preset. Pair strategies (twoleg / hidden / multileg) share a pair book and a
+// sibling handshake, so they are deliberately not instantiated here: cloning
+// them would create a second order path on the same hedge.
+std::unique_ptr<SymbolEngine> build_preset_engine(
+    const hft::InstancePreset& preset, const RiskLimits& limits,
+    const AppConfig& cfg, const ProviderRegistry& providers,
+    const std::vector<std::string>& configured_symbols, std::size_t slot,
+    std::string* error) {
+    auto fail = [&](const std::string& text) -> std::unique_ptr<SymbolEngine> {
+        if (error != nullptr) *error = text;
+        return nullptr;
+    };
+    if (!preset.can_rebuild_live())
+        return fail("strategy '" + preset.strategy + "' shares pair state");
+    if (std::find(configured_symbols.begin(), configured_symbols.end(),
+                  preset.symbol) == configured_symbols.end())
+        return fail("symbol '" + preset.symbol +
+                    "' is not in the configured feeders");
+    const hft::Provider* trade = providers.find(preset.trade_venue);
+    if (trade == nullptr || trade->role() != hft::ProviderRole::Slow ||
+        !trade->serves(preset.symbol))
+        return fail("trade venue is not a SLOW provider for " + preset.symbol);
+
+    auto e = std::make_unique<SymbolEngine>(limits, preset.contract_size);
+    e->symbol      = preset.symbol;
+    e->group       = preset.group;
+    e->name        = preset.instance;
+    e->stg_type    = preset.strategy;
+    e->slot        = slot;
+    e->trade_venue = preset.trade_venue;
+    e->trade_provider = trade;
+    e->exit_dev    = preset.exit_dev_points;
+    e->exit_mode   = preset.exit_mode;
+    e->keeper.set_point_px(preset.point_px);
+    e->hold_policy.min_hold_ms =
+        static_cast<std::int64_t>(std::llround(
+            hft::lookup_num(cfg.raw, preset.symbol + ".min_hold_sec",
+                            cfg.min_hold_sec) * 1000.0));
+    e->hold_policy.jitter_from_ms =
+        static_cast<std::int64_t>(std::llround(
+            hft::lookup_num(cfg.raw, preset.symbol + ".random_close_from_sec",
+                            cfg.random_close_from_sec) * 1000.0));
+    e->hold_policy.jitter_to_ms =
+        static_cast<std::int64_t>(std::llround(
+            hft::lookup_num(cfg.raw, preset.symbol + ".random_close_to_sec",
+                            cfg.random_close_to_sec) * 1000.0));
+    e->rng.seed(0xC0FFEEULL ^ static_cast<std::uint64_t>(slot));
+
+    const char* sym = preset.symbol.c_str();
+    if (preset.strategy == "momentum") {
+        const hft::Provider* fast = providers.find(preset.fast_venue);
+        if (fast == nullptr || fast->role() != hft::ProviderRole::Fast ||
+            !fast->serves(preset.symbol))
+            return fail("fast venue is not a FAST provider for " +
+                        preset.symbol);
+        e->fast_provider = fast;
+        auto mo = std::make_unique<MomentumArbitrageStrategy>(
+            preset.fast_venue, preset.slow_venue, sym, preset.point_px,
+            preset.min_gap_points, preset.max_spread_points, preset.lot,
+            preset.signal_mode, preset.commission_points);
+        if (preset.microprice) mo->set_microprice(true);
+        if (preset.fast_venues.size() > 1)
+            mo->set_fast_venues(preset.fast_venues);
+        if (!preset.signal_venues.empty())
+            mo->set_signal_venues(preset.signal_venues);
+        hft::GapEngineConfig gap_global{};
+        hft::GapEngineConfig gap{};
+        std::string gap_error;
+        if (!hft::load_gap_engine_config(cfg.raw, std::string(),
+                                         hft::GapEngineConfig{}, gap_global,
+                                         &gap_error))
+            return fail("gap config: " + gap_error);
+        if (!hft::load_gap_engine_config(cfg.raw, preset.symbol + ".",
+                                         gap_global, gap, &gap_error))
+            return fail("gap config: " + gap_error);
+        mo->configure_gap(gap);
+        e->strat = std::move(mo);
+        e->fresh_venues = {preset.fast_venue, preset.trade_venue};
+        for (const auto id : preset.fast_venues)
+            if (std::find(e->fresh_any_venues.begin(),
+                          e->fresh_any_venues.end(), id) ==
+                e->fresh_any_venues.end())
+                e->fresh_any_venues.push_back(id);
+        for (const auto id : preset.signal_venues) {
+            if (std::find(e->fresh_any_venues.begin(),
+                          e->fresh_any_venues.end(), id) ==
+                e->fresh_any_venues.end())
+                e->fresh_any_venues.push_back(id);
+            const hft::Provider* signal = providers.find(id);
+            if (signal != nullptr &&
+                signal->role() == hft::ProviderRole::Signal &&
+                signal->serves(preset.symbol))
+                e->signal_providers.push_back(signal);
+        }
+        if (e->fresh_any_venues.size() > 1)
+            e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "meanrev") {
+        e->strat = std::make_unique<MeanReversionStrategy>(
+            preset.trade_venue, sym, preset.point_px,
+            preset.min_gap_points, preset.lot, preset.window);
+        e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "leadlag") {
+        const hft::Provider* fast = providers.find(preset.fast_venue);
+        if (fast == nullptr || fast->role() != hft::ProviderRole::Fast ||
+            !fast->serves(preset.symbol))
+            return fail("fast venue is not a FAST provider");
+        e->fast_provider = fast;
+        e->strat = std::make_unique<LeadLagStrategy>(
+            preset.fast_venue, preset.trade_venue, sym, preset.point_px,
+            preset.min_gap_points, preset.max_spread_points, preset.lot,
+            preset.confirm_ticks);
+        e->fresh_venues = {preset.fast_venue, preset.trade_venue};
+    } else if (preset.strategy == "rangefade") {
+        e->strat = std::make_unique<RangeFadeStrategy>(
+            preset.trade_venue, sym, preset.point_px,
+            preset.band_points > 0 ? preset.band_points
+                                   : preset.min_gap_points * 2,
+            preset.max_spread_points, preset.lot, preset.window);
+        e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "microrev") {
+        e->strat = std::make_unique<MicropriceReversionStrategy>(
+            preset.trade_venue, sym, preset.point_px,
+            preset.min_div_points > 0 ? preset.min_div_points
+                                      : preset.min_gap_points,
+            preset.max_spread_points, preset.lot);
+        e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "vwaprev") {
+        e->strat = std::make_unique<VwapReversionStrategy>(
+            preset.trade_venue, sym, preset.point_px,
+            preset.band_points > 0 ? preset.band_points
+                                   : preset.min_gap_points * 2,
+            preset.max_spread_points, preset.lot);
+        e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "imbalance") {
+        e->strat = std::make_unique<ImbalanceScalperStrategy>(
+            preset.trade_venue, sym, preset.point_px,
+            preset.imbalance_threshold, preset.max_spread_points, preset.lot);
+        e->fresh_venues = {preset.trade_venue};
+    } else if (preset.strategy == "ml_alpha") {
+        hft::OnnxStatus onnx{};
+        hft::MlModel model = hft::load_model(preset.model_path, &onnx);
+        if (!model.valid())
+            return fail("cannot load ml_alpha model '" + preset.model_path + "'");
+        e->strat = std::make_unique<MlAlphaStrategy>(
+            preset.trade_venue, sym, preset.point_px, model, preset.lot,
+            preset.window);
+        e->fresh_venues = {preset.trade_venue};
+    } else {
+        return fail("unsupported preset strategy '" + preset.strategy + "'");
+    }
+
+    hft::ExecutionPolicy base{};
+    base.open_type = cfg.entry_order_type;
+    base.open_offset_points = cfg.entry_limit_offset_points;
+    hft::ExecutionPolicy global = base;
+    std::string exec_error;
+    if (!hft::load_execution_policy(cfg.raw, std::string(), base, global,
+                                   &exec_error))
+        return fail("exec policy: " + exec_error);
+    if (!hft::load_execution_policy(cfg.raw, preset.symbol + ".", global,
+                                    e->exec_policy, &exec_error))
+        return fail("exec policy: " + exec_error);
+
+    hft::ExecutionGuardConfig egc{};
+    egc.enabled = hft::lookup_num(cfg.raw, preset.symbol + ".exec_guard_enabled",
+                                  cfg.exec_guard_enabled ? 1.0 : 0.0) != 0.0;
+    egc.threshold_ms = hft::lookup_num(
+        cfg.raw, preset.symbol + ".exec_guard_threshold_ms",
+        cfg.exec_guard_threshold_ms);
+    egc.max_total = static_cast<int>(std::llround(hft::lookup_num(
+        cfg.raw, preset.symbol + ".exec_guard_max_total",
+        cfg.exec_guard_max_total)));
+    egc.max_consecutive = static_cast<int>(std::llround(hft::lookup_num(
+        cfg.raw, preset.symbol + ".exec_guard_max_consecutive",
+        cfg.exec_guard_max_consecutive)));
+    e->exec_guard.configure(egc);
+    hft::SlippageGuardConfig sgc{};
+    sgc.enabled = hft::lookup_num(cfg.raw, preset.symbol + ".slip_guard_enabled",
+                                 cfg.slip_guard_enabled ? 1.0 : 0.0) != 0.0;
+    sgc.max_points = hft::lookup_num(cfg.raw,
+                                     preset.symbol + ".slip_guard_points",
+                                     cfg.slip_guard_points);
+    sgc.max_total = static_cast<int>(std::llround(hft::lookup_num(
+        cfg.raw, preset.symbol + ".slip_guard_max_total",
+        cfg.slip_guard_max_total)));
+    sgc.max_consecutive = static_cast<int>(std::llround(hft::lookup_num(
+        cfg.raw, preset.symbol + ".slip_guard_max_consecutive",
+        cfg.slip_guard_max_consecutive)));
+    e->slip_guard.configure(sgc);
+    return e;
+}
+
 
 // Executor facade for per-venue order routing (TwoLeg): send_order dispatches
 // by the order's venue_id (fallback = the single default venue), poll_report
@@ -1078,6 +1279,72 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (cfg.max_instances < 1 || cfg.max_instances > 32) {
+        std::printf("FATAL config: max_instances must be 1..32\n");
+        return 2;
+    }
+    struct LoadedPreset {
+        hft::InstancePreset preset;
+        std::string         path;
+    };
+    std::vector<LoadedPreset> loaded_presets;
+    std::map<std::string, std::size_t> loaded_preset_by_name;
+    if (cfg.preset_autoload && !cfg.preset_dir.empty()) {
+        std::error_code dir_ec;
+        const std::filesystem::path dir(cfg.preset_dir);
+        if (std::filesystem::is_directory(dir, dir_ec)) {
+            std::vector<std::filesystem::path> files;
+            for (std::filesystem::directory_iterator it(dir, dir_ec), end;
+                 it != end && !dir_ec; it.increment(dir_ec)) {
+                if (!it->is_regular_file(dir_ec)) continue;
+                if (it->path().extension() == ".preset")
+                    files.push_back(it->path());
+            }
+            std::sort(files.begin(), files.end());
+            for (const auto& file : files) {
+                hft::InstancePreset preset;
+                std::string preset_error;
+                if (!preset.load_file(file.string(), &preset_error)) {
+                    std::printf("WARN  preset %s ignored: %s\n",
+                                file.string().c_str(),
+                                preset_error.c_str());
+                    continue;
+                }
+                const std::string want_file =
+                    hft::instance_preset_filename(preset.instance);
+                if (file.filename().string() != want_file) {
+                    std::printf("WARN  preset %s ignored: file name does "
+                                "not match instance '%s'\n",
+                                file.string().c_str(),
+                                preset.instance.c_str());
+                    continue;
+                }
+                if (std::find(symbol_names.begin(), symbol_names.end(),
+                              preset.symbol) == symbol_names.end()) {
+                    std::printf("WARN  preset %s ignored: symbol '%s' is not "
+                                "configured\n",
+                                file.string().c_str(),
+                                preset.symbol.c_str());
+                    continue;
+                }
+                if (loaded_preset_by_name.count(preset.instance) != 0) {
+                    std::printf("WARN  preset %s ignored: duplicate instance "
+                                "'%s'\n",
+                                file.string().c_str(),
+                                preset.instance.c_str());
+                    continue;
+                }
+                loaded_preset_by_name.emplace(preset.instance,
+                                              loaded_presets.size());
+                loaded_presets.push_back(
+                    LoadedPreset{std::move(preset), file.string()});
+            }
+            if (!loaded_presets.empty())
+                std::printf("presets: %zu file(s) from %s\n",
+                            loaded_presets.size(), cfg.preset_dir.c_str());
+        }
+    }
+
     // S4: cost-aware gap engine settings (process-wide gap_* plus optional
     // <SYMBOL>.gap_* overrides). Fail closed on malformed values.
     std::map<std::string, GapEngineConfig> gap_configs;
@@ -1903,6 +2170,23 @@ int main(int argc, char** argv) {
                         served.c_str(),
                         provider->live() ? "" : " (metadata-only)");
         }
+        std::printf("  instance   : dir=%s autoload=%s autosave=%s "
+                    "max=%d found=%zu\n",
+                    cfg.preset_dir.empty() ? "-" : cfg.preset_dir.c_str(),
+                    cfg.preset_autoload ? "on" : "off",
+                    cfg.preset_autosave ? "on" : "off",
+                    cfg.max_instances, loaded_presets.size());
+        for (const auto& item : loaded_presets) {
+            std::printf("  preset     : %-24s %-8s %-7s v%-3u state=%s%s\n",
+                        item.preset.instance.c_str(),
+                        item.preset.strategy.c_str(),
+                        item.preset.symbol.c_str(),
+                        static_cast<unsigned>(item.preset.trade_venue),
+                        item.preset.state.c_str(),
+                        item.preset.can_rebuild_live()
+                            ? ""
+                            : " (state-only: pair strategy)");
+        }
         for (const auto& [sym, gc] : gap_configs) {
             std::printf(
                 "  gap %-7s: autoshift=%d method=%d win=%d/%dms "
@@ -2016,6 +2300,7 @@ int main(int argc, char** argv) {
 
     std::vector<std::unique_ptr<SymbolEngine>> engines;
     StrategyScheduler scheduler;
+    hft::StrategyInstanceRegistry instance_registry;
     std::size_t slot_i = 0;
     for (std::size_t i = 0; i < symbol_names.size(); ++i) {
         const std::string& nm = symbol_names[i];
@@ -2027,22 +2312,16 @@ int main(int argc, char** argv) {
         std::uint8_t group_idx = 0;
         for (const auto& stype : split_list(engines_list)) {
             const std::string pf(nm + ".");
-            const std::int64_t gap_i = static_cast<std::int64_t>(std::llround(
+            std::int64_t gap_i = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "min_gap_points", cfg.min_gap_points)));
-            const std::int64_t spread_i = static_cast<std::int64_t>(std::llround(
+            std::int64_t spread_i = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "max_spread_points", limits.max_spread_points)));
-            const Lots lot_i = static_cast<Lots>(std::llround(
+            Lots lot_i = static_cast<Lots>(std::llround(
                 lookup_num(cfg.raw, pf + "lot", cfg.lot) * LOT_SCALE));
             // Contract size per symbol for exact P&L (EURUSD 100000, crypto 1
             // unit per lot); default keeps the EURUSD behaviour.
-            const double contract_i =
+            double contract_i =
                 lookup_num(cfg.raw, pf + "contract_size", 100000.0);
-            auto e = std::make_unique<SymbolEngine>(limits, contract_i);
-            e->symbol   = nm;
-            e->group    = std::string(1, 'A' + group_idx);
-            e->name     = nm + "/" + e->group;
-            e->slot     = slot_i++;
-            e->stg_type = stype;
 
             // Per-engine trade venue ("<SYM>.engine_venues": "2,3", index-
             // aligned with engines list; default = slow venue). Signals whose
@@ -2056,6 +2335,46 @@ int main(int argc, char** argv) {
                     ? static_cast<std::uint32_t>(std::strtoul(
                           venue_list[group_idx].c_str(), nullptr, 10))
                     : cfg.slow_venue_id;
+            const std::string group_name(
+                1, static_cast<char>('A' + group_idx));
+            const std::string instance_name = nm + "/" + group_name;
+            const LoadedPreset* preset_override = nullptr;
+            if (const auto pit = loaded_preset_by_name.find(instance_name);
+                pit != loaded_preset_by_name.end()) {
+                const LoadedPreset& candidate = loaded_presets[pit->second];
+                if (candidate.preset.strategy != stype ||
+                    candidate.preset.symbol != nm) {
+                    std::printf("WARN  preset %s: strategy/symbol changed in "
+                                "config - config wins for endpoints\n",
+                                candidate.path.c_str());
+                } else if (candidate.preset.point_px != point_px) {
+                    std::printf("WARN  preset %s: point_px changed in config - "
+                                "preset state only\n",
+                                candidate.path.c_str());
+                } else {
+                    preset_override = &candidate;
+                }
+            }
+            if (preset_override != nullptr &&
+                !preset_override->preset.can_rebuild_live()) {
+                std::printf("preset %s: pair strategy keeps config "
+                            "parameters (state restored only)\n",
+                            instance_name.c_str());
+            }
+            if (slot_i >= hft::kMaxMetricSymbols) {
+                std::printf("FATAL config: more than %zu strategy tabs "
+                                "(metrics slots)\n",
+                                hft::kMaxMetricSymbols);
+                return 2;
+            }
+
+            auto e = std::make_unique<SymbolEngine>(limits, contract_i);
+            e->symbol   = nm;
+            e->group    = group_name;
+            e->name     = instance_name;
+            e->slot     = slot_i++;
+            e->stg_type = stype;
+
 
             if (stype == "ml_alpha") {
                 const std::string model_path = lookup_str(
@@ -2407,6 +2726,114 @@ int main(int argc, char** argv) {
             } else {
                 e->fresh_venues = {venue_i != 0 ? venue_i : cfg.slow_venue_id};
             }
+
+            // S3: register the tab and restore its persisted lifecycle. Numeric
+            // parameters stay config-owned for base tabs; a matching preset is
+            // only a state journal. Loading full parameters as a new tab is
+            // handled by the preset roster below.
+            hft::InstancePreset ip;
+            ip.instance          = instance_name;
+            ip.strategy          = stype;
+            ip.symbol            = nm;
+            ip.group             = group_name;
+            ip.scheduler         = "global";
+            ip.state             = "stopped";
+            ip.fast_venue        = cfg.fast_venue_id;
+            ip.slow_venue        = cfg.slow_venue_id;
+            ip.legb_venue        = cfg.legb_venue_id;
+            ip.trade_venue       = venue_i;
+            ip.fast_venues       = multi_fast_ids;
+            ip.signal_venues     = signal_ids;
+            ip.point_px          = point_px;
+            ip.min_gap_points    = gap_i;
+            ip.max_spread_points = spread_i;
+            ip.lot               = lot_i;
+            ip.exit_dev_points   = e->exit_dev;
+            ip.exit_mode         = e->exit_mode;
+            ip.combined_target_points = e->combined_target;
+            ip.leg_tp_points     = e->leg_tp;
+            ip.leg_sl_points     = e->leg_sl;
+            ip.pair_tp_money     = e->pair_tp_money;
+            ip.pair_sl_money     = e->pair_sl_money;
+            ip.contract_size     = contract_i;
+            ip.microprice        = cfg.use_microprice;
+            ip.signal_mode       = static_cast<int>(std::llround(
+                lookup_num(cfg.raw, pf + "signal_mode", cfg.signal_mode)));
+            ip.commission_points = lookup_num(
+                cfg.raw, pf + "commission_points", cfg.commission_points);
+            if (stype == "ml_alpha") {
+                ip.model_path = lookup_str(
+                    cfg.raw, pf + "ml_model", "models/eurusd_linear.json");
+                ip.window = static_cast<std::size_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "window", 32)));
+            } else if (stype == "meanrev") {
+                ip.min_gap_points = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "entry_dev_points", 30.0)));
+                ip.window = static_cast<std::size_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "window", 20)));
+            } else if (stype == "rangefade") {
+                ip.window = static_cast<std::size_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "window", 24)));
+                ip.band_points = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "band_points", gap_i * 2)));
+            } else if (stype == "vwaprev") {
+                ip.band_points = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "band_points", gap_i * 2)));
+            } else if (stype == "microrev") {
+                ip.min_div_points = static_cast<std::int64_t>(std::llround(
+                    lookup_num(cfg.raw, pf + "min_div_points", gap_i)));
+            } else if (stype == "imbalance") {
+                ip.imbalance_threshold = lookup_num(
+                    cfg.raw, pf + "imbalance_threshold", 0.6);
+            } else if (stype == "leadlag") {
+                ip.confirm_ticks = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "confirm_ticks", 3)));
+            }
+            if (ip.window == 0) ip.window = 1;
+            const std::string desired_state =
+                preset_override != nullptr ? preset_override->preset.state
+                                           : std::string("running");
+            if (instance_registry.size() >=
+                static_cast<std::size_t>(cfg.max_instances)) {
+                std::printf("FATAL config: max_instances=%d reached before "
+                            "tab %s\n", cfg.max_instances,
+                            instance_name.c_str());
+                return 2;
+            }
+            std::string instance_error;
+            hft::StrategyInstance* inst =
+                instance_registry.add(std::move(ip), hft::now_ns(),
+                                      &instance_error);
+            if (inst == nullptr) {
+                std::printf("FATAL instance %s: %s\n",
+                            instance_name.c_str(), instance_error.c_str());
+                return 2;
+            }
+            e->instance = inst;
+            if (desired_state == "running") {
+                inst->start(hft::now_ns());
+            } else if (desired_state == "paused") {
+                inst->start(hft::now_ns());
+                inst->pause(hft::now_ns());
+                e->paused = true;
+                e->stopped = true;
+            } else {
+                e->stopped = true;
+            }
+            if (cfg.preset_autosave && !cfg.preset_dir.empty()) {
+                const std::string preset_path = hft::instance_preset_path(
+                    cfg.preset_dir, instance_name);
+                inst->set_preset_path(preset_path);
+                std::string save_error;
+                if (!inst->preset().save_file(preset_path, &save_error)) {
+                    std::printf("WARN  preset %s not saved: %s\n",
+                                preset_path.c_str(), save_error.c_str());
+                }
+            }
+            std::printf("instance [%s] %s %s v%u state=%s\n",
+                        inst->name().c_str(), stype.c_str(), nm.c_str(),
+                        static_cast<unsigned>(venue_i), desired_state.c_str());
+
             scheduler.add(nm, e->strat.get(), 0);
             metrics_snap.sym_active[e->slot].store(1, std::memory_order_relaxed);
             engines.push_back(std::move(e));
@@ -2432,6 +2859,64 @@ int main(int argc, char** argv) {
     // tick silently skipped the strategy).
     std::unordered_map<IStrategy*, SymbolEngine*> engine_by_strat;
     for (auto& e : engines) engine_by_strat[e->strat.get()] = e.get();
+
+    // S3: preset-only tabs are cloned processors. They are instantiated after
+    // the config roster so a saved .preset can add a tab without editing the
+    // repo config. Pair strategies are rejected by the builder: their book is
+    // owned by the sibling engine built above. A restored tab always begins
+    // stopped; the operator presses Start, matching the "changed settings ->
+    // Stop/Start" guard.
+    for (const auto& item : loaded_presets) {
+        const hft::InstancePreset& pp = item.preset;
+        if (instance_registry.find(pp.instance) != nullptr) continue;
+        if (!pp.can_rebuild_live()) {
+            std::puts(("WARN  preset " + pp.instance +
+                       ": pair strategy cannot be cloned as a tab").c_str());
+            continue;
+        }
+        if (instance_registry.size() >=
+                static_cast<std::size_t>(cfg.max_instances) ||
+            slot_i >= hft::kMaxMetricSymbols) {
+            std::puts(("WARN  preset " + pp.instance +
+                       ": instance cap " +
+                       std::to_string(cfg.max_instances) + " reached").c_str());
+            break;
+        }
+        std::string build_error;
+        auto extra = build_preset_engine(pp, limits, cfg, provider_registry,
+                                        symbol_names, slot_i, &build_error);
+        if (extra == nullptr) {
+            std::puts(("WARN  preset " + pp.instance + " ignored: " +
+                       build_error).c_str());
+            continue;
+        }
+        extra->stopped = true;
+        extra->paused = false;
+        hft::InstancePreset stored = pp;
+        stored.state = "stopped";
+        std::string add_error;
+        hft::StrategyInstance* inst =
+            instance_registry.add(std::move(stored), hft::now_ns(),
+                                  &add_error);
+        if (inst == nullptr) {
+            std::puts(("WARN  preset " + pp.instance + " ignored: " +
+                       add_error).c_str());
+            continue;
+        }
+        inst->set_preset_path(item.path);
+        extra->instance = inst;
+        scheduler.add(extra->symbol, extra->strat.get(), 0);
+        engine_by_strat[extra->strat.get()] = extra.get();
+        metrics_snap.sym_active[extra->slot].store(1,
+                                                   std::memory_order_relaxed);
+        std::puts(("instance [" + std::string(inst->name()) + "] " +
+                   pp.strategy + " " + pp.symbol + " v" +
+                   std::to_string(pp.trade_venue) +
+                   " state=stopped (preset)").c_str());
+        engines.push_back(std::move(extra));
+        ++slot_i;
+    }
+
 
     std::unique_ptr<MetricsServer> metrics_server;
     if (cfg.metrics_port > 0) {
@@ -3100,6 +3585,9 @@ int main(int argc, char** argv) {
     // read-only consumers (hft_ui process); engine never blocks on the UI
     const char* ui_bridge_ns = std::getenv("HFT_UI_BRIDGE");
     hft::UiPublisher ui_publisher(ui_bridge_ns);
+    // S3/S26: additive per-tab snapshot + commands. Never touches the frozen
+    // v2/meta v1 layouts above; an old UI simply does not map it.
+    hft::UiInstancePublisherV3 ui_instance_publisher(ui_bridge_ns);
     hft::UiMetaPublisher ui_meta_publisher(ui_bridge_ns); // optional diagnostics
     hft::UiSchedulePublisher ui_schedule_publisher(ui_bridge_ns);
     Nanos last_ui_publish = 0;
@@ -3266,6 +3754,92 @@ int main(int argc, char** argv) {
                 s.ml.last_score = static_cast<float>(ml->last_score());
             }
         }
+        // S3: publish an internally consistent P&L + signal snapshot for
+        // every tab. The registry owns identity/lifecycle; the engine book
+        // owns the exact integers.
+        for (auto& eo : engines) {
+            if (eo->instance == nullptr) continue;
+            Px mark = eo->last_trade_px;
+            if (mark <= 0 && eo->keeper.open())
+                mark = eo->keeper.avg_entry();
+            hft::InstanceStats st{};
+            st.signals = eo->signals;
+            st.orders = eo->orders_sent;
+            st.fills = eo->keeper.fills();
+            st.closes = eo->closes;
+            st.realized_points = eo->keeper.realized_points();
+            st.realized_currency = eo->keeper.realized_pnl();
+            st.schedule_state = static_cast<std::int32_t>(
+                hft::schedule_state_at(cfg.schedule, nowp));
+            st.schedule_next_ns = hft::schedule_next_change_ns(
+                cfg.schedule, nowp);
+            if (mark > 0) {
+                st.floating_points = eo->keeper.unrealized_points(mark);
+                st.floating_currency = eo->keeper.unrealized_pnl(mark);
+                st.mark_px = static_cast<double>(mark) / 100000000.0;
+            }
+            eo->instance->set_stats(st);
+        }
+
+        {
+            // S26: additive per-tab snapshot. v2/meta v1 layouts untouched.
+            hft::UiInstanceBlobV3 rows{};
+            rows.ts_ns = static_cast<std::uint64_t>(nowp);
+            rows.ready = s.ready;
+            rows.entries_enabled = s.entries_enabled;
+            rows.entries_paused = entries_paused ? 1 : 0;
+            rows.provider_ready = providers_ready ? 1 : 0;
+            rows.schedule_enabled = cfg.schedule.enabled ? 1 : 0;
+            rows.max_instances = cfg.max_instances;
+            double session_ccy = 0.0;
+            double session_pts = 0.0;
+            const auto& items = instance_registry.entries();
+            const std::size_t count =
+                items.size() < hft::kUiV3MaxInstances
+                    ? items.size()
+                    : hft::kUiV3MaxInstances;
+            for (std::size_t i = 0; i < count; ++i) {
+                const hft::StrategyInstance& inst = *items[i];
+                const hft::InstancePreset& pr = inst.preset();
+                const hft::InstanceStats& st = inst.stats();
+                hft::UiInstanceV3& row = rows.instances[i];
+                std::snprintf(row.name, sizeof(row.name), "%s",
+                              pr.instance.c_str());
+                std::snprintf(row.symbol, sizeof(row.symbol), "%s",
+                              pr.symbol.c_str());
+                std::snprintf(row.strategy, sizeof(row.strategy), "%s",
+                              pr.strategy.c_str());
+                std::snprintf(row.scheduler, sizeof(row.scheduler), "%s",
+                              inst.scheduler().c_str());
+                std::snprintf(row.preset, sizeof(row.preset), "%s",
+                              inst.preset_path().c_str());
+                row.state = static_cast<std::int32_t>(inst.state());
+                row.state_since_ns = inst.state_since_ns();
+                row.paired = pr.can_rebuild_live() ? 0 : 1;
+                row.trade_venue = pr.trade_venue;
+                row.schedule_state = st.schedule_state;
+                row.schedule_next_ns = st.schedule_next_ns;
+                row.signals = st.signals;
+                row.orders = st.orders;
+                row.fills = st.fills;
+                row.closes = st.closes;
+                row.realized_points = st.realized_points;
+                row.floating_points = st.floating_points;
+                row.realized_currency = st.realized_currency;
+                row.floating_currency = st.floating_currency;
+                row.mark_px = st.mark_px;
+                session_ccy += st.pnl_currency();
+                session_pts += st.pnl_points();
+            }
+            rows.instance_count = static_cast<std::int32_t>(count);
+            rows.session_profit_currency = session_ccy;
+            rows.session_profit_points = session_pts;
+            // Estimate from the configured sizing baseline; the broker is
+            // still the account-equity source of truth.
+            rows.account_equity = cfg.account_equity + session_ccy;
+            ui_instance_publisher.publish(rows);
+        }
+
         ui_publisher.publish(s);
         // Phase UI-P0: optional diagnostics mapping for the new desktop UI.
         // Old engines simply do not create it; old UIs ignore it.
@@ -3942,12 +4516,37 @@ int main(int argc, char** argv) {
                     if (e->name == nm) return e.get();
                 return nullptr;
             };
+            const auto persist_instance = [&](SymbolEngine* e) {
+                if (e == nullptr || e->instance == nullptr ||
+                    !cfg.preset_autosave || cfg.preset_dir.empty())
+                    return;
+                const std::string path =
+                    e->instance->preset_path().empty()
+                        ? hft::instance_preset_path(cfg.preset_dir, e->name)
+                        : e->instance->preset_path();
+                e->instance->set_preset_path(path);
+                std::string save_error;
+                if (!e->instance->preset().save_file(path, &save_error))
+                    std::puts(("WARN  preset " + path +
+                               " not saved: " + save_error).c_str());
+            };
             switch (c.kind) {
                 case hft::UiCmdStrategyStart: {
                     SymbolEngine* e = find_engine(c.engine);
                     if (e != nullptr) {
+                        if (e->instance != nullptr) {
+                            const hft::Nanos sinst = hft::now_ns();
+                            if (e->instance->state() ==
+                                hft::InstanceState::Paused)
+                                e->instance->resume(sinst);
+                            else if (e->instance->state() ==
+                                     hft::InstanceState::Stopped)
+                                e->instance->start(sinst);
+                        }
                         e->stopped = false;
-                        std::printf("UI    START %s\n", e->name.c_str());
+                        e->paused = false;
+                        persist_instance(e);
+                        std::puts(("UI    START " + e->name).c_str());
                         ui_audit(hft::UiAudit_System, e->name, "START (UI)");
                     }
                     break;
@@ -3955,9 +4554,13 @@ int main(int argc, char** argv) {
                 case hft::UiCmdStrategyStop: {
                     SymbolEngine* e = find_engine(c.engine);
                     if (e != nullptr) {
+                        if (e->instance != nullptr)
+                            e->instance->stop(hft::now_ns());
                         e->stopped = true;
-                        std::printf("UI    STOP %s (open legs still managed)\n",
-                                    e->name.c_str());
+                        e->paused = false;
+                        persist_instance(e);
+                        std::puts(("UI    STOP " + e->name +
+                                   " (open legs still managed)").c_str());
                         ui_audit(hft::UiAudit_System, e->name,
                                  "STOP (UI) - exits continue");
                         cancel_algo_plans("stop");
@@ -4007,21 +4610,533 @@ int main(int argc, char** argv) {
                     cancel_algo_plans("flatten");
                     break;
                 }
-                case hft::UiCmdPauseEntries:
-                    entries_paused = true;
-                    std::printf("UI    entries PAUSED\n");
-                    ui_audit(hft::UiAudit_System, "", "entries PAUSED (UI)");
-                    cancel_algo_plans("paused");
+                case hft::UiCmdPauseEntries: {
+                    SymbolEngine* target = find_engine(c.engine);
+                    if (target == nullptr) {
+                        entries_paused = true;
+                        std::puts("UI    entries PAUSED");
+                        ui_audit(hft::UiAudit_System, "", "entries PAUSED (UI)");
+                        cancel_algo_plans("paused");
+                        break;
+                    }
+                    if (target->instance != nullptr &&
+                        target->instance->state() == hft::InstanceState::Running) {
+                        target->instance->pause(hft::now_ns());
+                    }
+                    target->stopped = true;
+                    target->paused = true;
+                    persist_instance(target);
+                    std::puts(("UI    PAUSE " + target->name).c_str());
+                    ui_audit(hft::UiAudit_System, target->name,
+                             "PAUSE (UI) - exits continue");
                     break;
-                case hft::UiCmdResumeEntries:
-                    entries_paused = false;
-                    std::printf("UI    entries RESUMED\n");
-                    ui_audit(hft::UiAudit_System, "", "entries RESUMED (UI)");
+                }
+                case hft::UiCmdResumeEntries: {
+                    SymbolEngine* target = find_engine(c.engine);
+                    if (target == nullptr) {
+                        entries_paused = false;
+                        std::puts("UI    entries RESUMED");
+                        ui_audit(hft::UiAudit_System, "", "entries RESUMED (UI)");
+                        break;
+                    }
+                    if (target->instance != nullptr) {
+                        if (target->instance->state() == hft::InstanceState::Paused)
+                            target->instance->resume(hft::now_ns());
+                        else if (target->instance->state() == hft::InstanceState::Stopped)
+                            target->instance->start(hft::now_ns());
+                    }
+                    target->stopped = false;
+                    target->paused = false;
+                    persist_instance(target);
+                    std::puts(("UI    RESUME " + target->name).c_str());
+                    ui_audit(hft::UiAudit_System, target->name,
+                             "RESUME (UI)");
                     break;
+                }
                 default: break;
             }
         });
 
+        // S26: additive per-tab commands from hft_ui_bridge_v3. A missing or
+        // stale v3 mapping is a no-op; v2 above stays the only required path.
+        ui_instance_publisher.drain_commands(
+            [&](const hft::UiInstanceCommandV3& c) {
+                if (c.kind == hft::UiInstanceCmdNoneV3) return;
+                SymbolEngine* tab = nullptr;
+                for (const auto& e : engines)
+                    if (c.instance[0] != '\0' && e->name == c.instance) {
+                        tab = e.get();
+                        break;
+                    }
+                const char* op = "CMD";
+                switch (c.kind) {
+                    case hft::UiInstanceCmdStartV3: op = "START"; break;
+                    case hft::UiInstanceCmdStopV3: op = "STOP"; break;
+                    case hft::UiInstanceCmdPauseV3: op = "PAUSE"; break;
+                    case hft::UiInstanceCmdResumeV3: op = "RESUME"; break;
+                    case hft::UiInstanceCmdSavePresetV3: op = "SAVE"; break;
+                    case hft::UiInstanceCmdLoadPresetV3: op = "LOAD"; break;
+                    case hft::UiInstanceCmdCloneV3: op = "CLONE"; break;
+                    case hft::UiInstanceCmdFlattenV3: op = "FLATTEN"; break;
+                    default: break;
+                }
+                if (tab == nullptr || tab->instance == nullptr) {
+                    std::printf("UI3   %s ignored: unknown tab '%s'\n", op,
+                                static_cast<const char*>(c.instance));
+                    return;
+                }
+                const auto save_tab = [&]() {
+                    if (!cfg.preset_autosave) return;
+                    std::string path = tab->instance->preset_path();
+                    if (path.empty()) {
+                        if (cfg.preset_dir.empty()) return;
+                        path = hft::instance_preset_path(cfg.preset_dir,
+                                                         tab->name);
+                    }
+                    tab->instance->set_preset_path(path);
+                    tab->instance->preset_mut().state =
+                        hft::instance_state_name(tab->instance->state());
+                    std::string save_error;
+                    if (!tab->instance->preset().save_file(path,
+                                                           &save_error))
+                        std::printf("WARN  [%s] preset %s not saved: %s\n",
+                                    tab->name.c_str(), path.c_str(),
+                                    save_error.c_str());
+                };
+                switch (c.kind) {
+                    case hft::UiInstanceCmdStartV3: {
+                        if (tab->instance->state() ==
+                            hft::InstanceState::Running) {
+                            std::printf("UI3   START %s: already running\n",
+                                        tab->name.c_str());
+                            break;
+                        }
+                        if (tab->instance->state() ==
+                            hft::InstanceState::Paused)
+                            tab->instance->resume(hft::now_ns());
+                        else
+                            tab->instance->start(hft::now_ns());
+                        tab->stopped = false;
+                        tab->paused = false;
+                        save_tab();
+                        std::printf("UI3   START %s\n", tab->name.c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "START (UI v3)");
+                        break;
+                    }
+                    case hft::UiInstanceCmdStopV3: {
+                        tab->instance->stop(hft::now_ns());
+                        tab->stopped = true;
+                        tab->paused = false;
+                        save_tab();
+                        std::printf(
+                            "UI3   STOP %s (open legs still managed)\n",
+                            tab->name.c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "STOP (UI v3) - exits continue");
+                        break;
+                    }
+                    case hft::UiInstanceCmdPauseV3: {
+                        if (tab->instance->state() !=
+                            hft::InstanceState::Running) {
+                            std::printf(
+                                "UI3   PAUSE refused %s: tab is %s\n",
+                                tab->name.c_str(),
+                                hft::instance_state_name(
+                                    tab->instance->state()));
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "PAUSE refused - not running");
+                            break;
+                        }
+                        tab->instance->pause(hft::now_ns());
+                        tab->stopped = true;
+                        tab->paused = true;
+                        save_tab();
+                        std::printf("UI3   PAUSE %s\n",
+                                    tab->name.c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "PAUSE (UI v3)");
+                        break;
+                    }
+                    case hft::UiInstanceCmdResumeV3: {
+                        if (tab->instance->state() ==
+                            hft::InstanceState::Paused)
+                            tab->instance->resume(hft::now_ns());
+                        else if (tab->instance->state() ==
+                                 hft::InstanceState::Stopped)
+                            tab->instance->start(hft::now_ns());
+                        tab->stopped = false;
+                        tab->paused = false;
+                        save_tab();
+                        std::printf("UI3   RESUME %s\n",
+                                    tab->name.c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "RESUME (UI v3)");
+                        break;
+                    }
+                    case hft::UiInstanceCmdSavePresetV3: {
+                        if (cfg.preset_dir.empty() &&
+                            tab->instance->preset_path().empty()) {
+                            std::printf(
+                                "UI3   SAVE refused %s: preset_dir is "
+                                "empty\n", tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "SAVE refused - no preset_dir");
+                            break;
+                        }
+                        if (tab->instance->preset_path().empty())
+                            tab->instance->set_preset_path(
+                                hft::instance_preset_path(cfg.preset_dir,
+                                                          tab->name));
+                        tab->instance->preset_mut().state =
+                            hft::instance_state_name(
+                                tab->instance->state());
+                        std::string save_error;
+                        if (!tab->instance->preset().save_file(
+                                tab->instance->preset_path(), &save_error)) {
+                            std::printf("UI3   SAVE failed %s: %s\n",
+                                        tab->name.c_str(),
+                                        save_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "SAVE preset failed");
+                            break;
+                        }
+                        std::printf("UI3   SAVE %s -> %s\n",
+                                    tab->name.c_str(),
+                                    tab->instance->preset_path().c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "SAVE preset (UI v3)");
+                        break;
+                    }
+                    case hft::UiInstanceCmdLoadPresetV3: {
+                        if (tab->instance->state() !=
+                            hft::InstanceState::Stopped) {
+                            std::printf(
+                                "UI3   LOAD refused %s: stop the tab "
+                                "first\n", tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - tab not stopped");
+                            break;
+                        }
+                        if (tab->keeper.open() ||
+                            !tab->open_pos.empty() ||
+                            !tab->closing_tickets.empty() ||
+                            tab->keeper.busy(hft::now_ns()) ||
+                            tab->keeper.fills() != 0 ||
+                            tab->closes != 0 ||
+                            tab->keeper.realized_pnl() != 0.0 ||
+                            tab->keeper.realized_points() != 0.0) {
+                            std::printf(
+                                "UI3   LOAD refused %s: position or "
+                                "trade history would be reset - clone "
+                                "the tab instead\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - position/history");
+                            break;
+                        }
+                        bool shared_engine = false;
+                        for (const auto& other : engines)
+                            if (other.get() != tab &&
+                                other->pair_partner == tab)
+                                shared_engine = true;
+                        if (shared_engine || tab->pair_partner != nullptr ||
+                            tab->hidden_mode || tab->multi_leg) {
+                            std::printf(
+                                "UI3   LOAD refused %s: pair/hidden "
+                                "engine state is shared\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - shared pair state");
+                            break;
+                        }
+                        if (std::find(ml_engines.begin(), ml_engines.end(),
+                                      tab) != ml_engines.end()) {
+                            std::printf(
+                                "UI3   LOAD refused %s: online-learning "
+                                "tab, restart required\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - online learning");
+                            break;
+                        }
+                        std::string fname =
+                            c.arg[0] != '\0'
+                                ? std::string(c.arg)
+                                : hft::instance_preset_filename(tab->name);
+                        if (fname.find('/') != std::string::npos ||
+                            fname.find('\\') != std::string::npos ||
+                            fname.find("..") != std::string::npos) {
+                            std::printf(
+                                "UI3   LOAD refused %s: invalid preset "
+                                "filename '%s'\n",
+                                tab->name.c_str(), fname.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - invalid filename");
+                            break;
+                        }
+                        const std::string load_path =
+                            cfg.preset_dir.empty()
+                                ? fname
+                                : (std::filesystem::path(cfg.preset_dir) /
+                                   fname)
+                                      .string();
+                        hft::InstancePreset loaded;
+                        std::string load_error;
+                        if (!loaded.load_file(load_path, &load_error) ||
+                            !loaded.validate(&load_error)) {
+                            std::printf(
+                                "UI3   LOAD failed %s: %s\n",
+                                tab->name.c_str(), load_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD failed - invalid preset");
+                            break;
+                        }
+                        if (loaded.instance != tab->name) {
+                            std::printf(
+                                "UI3   LOAD refused %s: preset names "
+                                "tab '%s'\n",
+                                tab->name.c_str(),
+                                loaded.instance.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - preset name");
+                            break;
+                        }
+                        if (loaded.symbol != tab->symbol) {
+                            std::printf(
+                                "UI3   LOAD refused %s: preset symbol "
+                                "%s differs\n",
+                                tab->name.c_str(),
+                                loaded.symbol.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - preset symbol");
+                            break;
+                        }
+                        if (!loaded.can_rebuild_live()) {
+                            std::printf(
+                                "UI3   LOAD refused %s: pair strategy "
+                                "cannot be rebuilt live\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - pair strategy");
+                            break;
+                        }
+                        if (loaded.strategy != tab->stg_type) {
+                            std::printf(
+                                "UI3   LOAD refused %s: preset strategy "
+                                "'%s' differs from tab '%s'\n",
+                                tab->name.c_str(),
+                                loaded.strategy.c_str(),
+                                tab->stg_type.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - strategy differs");
+                            break;
+                        }
+                        std::string build_error;
+                        auto rebuilt = build_preset_engine(
+                            loaded, limits, cfg, provider_registry,
+                            symbol_names, tab->slot, &build_error);
+                        if (rebuilt == nullptr) {
+                            std::printf(
+                                "UI3   LOAD failed %s: %s\n",
+                                tab->name.c_str(),
+                                build_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD failed - strategy build");
+                            break;
+                        }
+                        hft::StrategyInstance* identity = tab->instance;
+                        IStrategy* old_strat = tab->strat.get();
+                        scheduler.remove(old_strat);
+                        engine_by_strat.erase(old_strat);
+                        SymbolEngine* fresh = nullptr;
+                        for (auto& pe : engines)
+                            if (pe.get() == tab) {
+                                pe = std::move(rebuilt);
+                                fresh = pe.get();
+                                break;
+                            }
+                        if (fresh == nullptr) {
+                            scheduler.add(tab->symbol, old_strat, 0);
+                            engine_by_strat[old_strat] = tab;
+                            std::printf(
+                                "WARN  [%s] preset swap failed\n",
+                                tab->name.c_str());
+                            break;
+                        }
+                        fresh->stopped = true;
+                        fresh->paused = false;
+                        fresh->instance = identity;
+                        identity->preset_mut() = loaded;
+                        identity->preset_mut().state = "stopped";
+                        identity->set_preset_path(load_path);
+                        scheduler.add(fresh->symbol,
+                                      fresh->strat.get(), 0);
+                        engine_by_strat[fresh->strat.get()] = fresh;
+                        metrics_snap.sym_active[fresh->slot].store(
+                            1, std::memory_order_relaxed);
+                        std::printf(
+                            "UI3   LOAD %s <- %s (%s, stopped)\n",
+                            fresh->name.c_str(), load_path.c_str(),
+                            fresh->stg_type.c_str());
+                        ui_audit(hft::UiAudit_System, fresh->name,
+                                 "LOAD preset (UI v3)");
+                        break;
+                    }
+                    case hft::UiInstanceCmdCloneV3: {
+                        const std::string new_name = c.arg;
+                        if (new_name.empty()) {
+                            std::printf(
+                                "UI3   CLONE refused %s: target name "
+                                "is empty\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - empty name");
+                            break;
+                        }
+                        if (!hft::instance_name_valid(new_name)) {
+                            std::printf(
+                                "UI3   CLONE refused %s: invalid target "
+                                "'%s'\n",
+                                tab->name.c_str(), new_name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - invalid name");
+                            break;
+                        }
+                        if (instance_registry.find(new_name) != nullptr) {
+                            std::printf(
+                                "UI3   CLONE refused %s: tab '%s' "
+                                "already exists\n",
+                                tab->name.c_str(), new_name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - duplicate name");
+                            break;
+                        }
+                        if (cfg.preset_dir.empty()) {
+                            std::printf(
+                                "UI3   CLONE refused %s: preset_dir is "
+                                "empty\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - no preset_dir");
+                            break;
+                        }
+                        if (instance_registry.size() >=
+                                static_cast<std::size_t>(
+                                    cfg.max_instances) ||
+                            slot_i >= hft::kMaxMetricSymbols) {
+                            std::printf(
+                                "UI3   CLONE refused %s: instance/slot "
+                                "cap reached\n",
+                                tab->name.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - cap reached");
+                            break;
+                        }
+                        hft::InstancePreset copied =
+                            tab->instance->preset();
+                        copied.instance = new_name;
+                        copied.state = "stopped";
+                        copied.scheduler = "global";
+                        const auto slash = new_name.find('/');
+                        if (slash != std::string::npos &&
+                            slash + 1 < new_name.size())
+                            copied.group = new_name.substr(slash + 1);
+                        std::string clone_error;
+                        if (!copied.validate(&clone_error) ||
+                            !copied.can_rebuild_live()) {
+                            std::printf(
+                                "UI3   CLONE refused %s->%s: %s\n",
+                                tab->name.c_str(),
+                                new_name.c_str(),
+                                clone_error.empty()
+                                    ? "pair strategy"
+                                    : clone_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE refused - invalid preset");
+                            break;
+                        }
+                        auto extra = build_preset_engine(
+                            copied, limits, cfg, provider_registry,
+                            symbol_names, slot_i, &clone_error);
+                        if (extra == nullptr || !extra->strat) {
+                            std::printf(
+                                "UI3   CLONE failed %s->%s: %s\n",
+                                tab->name.c_str(), new_name.c_str(),
+                                clone_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE failed - build");
+                            break;
+                        }
+                        hft::StrategyInstance* created =
+                            instance_registry.add(copied, hft::now_ns(),
+                                                  &clone_error);
+                        if (created == nullptr) {
+                            std::printf(
+                                "UI3   CLONE failed %s->%s: %s\n",
+                                tab->name.c_str(), new_name.c_str(),
+                                clone_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE failed - registry");
+                            break;
+                        }
+                        const std::string clone_path =
+                            hft::instance_preset_path(cfg.preset_dir,
+                                                      new_name);
+                        if (!copied.save_file(clone_path, &clone_error)) {
+                            instance_registry.remove(new_name);
+                            std::printf(
+                                "UI3   CLONE failed %s->%s: %s\n",
+                                tab->name.c_str(), new_name.c_str(),
+                                clone_error.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "CLONE failed - preset save");
+                            break;
+                        }
+                        extra->stopped = true;
+                        extra->paused = false;
+                        extra->instance = created;
+                        created->set_preset_path(clone_path);
+                        scheduler.add(extra->symbol,
+                                      extra->strat.get(), 0);
+                        engine_by_strat[extra->strat.get()] =
+                            extra.get();
+                        metrics_snap.sym_active[extra->slot].store(
+                            1, std::memory_order_relaxed);
+                        std::printf(
+                            "UI3   CLONE %s -> %s (stopped)\n",
+                            tab->name.c_str(), new_name.c_str());
+                        ui_audit(hft::UiAudit_System, new_name,
+                                 "CLONE (UI v3) - stopped");
+                        engines.push_back(std::move(extra));
+                        ++slot_i;
+                        break;
+                    }
+                    case hft::UiInstanceCmdFlattenV3: {
+                        const bool pair_scope =
+                            tab->stg_type == "twoleg" ||
+                            tab->hidden_mode || tab->multi_leg;
+                        for (const auto& e : engines) {
+                            if (e->open_pos.empty()) continue;
+                            const bool selected =
+                                e.get() == tab ||
+                                (pair_scope && e->symbol == tab->symbol);
+                            if (!selected) continue;
+                            close_all_positions(
+                                e.get(), e.get() == tab
+                                             ? "flatten tab (UI v3)"
+                                             : "flatten pair (UI v3)");
+                        }
+                        cancel_algo_plans("flatten");
+                        std::printf("UI3   FLATTEN %s\n",
+                                    tab->name.c_str());
+                        ui_audit(hft::UiAudit_System, tab->name,
+                                 "FLATTEN (UI v3)");
+                        break;
+                    }
+                    default: break;
+                }
+            });
         // S5: drive the external-provider execution probe. It runs even when
         // no market tick arrives, because the EA reports are the clock here.
         if (probe_venue != nullptr) {
@@ -5676,6 +6791,12 @@ int main(int argc, char** argv) {
             eng->strat->on_tick(tick);
 
             if (auto sig = eng->strat->poll_signal()) {
+                // S3: a stopped or paused tab is not entitled to a signal.
+                // The strategy still sees ticks above so open legs can exit.
+                if (eng->instance != nullptr &&
+                    eng->instance->state() != hft::InstanceState::Running) {
+                    continue;
+                }
                 ++eng->signals; // count even when a gate below blocks it
                 const double sig_edge_pts =
                     sig->edge_points > 0.0 ? sig->edge_points
@@ -5733,6 +6854,10 @@ int main(int argc, char** argv) {
                 if (!entries_enabled) continue;
                 if (entries_paused) continue;          // UI pause/resume control
                 if (eng->stopped) continue;            // UI per-engine start/stop
+                if (eng->paused) continue;             // S3 operator hold
+                if (eng->instance != nullptr &&
+                    eng->instance->state() != hft::InstanceState::Running)
+                    continue;                          // S3 tab lifecycle
                 // S12: configured S11 fill is not offered by this terminal's
                 // symbol -> no new entries; exits still run with Auto fill.
                 if (eng->spec_fill_blocked) continue;
@@ -6351,6 +7476,21 @@ int main(int argc, char** argv) {
     stop.store(true, std::memory_order_relaxed);
     feed.join();
     hft::save_venue_stats(cfg.venue_stats_path, venue_stats);
+
+    // S3: persist the final lifecycle state of every tab.
+    if (cfg.preset_autosave && !cfg.preset_dir.empty()) {
+        for (const auto& eost : engines) {
+            if (eost->instance == nullptr) continue;
+            const std::string path =
+                eost->instance->preset_path().empty()
+                    ? hft::instance_preset_path(cfg.preset_dir, eost->name)
+                    : eost->instance->preset_path();
+            std::string save_error;
+            if (!eost->instance->preset().save_file(path, &save_error))
+                std::puts(("WARN  preset " + path +
+                           " not saved at shutdown: " + save_error).c_str());
+        }
+    }
 
     std::printf("\n--- session stats ---\n");
     std::printf("ticks    : pushed=%llu dropped=%llu popped=%llu\n",

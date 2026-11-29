@@ -101,6 +101,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 
     CMakeLists.txt                 targets: hft_core, hft_mvp, hft_ui,
                                    hft_tests, hft_tests_provider,
+                                   hft_tests_strategy_instance,
                                    hft_tests_roadmap
     include/hft/
       types.hpp                    fixed-point Px (1e-8) / Lots (1e-2) + parse
@@ -110,6 +111,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       ctrader_session.hpp          cTrader Open API (TLS, protobuf)
       ea_executor.hpp              MT5 EA bridge: orders, reports, AUDIT/POS
       provider_registry.hpp        S2 provider roles, handles, quote state
+      strategy_instance.hpp        S3 strategy tab lifecycle + .preset JSON
       execution.hpp                IOrderVenue + audit virtuals
       recovery.hpp                 OrderReaper, PositionJournal, reconcile plan
       strategy.hpp                 momentum, meanrev, signals, macro/gap
@@ -131,6 +133,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     config/                        run configs + risk_limits.json
     tests/test_core.cpp            core suite (39)
     tests/test_provider_registry.cpp  S2 registry/Start gate suite
+    tests/test_strategy_instance.cpp   S3 tab/preset/clone suite
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
@@ -240,6 +243,30 @@ optional `EA_AUTH_TOKEN`).
   (FAST may be absent in a pure TwoLeg process). `--check-config` prints the
   full roster and the normal run logs `START providers waiting: ...` then
   `START providers ready: N live provider(s) quoted`.
+- Strategy instances (S3): each engine is a named tab (`EURUSD/A`, `EURUSD/B`,
+  ...) with an explicit lifecycle `running`, `paused` or `stopped`, its own
+  realized/floating P&L in points and account currency, signal/order/fill/close
+  counters, and a link to the process-wide UTC scheduler (`"scheduler":"global"`).
+  Stopped and paused tabs keep managing open legs and exits but cannot create a
+  new entry; stop, pause and resume are per-tab UI commands. Tabs persist as flat
+  JSON `.preset` files under `preset_dir` (`preset_autoload`/`preset_autosave`).
+  A base tab's endpoints and engine list stay config-owned; its preset restores
+  lifecycle state across restarts. A preset whose `instance` is not in the config
+  roster is instantiated as an extra **stopped** tab for any self-contained
+  strategy (momentum, meanrev, leadlag, rangefade, microrev, vwaprev, imbalance,
+  ml_alpha). Pair strategies (`twoleg`/`hidden`/`multileg`) reject tab cloning
+  because their pair book and sibling handshake are process-owned. Preset files
+  never contain credentials: credential-like keys are rejected, writes are
+  temp-file + readback + rename, and every field is range-checked. `--check-config`
+  prints the instance directory and one `preset : ...` line per discovered
+  preset file.
+  Runtime tab commands are published through the additive `hft_ui_bridge_v3`
+  mapping (v2 and meta v1 layouts stay frozen): per-tab start/stop/pause/resume,
+  save/load preset, clone, and targeted flatten. Load is accepted only for a
+  stopped, flat tab with no in-flight order and no fill/close/P&L history; clone
+  always creates a new stopped tab, so a reconfiguration can never silently
+  reset an existing book.
+  Demo: `preset_dir: "state/presets"`, `max_instances: 8` (1..32, base + clones).
 - Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
   reference venue ids in addition to the primary `fast_venue_id`;
   `signal_venues` adds reference-only SIGNAL providers that refresh the same

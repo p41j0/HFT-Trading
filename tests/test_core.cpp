@@ -1319,6 +1319,24 @@ int main() {
             CHECK(order2[1] == "USDJPY");
             CHECK(order2[2] == "EURUSD");
         }
+
+        // remove: exact pointer only, routing map and order stay consistent.
+        CHECK(!sched.remove(nullptr));
+        CHECK(sched.remove(&s3));
+        CHECK(!sched.remove(&s3));
+        CHECK(sched.size() == 2);
+        std::strncpy(t.symbol, "USDJPY", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == nullptr);
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == &s1);
+
+        // the same symbol can own several tabs; removing one keeps the others
+        MomentumArbitrageStrategy s4(1, 2, "EURUSD", 1000, 25, 20, 1);
+        sched.add("EURUSD", &s4, 0);
+        CHECK(sched.remove(&s1));
+        std::strncpy(t.symbol, "EURUSD", sizeof(t.symbol) - 1);
+        CHECK(sched.route(t) == &s4);
+        CHECK(sched.size() == 2);
     }
 
     // 18. split_list config parsing (multi-symbol CSV).

@@ -92,7 +92,9 @@ add_library(hft_core
     src/compliance/anchor.cpp
     src/config/config.cpp
     src/config/provider_registry.cpp
+    src/config/strategy_instance.cpp
     src/ui/ui_bridge.cpp
+    src/ui/ui_bridge_v3.cpp
     src/ui/ui_meta.cpp
     src/ui/ui_schedule.cpp
     src/execution/recovery.cpp
@@ -161,6 +163,11 @@ add_test(NAME core COMMAND hft_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 add_executable(hft_tests_provider tests/test_provider_registry.cpp)
 target_link_libraries(hft_tests_provider PRIVATE hft_core)
 add_test(NAME provider_registry COMMAND hft_tests_provider
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(hft_tests_strategy_instance tests/test_strategy_instance.cpp)
+target_link_libraries(hft_tests_strategy_instance PRIVATE hft_core)
+add_test(NAME strategy_instance COMMAND hft_tests_strategy_instance
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(hft_tests_roadmap tests/test_roadmap.cpp)

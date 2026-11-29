@@ -36,8 +36,9 @@ cmake --build build_release --config Release
 
 Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
 `hft_tests.exe` (39 suite inti), `hft_tests_provider.exe` (suite S2 Provider
-Registry), `hft_tests_roadmap.exe` (suite recovery/compliance/risk/strategi
-baru), `hft_backtest.exe`, `hft_compliance.exe`, `hft_read_tfx.exe` (arsip .tfx
+Registry), `hft_tests_strategy_instance.exe` (suite S3 tab/preset/clone),
+`hft_tests_roadmap.exe` (suite recovery/compliance/risk/strategi baru),
+`hft_backtest.exe`, `hft_compliance.exe`, `hft_read_tfx.exe` (arsip .tfx
 → CSV), `hft_bench.exe`.
 
 ONNX opsional: `cmake -S . -B build_release -DHFT_ENABLE_ONNX=ON -Donnxruntime_ROOT=<dir>`.
@@ -45,6 +46,7 @@ ONNX opsional: `cmake -S . -B build_release -DHFT_ENABLE_ONNX=ON -Donnxruntime_R
 ```bat
 build_release\Release\hft_tests.exe          rem jalankan dari REPO ROOT
 build_release\Release\hft_tests_provider.exe rem S2 registry + Start gate
+build_release\Release\hft_tests_strategy_instance.exe rem S3 tab/preset/clone
 build_release\Release\hft_tests_roadmap.exe  rem (models/ relatif CWD)
 ```
 
@@ -353,6 +355,95 @@ Verifikasi S2 saat ini offline: build Release, suite
 replay dua provider, dan replay dengan satu feed provider dihilangkan (tidak
 ada `OPEN`). Acceptance dengan feed/MT5/broker hidup menunggu market buka dan
 belum diklaim.
+
+Strategy Instance / tab runtime (S3): satu proses sekarang memiliki N tab
+independen. Setiap tab adalah `SymbolEngine` dengan nama stabil
+`<SYMBOL>/<GROUP>` (`EURUSD/A`, `EURUSD/B`, ...), state eksplisit, dan buku P&L
+sendiri. State:
+
+- `running`: entry baru boleh, exit/recovery tetap jalan.
+- `paused`: operator hold. Exit posisi terbuka tetap dikelola, tetapi signal
+  baru dibuang dan tidak dihitung.
+- `stopped`: tab berhenti mencari entry. Exit posisi terbuka tetap dikelola;
+  flatten adalah aksi terpisah agar stop tidak pernah meninggalkan pair
+  setengah tertutup.
+
+Transisi hanya lewat aksi yang jelas: `start` dari `stopped`, `pause` dari
+`running`, `resume` dari `paused`, `stop` dari `running|paused`. `start` pada
+tab paused ditolak (gunakan resume), sehingga status tidak pernah melompat
+implisit. Command UI `START/STOP` sekarang menulis state tab; `PAUSE/RESUME`
+dengan nama engine menargetkan tab itu, sedangkan `PAUSE/RESUME` kosong tetap
+menjadi gate global lama (probe/recovery/exit tidak terpengaruh).
+
+Tiap tab memiliki counter `signals`, `orders`, `fills`, `closes`, P&L
+`realized_points`, `floating_points`, `realized_currency`, `floating_currency`,
+mark price, dan link scheduler `"global"` beserta state jadwal UTC. P&L tetap
+memakai integer exact `PositionKeeper` (bukan float akuntansi baru); snapshot
+tab hanya menyalin hasilnya secara konsisten untuk observability.
+
+Preset flat JSON, tanpa kredensial:
+
+```json
+"preset_dir": "state/presets",
+"preset_autoload": true,
+"preset_autosave": true,
+"max_instances": 8
+```
+
+`max_instances` 1..32 dan menghitung base tab dari config + clone. Setiap file
+`state/presets/EURUSD_A.preset` memuat `schema`, `instance`, `strategy`, `symbol`,
+`group`, `scheduler`, `state`, venue fast/slow/legb/trade, daftar referensi,
+`point_px`, gap/spread/lot, exit, TP/SL pair, window/confirm/band, dan
+`model_path` (ml_alpha). Nama file wajib cocok dengan `instance`; file yang
+tidak cocok, simbol yang tidak ada di `symbols`, duplikat instance, file > 64
+KiB, field asing, atau key mirip kredensial (`password`, `secret`, `token`,
+`api_key`, ...) diabaikan dengan `WARN`, bukan dieksekusi. Tidak ada nilai
+kredensial yang pernah dicetak.
+
+Dua jenis pemuatan:
+
+- Base tab sudah ada di roster config. File preset dengan `instance` yang sama
+  hanya memulihkan lifecycle (`running|paused|stopped`); endpoint dan engine
+  list tetap milik config. Ini yang membuat tab yang di-Stop tetap Stop setelah
+  restart, tanpa mengubah config repo.
+- Nama `instance` yang tidak ada di roster config dimuat sebagai tab
+  tambahan. Seluruh parameter preset dipakai, tetapi tab **selalu mulai
+  stopped**; operator menekan Start. Pair strategy (`twoleg`, `hidden`,
+  `multileg`) tidak dapat di-clone sebagai tab karena pair book dan handshake
+  sibling dimiliki proses/engine pasangan; file semacam itu menghasilkan WARN.
+
+Save/load memakai validate-fail-closed: tulis ke `<file>.tmp`, baca ulang dan
+bandingkan, lalu rename. Preset yang invalid tidak pernah menimpa file terakhir
+yang valid. `--check-config` mencetak `instance : dir=... autoload=... max=...
+found=N` dan satu baris `preset : NAME STRATEGY SYMBOL vID state=...` untuk tiap
+file yang ditemukan,
+tanpa membuka socket. Saat runtime, base tab menulis preset saat Start/Stop/
+Pause/Resume dan saat shutdown; tab clone juga ditulis ulang saat shutdown agar
+state terbarunya tidak hilang.
+
+Runtime, `hft_ui_bridge_v3` (mapping terpisah; `hft_ui_bridge_v2` dan
+`hft_ui_meta_v1` tetap frozen) membawa 32 baris tab dan ring 256 command:
+Start/Stop/Pause/Resume, Save preset, Load preset, Clone, dan Flatten per tab.
+Transisi state sama persis dengan aturan di atas. `Save` menulis ke path kanonik
+`<preset_dir>/<nama>.preset`; `Load` hanya menerima nama file (tanpa path),
+preset harus bernama tab, simbol, dan strategy yang sama, dan tab harus
+**stopped, flat, tanpa order in-flight, serta tanpa riwayat fill/close/P&L**.
+Pair/hidden engine dan tab online-learning (`ml_alpha`) menolak Load. Bila lolos,
+strategy dibangun ulang di slot yang sama dan scheduler dipindahkan ke strategy
+baru; bila tidak, command ditolak dengan pesan + audit dan tab tidak berubah.
+Untuk mengubah parameter tab yang sudah punya riwayat, gunakan `Clone` (tab baru
+selalu **stopped**). Blob v3 juga membawa equity/session profit; `account_equity`
+adalah estimasi `cfg.account_equity + session P&L`, broker tetap sumber kebenaran.
+
+Verifikasi S3 saat ini offline: suite `hft_tests_strategy_instance.exe` (termasuk
+roundtrip publisher/controls/reader v3, truncation string, dan absence mapping),
+replay tab base stopped/running, dan uji bridge proses kedua: Pause
+dipublikasikan sebagai state `paused`, Clone `EURUSD/C` selalu lahir **stopped**,
+Load preset kanonik pada tab stopped/flat berhasil, sedangkan Load ditolak saat
+tab running. Penolakan file kredensial/oversize/nama salah/simbol asing, penolakan
+clone pair, dan cap `max_instances` juga dicek. Tombol Save/Load/Clone interaktif
+serta kartu status per-tab di `hft_ui` menyusul pada tahap S26; acceptance
+feed/MT5/broker hidup belum diklaim dan menunggu market buka.
 
 Multi provider / OneLegMulti (S16, single-leg): `fast_venues` menerima CSV id
 venue FAST referensi tambahan (venue utama `fast_venue_id` selalu ikut);

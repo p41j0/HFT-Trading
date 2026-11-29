@@ -137,6 +137,10 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.fast_venues       = get_str(s, "fast_venues", cfg.fast_venues);
     cfg.signal_venues     = get_str(s, "signal_venues", cfg.signal_venues);
     cfg.providers         = get_str(s, "providers", cfg.providers);
+    cfg.preset_dir        = get_str(s, "preset_dir", cfg.preset_dir);
+    cfg.preset_autoload   = get_bool(s, "preset_autoload", cfg.preset_autoload);
+    cfg.preset_autosave   = get_bool(s, "preset_autosave", cfg.preset_autosave);
+    cfg.max_instances     = get_int(s, "max_instances", cfg.max_instances);
     cfg.dpdk_port         = get_int(s, "dpdk_port", cfg.dpdk_port);
     cfg.dpdk_eal_args     = get_str(s, "dpdk_eal_args", cfg.dpdk_eal_args);
     cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);

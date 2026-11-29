@@ -31,6 +31,25 @@ public:
                          });
     }
 
+    // Remove one registration of strat (live tab rebuild). Returns false when
+    // the pointer was never registered; remaining engines keep their order.
+    bool remove(IStrategy* strat) {
+        if (strat == nullptr) return false;
+        for (auto it = engines_.begin(); it != engines_.end(); ++it) {
+            if (it->strat != strat) continue;
+            const auto range = by_symbol_.equal_range(it->symbol);
+            for (auto m = range.first; m != range.second; ++m) {
+                if (m->second == strat) {
+                    by_symbol_.erase(m);
+                    break;
+                }
+            }
+            engines_.erase(it);
+            return true;
+        }
+        return false;
+    }
+
     // Route a tick to the FIRST engine owning its symbol (nullptr if none).
     IStrategy* route(const TickData& tick) const {
         const auto it = by_symbol_.find(tick.symbol);

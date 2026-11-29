@@ -34,6 +34,14 @@ struct AppConfig {
     // "provider.<venue>.name|connector|symbol_map|exec_policy|symbols".
     // Credentials and passwords never belong in this section.
     std::string   providers;
+    // S3: strategy instance / tab runtime. One engine tab == one .preset file
+    // under preset_dir. Files are portable flat JSON and never contain
+    // credentials. Base tabs keep their config endpoints; presets carry their
+    // lifecycle state and any cloned tab's full parameters.
+    std::string   preset_dir = "state/presets";
+    bool          preset_autoload = true;
+    bool          preset_autosave = true;
+    int           max_instances   = 8; // includes config-built base tabs
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
     std::string   dpdk_eal_args;           // overrides HFT_DPDK_EAL_ARGS
 
