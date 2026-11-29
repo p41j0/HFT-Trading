@@ -136,6 +136,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.fast_udp_group    = get_str(s, "fast_udp_group", cfg.fast_udp_group);
     cfg.fast_venues       = get_str(s, "fast_venues", cfg.fast_venues);
     cfg.signal_venues     = get_str(s, "signal_venues", cfg.signal_venues);
+    cfg.providers         = get_str(s, "providers", cfg.providers);
     cfg.dpdk_port         = get_int(s, "dpdk_port", cfg.dpdk_port);
     cfg.dpdk_eal_args     = get_str(s, "dpdk_eal_args", cfg.dpdk_eal_args);
     cfg.slow_venue_id     = get_u32(s, "slow_venue_id", cfg.slow_venue_id);

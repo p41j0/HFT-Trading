@@ -116,6 +116,13 @@ void handle_scrape(int client, const MetricsSnap& snap,
           static_cast<double>(snap.stale_gated.load(std::memory_order_relaxed)));
     gauge("hft_unmatched_total", "fills without a registered order",
           static_cast<double>(snap.unmatched.load(std::memory_order_relaxed)));
+    // S2 Provider Registry / Start gate.
+    gauge("hft_provider_total", "registered market-data/execution providers",
+          static_cast<double>(snap.provider_total.load(std::memory_order_relaxed)));
+    gauge("hft_provider_quoted", "live providers with every served symbol quoted",
+          static_cast<double>(snap.provider_quoted.load(std::memory_order_relaxed)));
+    gauge("hft_provider_ready", "1 when every live provider has quoted (Start open)",
+          static_cast<double>(snap.provider_ready.load(std::memory_order_relaxed)));
 
     // Risk analytics / execution quality (#14)
     {

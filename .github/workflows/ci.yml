@@ -13,7 +13,7 @@ jobs:
         run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --config Release
-      - name: Tests (core + recovery)
+      - name: Tests (core + provider + recovery)
         run: ctest --test-dir build -C Release --output-on-failure
 
   linux-gcc:
@@ -24,7 +24,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build -j
-      - name: Tests (core + recovery)
+      - name: Tests (core + provider + recovery)
         run: ctest --test-dir build --output-on-failure
       - name: Microbenchmarks
         run: ./build/hft_bench 100000 | tee bench.txt

@@ -35,14 +35,16 @@ cmake --build build_release --config Release
 ```
 
 Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
-`hft_tests.exe` (39 suite inti), `hft_tests_roadmap.exe` (suite recovery/
-compliance/risk/strategi baru), `hft_backtest.exe`, `hft_compliance.exe`,
-`hft_read_tfx.exe` (arsip .tfx → CSV), `hft_bench.exe`.
+`hft_tests.exe` (39 suite inti), `hft_tests_provider.exe` (suite S2 Provider
+Registry), `hft_tests_roadmap.exe` (suite recovery/compliance/risk/strategi
+baru), `hft_backtest.exe`, `hft_compliance.exe`, `hft_read_tfx.exe` (arsip .tfx
+→ CSV), `hft_bench.exe`.
 
 ONNX opsional: `cmake -S . -B build_release -DHFT_ENABLE_ONNX=ON -Donnxruntime_ROOT=<dir>`.
 
 ```bat
 build_release\Release\hft_tests.exe          rem jalankan dari REPO ROOT
+build_release\Release\hft_tests_provider.exe rem S2 registry + Start gate
 build_release\Release\hft_tests_roadmap.exe  rem (models/ relatif CWD)
 ```
 
@@ -50,7 +52,7 @@ Opsional (Linux):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-ctest --test-dir build --output-on-failure          # core + roadmap
+ctest --test-dir build --output-on-failure          # core + provider + roadmap
 cmake -S . -B build_san -DHFT_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
 cmake -S . -B build_fuzz -DCMAKE_CXX_COMPILER=clang++ -DHFT_ENABLE_FUZZ=ON
 cmake --build build_fuzz --target hft_fuzz_fix
@@ -290,6 +292,68 @@ kaki sebagai satu unit, jadi SL/TP salah satu kaki bisa meninggalkan kaki lain
 telanjang. TP/SL internal engine tetap menjadi jalur cepat; bracket broker
 adalah pengaman bila engine berhenti atau macet.
 
+Provider Registry (S2, Start fail-closed): engine tidak lagi menyimpan peran
+provider sebagai id venue global. Setiap venue aktif menjadi handle `Provider`
+stabil dengan `ProviderSpec{role, venue_id, connector_type, symbol_map,
+exec_policy}` dan state quote per simbol. Role: `FAST` (acuan momentum/lead-lag),
+`SIGNAL` (acuan referensi tambahan), `SLOW` (venue eksekusi), dan `BACKTEST`
+(metadata replay; tidak pernah ikut gate Start). Roster boleh dideklarasikan
+eksplisit lewat CSV `providers`:
+
+```json
+"providers": "FAST:1,SIGNAL:4,SLOW:2,BACKTEST:9",
+"provider.1.name": "LMAX-cFIX",
+"provider.1.connector": "cfix",
+"provider.1.symbol_map": "XAUUSD=XAUUSDs",
+"provider.1.exec_policy": "reference",
+"provider.1.symbols": "XAUUSDs",
+"provider.4.name": "SignalFeed",
+"provider.4.connector": "tcp",
+"provider.4.exec_policy": "reference",
+"provider.4.symbols": "*",
+"provider.2.name": "QuoDemo",
+"provider.2.connector": "mt5-ea",
+"provider.2.exec_policy": "ea",
+"provider.9.name": "ReplaySweep"
+```
+
+`providers` kosong = role diturunkan dari key legacy: `fast_venue_id`,
+`fast_venues`, `signal_venues`, `slow_venue_id`, `legb_venue_id` (hanya mode
+`twoleg`), `<SYM>.engine_venues`, `multileg_venues`, dan `hidden_*_venue`.
+Daftar eksplisit tidak boleh bertentangan dengan role aktif; FAST/SIGNAL wajib
+punya feed; SLOW wajib punya route eksekusi EA (kecuali order venue non-EA yang
+dikirim dari sesi order pusat). `provider.<id>.symbols` default semua simbol
+`symbols`; wildcard `*` harus berdiri sendiri. Metadata ini tidak pernah memuat
+password atau kredensial.
+
+Start adalah gerbang entry baru, bukan gerbang recovery/exit: `SYSTEM ready`
+boleh tercapai dan AUDIT/flatten darurat tetap berjalan, tetapi entry baru
+menunggu sampai **setiap provider live sudah quote untuk setiap simbol yang
+dilayani**. BACKTEST diabaikan. Saat menunggu log mencetak baris berikut tiap
+5 detik, lalu satu baris saat siap:
+
+```
+START providers waiting: SLOW:2(QuoDemo / XAUUSDs)
+START providers ready: 3 live provider(s) quoted
+SYSTEM  entries ENABLED
+```
+
+Batas role: FAST maksimum 5, SIGNAL maksimum 1, SLOW maksimum 8 (S14
+MultiLeg), BACKTEST maksimum 16, total 32, dan minimal 1 SLOW. Proses TwoLeg
+murni boleh tanpa FAST; proses satu-leg boleh tanpa SIGNAL. `providers`
+malformed, role bentrok, venue tanpa feed/route, simbol asing, atau wildcard
+campuran adalah fatal saat start (exit 2). `--check-config` mencetak
+`provider reg: ...` lalu satu baris `provider   : ROLE vID name connector=...
+policy=... map=... symbols=...` per handle, sehingga roster dapat diverifikasi
+tanpa membuka socket. Status runtime diekspos sebagai `hft_provider_total`,
+`hft_provider_quoted`, dan `hft_provider_ready`.
+
+Verifikasi S2 saat ini offline: build Release, suite
+`hft_tests_provider.exe`, matriks `--check-config` seluruh config contoh,
+replay dua provider, dan replay dengan satu feed provider dihilangkan (tidak
+ada `OPEN`). Acceptance dengan feed/MT5/broker hidup menunggu market buka dan
+belum diklaim.
+
 Multi provider / OneLegMulti (S16, single-leg): `fast_venues` menerima CSV id
 venue FAST referensi tambahan (venue utama `fast_venue_id` selalu ikut);
 `signal_venues` menerima CSV id provider SIGNAL yang hanya menyegarkan acuan
@@ -298,8 +362,9 @@ harga/gap dan **tidak pernah** menjadi venue eksekusi. Eksekusi tetap di
 satu provider referensi segar. Venue `4,5,...` dipetakan ke `extra_feed_ports`
 (feed referensi tetap dibuka walau tidak ada `extra_ea_ports` pada slot itu);
 venue `slow_venue_id`/legB ditolak sebagai referensi, dan kedua kunci ini ditolak
-di mode `twoleg`. `--check-config` mencetak `providers: fast=... signal=...
-exec=...`.
+di mode `twoleg`. `fast_venues` memperluas role FAST; `signal_venues` adalah
+role SIGNAL terpisah dan tidak lagi ikut masuk ke daftar FAST. `--check-config`
+mencetak `references: fast=... signal=... exec=...`.
 
 MultiLegSpread (S14, N broker): `<SYM>.multileg_venues` berisi >= 3 venue id;
 `<SYM>.engines` harus berisi satu `twoleg` per venue dan

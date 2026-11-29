@@ -30,6 +30,11 @@ struct MetricsSnap {
     std::atomic<std::uint64_t> risk_accepted{0};
     std::atomic<std::uint64_t> risk_rejected{0};
     std::atomic<std::uint64_t> stale_gated{0};
+    // S2 Provider Registry: registered handles, fully quoted live handles and
+    // the fail-closed Start gate (BACKTEST providers never count).
+    std::atomic<int>           provider_total{0};
+    std::atomic<int>           provider_quoted{0};
+    std::atomic<int>           provider_ready{0};
     std::atomic<std::int64_t>  latency_sum_ns{0};
     std::atomic<std::uint64_t> latency_n{0};
     std::atomic<std::int64_t>  latency_max_ns{0};

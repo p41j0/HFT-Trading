@@ -39,7 +39,8 @@ cd /d C:\workspace\hft-platform
 cmake -S . -B build_release -G "Visual Studio 17 2022" -A x64
 cmake --build build_release --config Release
 build_release\Release\hft_tests.exe          rem run from REPO ROOT (models/)
-build_release\Release\hft_tests_roadmap.exe  rem recovery suite
+build_release\Release\hft_tests_provider.exe  rem S2 registry + Start gate
+build_release\Release\hft_tests_roadmap.exe   rem recovery suite
 ```
 
 ## 3. Startup order
@@ -268,6 +269,9 @@ Log lines and actions:
 | `connect 127.0.0.1:21003 failed (err 5272)` | no listener. Check the engine log first: `FATAL config: explicit path missing` or `config: … missing or empty — using defaults` means `--config` pointed at a non-existent file from this CWD (run `--check-config`, see §3 table). Then `netstat -ano \| findstr ":20003 :21003"`, ensure one engine, and that EA `InpPort` matches `ea_port`/`slow_tcp_port` |
 | err 4014 in EA log | `127.0.0.1` not whitelisted in the terminal |
 | `STALE venue data — entries gated` | a required venue has no ticks within `stale_limit_sec`; check feeder/EAs |
+| `START providers waiting: ...` | S2 fail-closed entry gate: at least one live provider has not quoted every served symbol yet. No new entries, but recovery/AUDIT/exits keep running. Check the named venue's feeder/connector and its `provider.<venue>.symbols` mapping; the line repeats every 5 s |
+| `START providers ready: N live provider(s) quoted` | every live FAST/SIGNAL/SLOW provider has quoted its served symbols; entries may proceed once the other gates pass |
+| `FATAL config: provider ...` / `FATAL config: providers entry ...` | S2 roster invalid (role conflict, no feed, SLOW without EA route, unknown symbol, role cap, malformed `providers`); engine exits `2` before opening sockets. Run `--check-config`, inspect `provider reg:` / `provider   :` lines, then fix the config. BACKTEST entries are metadata-only |
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
 | `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
 | `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
@@ -296,12 +300,18 @@ S7 Session Control metrics: `hft_session_dd_trips_total` (latches entered),
 metrics: `hft_exec_probe_runs_total`, `hft_exec_probe_slow_total`,
 `hft_exec_probe_failures_total`, `hft_exec_probe_blocked` (`1` = slow or
 ambiguous), `hft_exec_probe_ready` (`1` = attached and proven, `0` = fail
-closed), `hft_exec_probe_open_ms`, `hft_exec_probe_close_ms`.
+closed), `hft_exec_probe_open_ms`, `hft_exec_probe_close_ms`. S2 Provider
+Registry metrics: `hft_provider_total` (registered handles),
+`hft_provider_quoted` (live handles that have quoted every served symbol) and
+`hft_provider_ready` (`1` = Start entry gate open; BACKTEST never counts).
 
 `--check-config` prints `session <SYM>` only when enabled, and
-`exec probe : external ...` when enabled (never passwords). A probe block is
-not a broker error: an attached but unproven probe holds entries closed until
-its first fast cycle.
+`exec probe : external ...` when enabled (never passwords). It also prints
+`provider reg:` / `provider   :` (role, venue, name, connector, symbol map,
+exec policy, served symbols) before any socket exists. A probe block or a
+provider gap is not a broker error: entries stay closed until the gate clears.
+Start gate acceptance on live feeds follows the market-open session; the
+offline check is a replay with one provider feed withheld (no `OPEN` line).
 
 ## 9. Shutdown
 

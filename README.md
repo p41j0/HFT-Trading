@@ -100,7 +100,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 ## Layout
 
     CMakeLists.txt                 targets: hft_core, hft_mvp, hft_ui,
-                                   hft_tests, hft_tests_roadmap
+                                   hft_tests, hft_tests_provider,
+                                   hft_tests_roadmap
     include/hft/
       types.hpp                    fixed-point Px (1e-8) / Lots (1e-2) + parse
       market_data.hpp              TickBuffer SPSC, FIX parsers, sources
@@ -108,6 +109,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       fix_order_session.hpp        FIX 4.4 order session (35=D/35=8)
       ctrader_session.hpp          cTrader Open API (TLS, protobuf)
       ea_executor.hpp              MT5 EA bridge: orders, reports, AUDIT/POS
+      provider_registry.hpp        S2 provider roles, handles, quote state
       execution.hpp                IOrderVenue + audit virtuals
       recovery.hpp                 OrderReaper, PositionJournal, reconcile plan
       strategy.hpp                 momentum, meanrev, signals, macro/gap
@@ -128,6 +130,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     connectors/ctrader/README.md   cTrader connector notes
     config/                        run configs + risk_limits.json
     tests/test_core.cpp            core suite (39)
+    tests/test_provider_registry.cpp  S2 registry/Start gate suite
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
@@ -136,7 +139,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
-    ctest --test-dir build --output-on-failure   # both suites
+    ctest --test-dir build --output-on-failure   # all suites
 
 Windows: MSVC 2022 (build_release used in the field). Run `hft_ui.exe` from
 `build_release/Release` so the bundled JetBrains Mono font loads. Run tests
@@ -221,13 +224,30 @@ optional `EA_AUTH_TOKEN`).
   their combined exit closes both legs as one unit, so a per-leg bracket could
   leave the sibling naked. The engine TP/SL remains the fast path; the broker
   level is the disaster bracket.
+- Provider registry (S2): every venue an engine can read or execute on is a
+  stable `Provider` handle with a role (`FAST`, `SIGNAL`, `SLOW`, `BACKTEST`),
+  connector type, symbol map and execution policy. The optional CSV key
+  `providers` declares the roster (`"FAST:1,SIGNAL:4,SLOW:2,BACKTEST:9"`);
+  empty derives it from `fast_venue_id`, `fast_venues`, `signal_venues`,
+  `slow_venue_id`, `legb_venue_id`, `engine_venues`, `multileg_venues` and
+  `hidden_*_venue`. Per-provider metadata uses
+  `provider.<venue>.name|connector|symbol_map|exec_policy|symbols` (no
+  credentials). Start is fail-closed per served symbol: no new entry fires
+  until every live provider has quoted every configured symbol it serves;
+  recovery, exits and emergency flatten are not gated. `BACKTEST` providers
+  never gate Start and need no feed/execution route. Caps: FAST 5, SIGNAL 1,
+  SLOW 8 (S14), BACKTEST 16, total 32; at least one SLOW is required
+  (FAST may be absent in a pure TwoLeg process). `--check-config` prints the
+  full roster and the normal run logs `START providers waiting: ...` then
+  `START providers ready: N live provider(s) quoted`.
 - Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
   reference venue ids in addition to the primary `fast_venue_id`;
   `signal_venues` adds reference-only SIGNAL providers that refresh the same
   best-tick gap but never execute. Execution stays on `slow_venue_id`, and the
   staleness gate needs every execution leg plus at least one reference
   provider. Provider ids `4,5,...` map to `extra_feed_ports`; ids are rejected
-  in twoleg mode (the hedge owns both execution legs).
+  in twoleg mode (the hedge owns both execution legs). `signal_venues` stays
+  a separate SIGNAL role and is never merged into the FAST reference set.
 - Multi-leg spread (S14): `<SYM>.multileg_venues` names >= 3 broker venues;
   the per-symbol engine list must contain one `twoleg` engine per venue and
   `<SYM>.engine_venues` the matching ids. Every venue needs an EA route/feed

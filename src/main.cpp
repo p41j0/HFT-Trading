@@ -16,6 +16,7 @@
 #endif
 
 #include "hft/config.hpp"
+#include "hft/provider_registry.hpp"
 #include "hft/ea_executor.hpp"
 #include "hft/ctrader_session.hpp"
 #include "hft/execution.hpp"
@@ -109,6 +110,11 @@ struct SymbolEngine {
     // reference is enough; every execution venue in fresh_venues must be
     // fresh. Empty = legacy behaviour (fresh_venues only).
     std::vector<std::uint32_t> fresh_any_venues;
+    // S2: stable provider handles (metadata + quote state), resolved once at
+    // startup. The venue integers above stay as wire/routing keys only.
+    const hft::Provider* trade_provider = nullptr;
+    const hft::Provider* fast_provider  = nullptr;
+    std::vector<const hft::Provider*> signal_providers;
     std::unique_ptr<IStrategy> strat;
     PositionKeeper keeper;
     RiskManager    risk;
@@ -796,11 +802,6 @@ int main(int argc, char** argv) {
                 }
                 return false;
             }
-            if (std::find(multi_fast_ids.begin(), multi_fast_ids.end(),
-                          static_cast<std::uint32_t>(id)) ==
-                multi_fast_ids.end())
-                multi_fast_ids.push_back(
-                    static_cast<std::uint32_t>(id));
             if (role_ids != nullptr &&
                 std::find(role_ids->begin(), role_ids->end(),
                           static_cast<std::uint32_t>(id)) == role_ids->end())
@@ -808,7 +809,8 @@ int main(int argc, char** argv) {
         }
         return true;
     };
-    if (!add_reference_venue(cfg.fast_venues, "fast_venues", nullptr) ||
+    if (!add_reference_venue(cfg.fast_venues, "fast_venues",
+                             &multi_fast_ids) ||
         !add_reference_venue(cfg.signal_venues, "signal_venues",
                             &signal_ids))
         return 2;
@@ -1573,6 +1575,115 @@ int main(int argc, char** argv) {
         }
     }
 
+    // S2: derive the active provider roles from the venue wiring validated
+    // above. The legacy keys remain authoritative; this step only maps them to
+    // stable provider handles plus the metadata used by Start and diagnostics.
+    ProviderBuildInput provider_input;
+    provider_input.symbols = symbol_names;
+    const auto add_provider_venue =
+        [](std::vector<std::uint32_t>& ids, std::uint32_t id) {
+            if (id != 0 &&
+                std::find(ids.begin(), ids.end(), id) == ids.end())
+                ids.push_back(id);
+        };
+    const bool provider_twoleg = cfg.mode == "twoleg";
+    if (provider_twoleg) {
+        add_provider_venue(provider_input.feed_venues, cfg.slow_venue_id);
+        add_provider_venue(provider_input.feed_venues, cfg.legb_venue_id);
+    } else {
+        add_provider_venue(provider_input.feed_venues, cfg.fast_venue_id);
+        add_provider_venue(provider_input.feed_venues, cfg.slow_venue_id);
+    }
+    for (std::size_t i = 0; i < extra_feed_list.size(); ++i) {
+        const int port = std::atoi(extra_feed_list[i].c_str());
+        if (port > 0)
+            add_provider_venue(provider_input.feed_venues,
+                               static_cast<std::uint32_t>(4 + i));
+    }
+    for (const auto& id : signal_ids)
+        add_provider_venue(provider_input.feed_venues, id);
+    for (const auto& [nm, specs] : multi_specs) {
+        (void)nm;
+        for (const auto& spec : specs)
+            add_provider_venue(provider_input.feed_venues, spec.venue_id);
+    }
+    for (const auto& [nm, hp] : hidden_plans) {
+        (void)nm;
+        add_provider_venue(provider_input.feed_venues, hp.fast_venue);
+        add_provider_venue(provider_input.feed_venues, hp.primary_venue);
+        add_provider_venue(provider_input.feed_venues, hp.hedge_venue);
+    }
+
+    // SLOW roles are the venues an engine actually executes on. FAST roles are
+    // the reference feeds those engines actually read. A venue such as broker
+    // B can therefore be SLOW in a TwoLeg config and FAST in the legacy
+    // one-leg-through-broker-B config without ever being registered twice.
+    bool provider_has_fast_reference = false;
+    for (const auto& nm : symbol_names) {
+        const auto stypes = split_list(
+            lookup_str(cfg.raw, nm + ".engines", cfg.strategy));
+        const auto venues = split_list(
+            lookup_str(cfg.raw, nm + ".engine_venues", ""));
+        for (std::size_t j = 0; j < stypes.size(); ++j) {
+            std::uint32_t trade_venue = cfg.slow_venue_id;
+            if (j < venues.size()) {
+                char* end = nullptr;
+                const unsigned long parsed =
+                    std::strtoul(venues[j].c_str(), &end, 10);
+                if (end == nullptr || *end != '\0' || parsed == 0 ||
+                    parsed > 0xFFFFFFFFUL) {
+                    std::printf("FATAL config: %s.engine_venues entry "
+                                "'%s' is not a venue id\n",
+                                nm.c_str(), venues[j].c_str());
+                    return 2;
+                }
+                trade_venue = static_cast<std::uint32_t>(parsed);
+            }
+            add_provider_venue(provider_input.slow, trade_venue);
+            if (stypes[j] == "momentum" || stypes[j] == "leadlag")
+                provider_has_fast_reference = true;
+        }
+    }
+    if (provider_has_fast_reference || !cfg.fast_venues.empty()) {
+        for (const auto id : multi_fast_ids)
+            add_provider_venue(provider_input.fast, id);
+    }
+    for (const auto& id : signal_ids)
+        add_provider_venue(provider_input.signal, id);
+    for (const auto& [nm, hp] : hidden_plans) {
+        (void)nm;
+        if (std::find(provider_input.slow.begin(), provider_input.slow.end(),
+                      hp.fast_venue) == provider_input.slow.end())
+            add_provider_venue(provider_input.fast, hp.fast_venue);
+    }
+
+    if (cfg.order_venue == "ea") {
+        const auto extra_ea_list = split_list(cfg.extra_ea_ports);
+        if (cfg.ea_port > 0)
+            add_provider_venue(provider_input.execution_venues,
+                               cfg.slow_venue_id);
+        if (provider_twoleg && cfg.ea_port_b > 0)
+            add_provider_venue(provider_input.execution_venues,
+                               cfg.legb_venue_id);
+        for (std::size_t i = 0; i < extra_feed_list.size(); ++i) {
+            if (i >= extra_ea_list.size()) break;
+            if (std::atoi(extra_feed_list[i].c_str()) > 0 &&
+                std::atoi(extra_ea_list[i].c_str()) > 0)
+                add_provider_venue(provider_input.execution_venues,
+                                   static_cast<std::uint32_t>(4 + i));
+        }
+    } else {
+        for (const auto id : provider_input.slow)
+            add_provider_venue(provider_input.execution_venues, id);
+    }
+    ProviderRegistry provider_registry;
+    std::string provider_error;
+    if (!build_provider_registry(cfg, provider_input, provider_registry,
+                                 &provider_error)) {
+        std::printf("FATAL config: %s\n", provider_error.c_str());
+        return 2;
+    }
+
     // --check-config: print the effective setup and exit before any socket,
     // thread or journal is opened. Never prints passwords.
     if (check_config) {
@@ -1765,9 +1876,32 @@ int main(int argc, char** argv) {
                 sigs += std::to_string(v);
             }
             std::printf(
-                "  providers  : fast=%s signal=%s exec=%u\n",
+                "  references : fast=%s signal=%s exec=%u\n",
                 refs.c_str(), sigs.empty() ? "-" : sigs.c_str(),
                 cfg.slow_venue_id);
+        }
+        std::printf("  provider reg: %zu entries (%zu live, %zu quoted)\n",
+                    provider_registry.size(),
+                    provider_registry.live_count(),
+                    provider_registry.quoted_live_count());
+        for (const auto& provider : provider_registry.entries()) {
+            std::string served;
+            for (const auto& symbol : provider->spec().symbols) {
+                if (!served.empty()) served.push_back(',');
+                served += symbol;
+            }
+            const std::string map = provider->spec().symbol_map.empty()
+                                        ? "-"
+                                        : provider->spec().symbol_map;
+            std::printf("  provider   : %-8s v%-3u %-16s connector=%-12s "
+                        "policy=%-10s map=%s symbols=%s%s\n",
+                        provider->role_name(),
+                        static_cast<unsigned>(provider->venue_id()),
+                        provider->spec().name.c_str(),
+                        provider->spec().connector_type.c_str(),
+                        provider->spec().exec_policy.c_str(), map.c_str(),
+                        served.c_str(),
+                        provider->live() ? "" : " (metadata-only)");
         }
         for (const auto& [sym, gc] : gap_configs) {
             std::printf(
@@ -1876,6 +2010,9 @@ int main(int argc, char** argv) {
                         tick_writer->path().c_str());
     }
     MetricsSnap metrics_snap;
+    metrics_snap.provider_total.store(
+        static_cast<int>(provider_registry.size()),
+        std::memory_order_relaxed);
 
     std::vector<std::unique_ptr<SymbolEngine>> engines;
     StrategyScheduler scheduler;
@@ -2197,6 +2334,44 @@ int main(int argc, char** argv) {
             }
             if (exec_policies.count(nm) != 0)
                 e->exec_policy = exec_policies[nm];
+            e->trade_provider = provider_registry.find(e->trade_venue);
+            if (e->trade_provider == nullptr ||
+                e->trade_provider->role() != ProviderRole::Slow ||
+                !e->trade_provider->serves(nm)) {
+                std::printf("FATAL providers: engine [%s] trade venue %u is "
+                            "not a registered SLOW provider for %s\n",
+                            e->name.c_str(),
+                            static_cast<unsigned>(e->trade_venue),
+                            nm.c_str());
+                return 2;
+            }
+            if (stype == "momentum" || stype == "leadlag") {
+                e->fast_provider =
+                    provider_registry.find(cfg.fast_venue_id);
+                if (e->fast_provider == nullptr ||
+                    e->fast_provider->role() != ProviderRole::Fast ||
+                    !e->fast_provider->serves(nm)) {
+                    std::printf("FATAL providers: %s engine [%s] ",
+                                stype.c_str(), e->name.c_str());
+                    std::printf("reference fast venue %u is not a registered "
+                                "FAST provider for %s\n",
+                                static_cast<unsigned>(cfg.fast_venue_id),
+                                nm.c_str());
+                    return 2;
+                }
+                for (const auto id : signal_ids) {
+                    const Provider* signal =
+                        provider_registry.find(id);
+                    if (signal == nullptr ||
+                        signal->role() != ProviderRole::Signal ||
+                        !signal->serves(nm))
+                        continue;
+                    e->signal_providers.push_back(signal);
+                }
+            } else if (stype == "hidden") {
+                e->fast_provider =
+                    provider_registry.find(hidden_plans[nm].fast_venue);
+            }
             if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->fresh_venues = {hp.fast_venue, hp.primary_venue,
@@ -2209,12 +2384,25 @@ int main(int argc, char** argv) {
                     e->fresh_venues = {cfg.slow_venue_id,
                                        cfg.legb_venue_id};
                 }
+            } else if (stype == "leadlag") {
+                e->fresh_venues = {cfg.fast_venue_id,
+                                   venue_i != 0 ? venue_i
+                                                : cfg.slow_venue_id};
             } else if (stype == "momentum") {
-                if (multi_fast_ids.size() > 1) {
-                    e->fresh_venues = {cfg.slow_venue_id};
+                if (multi_fast_ids.size() > 1 || !signal_ids.empty()) {
+                    e->fresh_venues = {venue_i != 0 ? venue_i
+                                                    : cfg.slow_venue_id};
                     e->fresh_any_venues = multi_fast_ids;
+                    for (const auto id : signal_ids) {
+                        if (std::find(e->fresh_any_venues.begin(),
+                                      e->fresh_any_venues.end(),
+                                      id) == e->fresh_any_venues.end())
+                            e->fresh_any_venues.push_back(id);
+                    }
                 } else {
-                    e->fresh_venues = {cfg.fast_venue_id, cfg.slow_venue_id};
+                    e->fresh_venues = {cfg.fast_venue_id,
+                                       venue_i != 0 ? venue_i
+                                                    : cfg.slow_venue_id};
                 }
             } else {
                 e->fresh_venues = {venue_i != 0 ? venue_i : cfg.slow_venue_id};
@@ -2984,8 +3172,14 @@ int main(int argc, char** argv) {
         const bool exec_probe_ok =
             !cfg.exec_probe_enabled ||
             (execution_probe.ready() && !execution_probe.blocked());
+        const bool providers_ready = provider_registry.all_quoted();
+        metrics_snap.provider_quoted.store(
+            static_cast<int>(provider_registry.quoted_live_count()),
+            std::memory_order_relaxed);
+        metrics_snap.provider_ready.store(providers_ready ? 1 : 0,
+                                          std::memory_order_relaxed);
         s.entries_enabled =
-            (ready_since != 0 && exec_probe_ok &&
+            (ready_since != 0 && exec_probe_ok && providers_ready &&
              nowp - ready_since >=
                  static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL)
                 ? 1 : 0;
@@ -4796,6 +4990,10 @@ int main(int argc, char** argv) {
             }
         }
 
+        // S2: feed the quote-state handle before evaluating the Start gate or
+        // routing the tick to a strategy. Unknown venues stay ignored.
+        provider_registry.observe(tick);
+
         // startup readiness (per tick): both feeders + executors connected,
         // then a short cooldown before the first entry
         const bool sys_conn = system_ready();
@@ -4811,11 +5009,37 @@ int main(int argc, char** argv) {
         const bool probe_blocks_entries =
             cfg.exec_probe_enabled &&
             (!execution_probe.ready() || execution_probe.blocked());
+        // S2 Start: every live provider (FAST/SIGNAL/SLOW) must have delivered
+        // its first valid quote. BACKTEST providers are metadata-only. This is
+        // an entry gate; recovery and emergency exits above stay independent.
+        const bool providers_ready = provider_registry.all_quoted();
         const bool entries_enabled =
             sys_conn && rec_done && ready_since != 0 && clock_ok &&
-            !probe_blocks_entries &&
+            providers_ready && !probe_blocks_entries &&
             now_ns() - ready_since >=
                 static_cast<Nanos>(cfg.startup_cooldown_sec) * 1000000000LL;
+        if (!providers_ready && sys_conn) {
+            static Nanos last_provider_gate_log = 0;
+            const Nanos pn = now_ns();
+            if (last_provider_gate_log == 0 ||
+                pn - last_provider_gate_log > 5000000000LL) {
+                last_provider_gate_log = pn;
+                std::string missing;
+                provider_registry.all_quoted(&missing);
+                std::printf("START providers waiting: %s\n",
+                            missing.empty() ? "no live provider"
+                                            : missing.c_str());
+            }
+        }
+        static bool providers_announced = false;
+        if (providers_ready && !providers_announced) {
+            providers_announced = true;
+            std::printf("START providers ready: %zu live provider(s) "
+                        "quoted\n",
+                        provider_registry.live_count());
+            ui_audit(hft::UiAudit_System, "providers",
+                     "all live providers quoted");
+        }
         if (probe_blocks_entries && sys_conn) {
             static Nanos last_probe_gate_log = 0;
             const Nanos pn = now_ns();

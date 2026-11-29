@@ -28,6 +28,12 @@ struct AppConfig {
     // extra_ea_ports executor because they are reference-only.
     std::string   fast_venues;
     std::string   signal_venues;
+    // S2: explicit provider roster. CSV of ROLE:VENUE entries, role one of
+    // FAST|SIGNAL|SLOW|BACKTEST. Empty = derive roles from the legacy venue
+    // keys above/below. Per-provider metadata uses keys of the form
+    // "provider.<venue>.name|connector|symbol_map|exec_policy|symbols".
+    // Credentials and passwords never belong in this section.
+    std::string   providers;
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
     std::string   dpdk_eal_args;           // overrides HFT_DPDK_EAL_ARGS
 
