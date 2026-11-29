@@ -597,6 +597,7 @@ int main() {
         std::filesystem::remove_all(dir, cleanup);
     }
 
+#ifdef _WIN32
     // 10. Additive v3 bridge: snapshot, commands, truncation, absence.
     {
         const char* ns = "s3_strategy_instance_bridge_test";
@@ -697,6 +698,33 @@ int main() {
         UiInstanceBlobV3 missing;
         CHECK(!absent.read_latest(missing));
     }
+#else
+    // 10. Headless builds expose the same bridge types as safe no-ops.
+    // Lock that contract so a future Linux implementation cannot silently
+    // claim a shared mapping that does not exist.
+    {
+        const char* ns = "s3_strategy_instance_bridge_test";
+        UiInstancePublisherV3 pub(ns);
+        UiInstanceControlsV3 ctl(ns);
+        UiInstanceReaderV3 rd(ns);
+        CHECK(!pub.valid());
+        CHECK(!ctl.valid());
+        CHECK(!rd.valid());
+        ctl.push_command(UiInstanceCmdStartV3, "EURUSD/A");
+        CHECK(ctl.command_write_idx() == 0);
+
+        UiInstanceBlobV3 blob{};
+        blob.ts_ns = 123456;
+        blob.instance_count = 1;
+        pub.publish(blob);
+        int seen = 0;
+        pub.drain_commands([&](const UiInstanceCommandV3&) { ++seen; });
+        CHECK(seen == 0);
+
+        UiInstanceBlobV3 back{};
+        CHECK(!rd.read_latest(back));
+    }
+#endif
 
     std::printf("s3 tests failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
