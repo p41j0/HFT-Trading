@@ -42,6 +42,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -770,6 +771,18 @@ ImU32 audit_kind_color(std::uint32_t kind) {
 // ----------------------------------------------------------------------------
 constexpr std::size_t kWsSamples = 2048; // 10 Hz -> ~205 s per engine
 
+// Feed Speed Compare: one observation each time the newest fast or slow tick
+// stamp changes. It is a skew sample from the shared receive clock, not a
+// matched fill pair, so it is labelled UI-observed and never persisted.
+constexpr std::size_t kWsFeedDeltas = 900;
+
+struct WsFeedDelta {
+    std::uint64_t ts_ns = 0;
+    std::int64_t  fast_tick_ns = 0;
+    std::int64_t  slow_tick_ns = 0;
+    std::int64_t  delta_ns = 0;
+};
+
 struct WsPoint {
     std::uint64_t ts_ns = 0;
     std::int64_t  fast_px = 0;
@@ -792,13 +805,38 @@ struct WsHistory {
     std::int32_t fast_tps_max_x10 = 0;
     std::int32_t slow_tps_max_x10 = 0;
 
+    WsFeedDelta  fd[kWsFeedDeltas]{};
+    std::size_t  fd_head = 0;
+    std::size_t  fd_count = 0;
+    std::int64_t last_fast_tick_ns = 0;
+    std::int64_t last_slow_tick_ns = 0;
+
     const WsPoint& at(std::size_t k) const {
         return p[(head + kWsSamples - count + k) % kWsSamples];
+    }
+    const WsFeedDelta& delta_at(std::size_t k) const {
+        return fd[(fd_head + kWsFeedDeltas - fd_count + k) %
+                  kWsFeedDeltas];
     }
     void push(const WsPoint& v) {
         p[head] = v;
         head = (head + 1) % kWsSamples;
         if (count < kWsSamples) ++count;
+    }
+    void observe_delta(std::uint64_t ts, std::int64_t fast_tick_ns,
+                       std::int64_t slow_tick_ns) {
+        if (fast_tick_ns == last_fast_tick_ns &&
+            slow_tick_ns == last_slow_tick_ns)
+            return; // no new tick at either provider
+        last_fast_tick_ns = fast_tick_ns;
+        last_slow_tick_ns = slow_tick_ns;
+        if (fast_tick_ns <= 0 || slow_tick_ns <= 0) return;
+        fd[fd_head].ts_ns = ts;
+        fd[fd_head].fast_tick_ns = fast_tick_ns;
+        fd[fd_head].slow_tick_ns = slow_tick_ns;
+        fd[fd_head].delta_ns = fast_tick_ns - slow_tick_ns;
+        fd_head = (fd_head + 1) % kWsFeedDeltas;
+        if (fd_count < kWsFeedDeltas) ++fd_count;
     }
     void reset() {
         head = 0;
@@ -807,6 +845,10 @@ struct WsHistory {
         symbol[0] = '\0';
         fast_tps_max_x10 = 0;
         slow_tps_max_x10 = 0;
+        fd_head = 0;
+        fd_count = 0;
+        last_fast_tick_ns = 0;
+        last_slow_tick_ns = 0;
     }
 };
 
@@ -818,6 +860,8 @@ enum WsView : int {
     WsView_Debug    = 4,
     WsView_Settings = 5,
     WsView_Schedule = 6, // S20
+    WsView_Feed     = 7, // UI-P1 provider speed compare
+    WsView_Discovery = 8, // UI-P1 trades discovery
 };
 
 struct WsState {
@@ -836,6 +880,62 @@ struct UiOptions {
     int  ws_view = WsView_Overview;
     char bt_config[512] = "config/oneleg_xauusd.json";
     char bt_ticks[512] = "ticks";
+    char trace_dir[512] = "state/trace";
+    bool   bt_model_override = false;
+    double bt_open_ms = 150.0;
+    double bt_close_ms = 150.0;
+    double bt_max_slip = 2.0;
+    double bt_zero_slip = 0.0;
+};
+
+struct BtTradeRow {
+    std::uint64_t entry_ns = 0;
+    std::uint64_t exit_ns = 0;
+    std::int64_t  lots = 0;
+    std::int64_t  entry_px = 0;
+    std::int64_t  exit_px = 0;
+    std::int64_t  points = 0;
+    std::int64_t  venue = 0;
+    double        pnl = 0.0;
+    double        fees = 0.0;
+    double        net = 0.0;
+    std::string   symbol;
+    std::string   side;
+    std::string   engine;
+    std::string   leg;
+    std::string   reason;
+};
+
+struct BtReport {
+    bool        summary_ok = false;
+    bool        trades_ok = false;
+    std::string status;
+    std::vector<BtTradeRow> trades;
+    std::vector<double> equity;
+    double equity_max_dd = 0.0;
+    double ticks = 0.0;
+    double bad_ticks = 0.0;
+    double trades_n = 0.0;
+    double pairs = 0.0;
+    double wins = 0.0;
+    double win_rate = 0.0;
+    double gross = 0.0;
+    double fees = 0.0;
+    double net = 0.0;
+    double max_dd = 0.0;
+    double sharpe = 0.0;
+    double avg_points = 0.0;
+    double open_positions = 0.0;
+    double pending_entries = 0.0;
+    double seed = 0.0;
+    double latency_ms = 0.0;
+    double close_latency_ms = 0.0;
+    double slippage = 0.0;
+    double max_slippage = 0.0;
+    double zero_slip = 0.0;
+    double fee_per_lot = 0.0;
+    double commission = 0.0;
+    double orphan_ms = 0.0;
 };
 
 struct BacktestRun {
@@ -860,6 +960,23 @@ bool      g_bt_follow = true;
 int       g_ws_pending_view = -1;
 std::string g_ws_trace_status;
 std::string g_ws_orders_status;
+std::vector<std::vector<std::string>> g_feed_rows;
+std::string g_feed_rows_status;
+std::vector<std::vector<std::string>> g_disc_rows;
+std::string g_disc_rows_status;
+std::string g_feed_export_status;
+std::string g_disc_export_status;
+BtReport g_bt_cur;
+BtReport g_bt_base;
+std::array<std::string, 64> g_bt_traces{};
+std::array<bool, 64> g_bt_trace_pick{};
+int         g_bt_trace_n = 0;
+std::string g_bt_trace_status;
+std::string g_bt_load_status;
+std::string g_bt_cmp_status;
+std::string g_bt_export_status;
+bool        g_bt_baseline_tried = false;
+char        g_bt_filter[64] = {};
 std::string g_prefs_status;
 hft::ui::ConnectionsPrefs g_conn_prefs;
 
@@ -899,6 +1016,13 @@ int clamp_int(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+double clamp_double(double v, double lo, double hi) {
+    if (!std::isfinite(v)) return lo;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+std::string bt_number(double v);
+
 void load_ui_options() {
     std::ifstream in(ui_prefs_path());
     if (!in) {
@@ -919,7 +1043,7 @@ void load_ui_options() {
             g_opts.span_sec =
                 (span == 30 || span == 60 || span == 120) ? span : 60;
         } else if (key == "ws_view")
-            g_opts.ws_view = clamp_int(std::atoi(val.c_str()), 0, 6);
+            g_opts.ws_view = clamp_int(std::atoi(val.c_str()), 0, 8);
         else if (key == "strategy")
             g_conn_prefs.strategy =
                 clamp_int(std::atoi(val.c_str()), 0, 1);
@@ -932,6 +1056,22 @@ void load_ui_options() {
                               sizeof(g_opts.bt_config), "%s", val.c_str());
         else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
                                                   "%s", val.c_str());
+        else if (key == "trace_dir") std::snprintf(g_opts.trace_dir,
+                              sizeof(g_opts.trace_dir), "%s", val.c_str());
+        else if (key == "bt_model_override")
+            g_opts.bt_model_override = std::atoi(val.c_str()) != 0;
+        else if (key == "bt_open_ms")
+            g_opts.bt_open_ms = clamp_double(
+                std::strtod(val.c_str(), nullptr), 0.0, 3600000.0);
+        else if (key == "bt_close_ms")
+            g_opts.bt_close_ms = clamp_double(
+                std::strtod(val.c_str(), nullptr), 0.0, 3600000.0);
+        else if (key == "bt_max_slip")
+            g_opts.bt_max_slip = clamp_double(
+                std::strtod(val.c_str(), nullptr), 0.0, 9.0e15);
+        else if (key == "bt_zero_slip")
+            g_opts.bt_zero_slip = clamp_double(
+                std::strtod(val.c_str(), nullptr), 0.0, 100.0);
     }
     g_ws.span_sec = g_opts.span_sec;
     g_ws.view = g_opts.ws_view;
@@ -957,6 +1097,13 @@ bool save_ui_options() {
     out << "engine_cfg_two=" << g_conn_prefs.engine_cfg_two << "\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";
+    out << "trace_dir=" << g_opts.trace_dir << "\n";
+    out << "bt_model_override=" << (g_opts.bt_model_override ? 1 : 0)
+        << "\n";
+    out << "bt_open_ms=" << bt_number(g_opts.bt_open_ms) << "\n";
+    out << "bt_close_ms=" << bt_number(g_opts.bt_close_ms) << "\n";
+    out << "bt_max_slip=" << bt_number(g_opts.bt_max_slip) << "\n";
+    out << "bt_zero_slip=" << bt_number(g_opts.bt_zero_slip) << "\n";
     g_prefs_status = "saved " + ui_prefs_path();
     return true;
 }
@@ -1132,6 +1279,8 @@ ImU32 schedule_state_color(std::int32_t state) {
 
 // S22: launch hft_backtest as a separate, hidden process with stdout/stderr
 // redirected to a file. No UI bridge namespace, no second hft_mvp.
+std::string bt_command_ticks();
+
 void bt_start() {
     if (g_bt.process != nullptr) {
         g_bt.status = "a backtest process is already active";
@@ -1151,7 +1300,22 @@ void bt_start() {
         return;
     }
     const std::string cfg = trim_ws(g_opts.bt_config);
-    const std::string ticks = trim_ws(g_opts.bt_ticks);
+    std::string ticks = bt_command_ticks();
+    if (g_opts.bt_model_override) {
+        if (g_opts.bt_open_ms < 0.0 || g_opts.bt_open_ms > 3600000.0 ||
+            g_opts.bt_close_ms < 0.0 || g_opts.bt_close_ms > 3600000.0) {
+        g_bt.status = "model override: open/close ms must be 0..3600000";
+            return;
+        }
+        if (g_opts.bt_max_slip < 0.0 || g_opts.bt_max_slip > 9.0e15) {
+            g_bt.status = "model override: max slip must be >= 0";
+            return;
+        }
+        if (g_opts.bt_zero_slip < 0.0 || g_opts.bt_zero_slip > 100.0) {
+            g_bt.status = "model override: zero-slip pct must be 0..100";
+            return;
+        }
+    }
     std::string err;
     if (!bt_paths_ok(cfg, ticks, err)) {
         g_bt.status = err;
@@ -1162,6 +1326,17 @@ void bt_start() {
     std::error_code ae;
     const auto cfg_abs = std::filesystem::absolute(cfg, ae);
     cmd += " " + quote_arg(ae ? cfg : cfg_abs.string());
+    if (g_opts.bt_model_override) {
+        char on[48], cn[48], ms[48], zs[48];
+        std::snprintf(on, sizeof(on), "%.6f", g_opts.bt_open_ms);
+        std::snprintf(cn, sizeof(cn), "%.6f", g_opts.bt_close_ms);
+        std::snprintf(ms, sizeof(ms), "%.6f", g_opts.bt_max_slip);
+        std::snprintf(zs, sizeof(zs), "%.6f", g_opts.bt_zero_slip);
+        cmd += " --open-ms ";  cmd += on;
+        cmd += " --close-ms "; cmd += cn;
+        cmd += " --max-slip "; cmd += ms;
+        cmd += " --zero-slip-pct "; cmd += zs;
+    }
     std::size_t start = 0;
     while (start <= ticks.size()) {
         const std::size_t semi = ticks.find(';', start);
@@ -1263,6 +1438,7 @@ void ws_sample(const hft::UiMetaBlob& m, bool meta_fresh) {
         v.fast_spread_pts = e.fast.spread_pts;
         v.slow_spread_pts = e.slow.spread_pts;
         h.push(v);
+        h.observe_delta(m.ts_ns, e.fast.last_tick_ns, e.slow.last_tick_ns);
         if (e.fast.tps_x10 > h.fast_tps_max_x10)
             h.fast_tps_max_x10 = e.fast.tps_x10;
         if (e.slow.tps_x10 > h.slow_tps_max_x10)
@@ -1318,6 +1494,62 @@ std::string ws_save_trace(const WsHistory& h) {
     }
     if (!out) return "trace not saved: write failed " + path;
     return "saved " + std::to_string(h.count) + " samples -> " + path;
+}
+
+// Minimal CSV reader for the engine-owned S20 reports. These files are
+// written by the engine, never modified here; the UI only reads them.
+std::vector<std::string> parse_csv_line(const std::string& line) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool quoted = false;
+    for (const char ch : line) {
+        if (quoted) {
+            if (ch == '"')
+                quoted = false;
+            else
+                cur.push_back(ch);
+        } else if (ch == '"') {
+            quoted = true;
+        } else if (ch == ',') {
+            out.push_back(cur);
+            cur.clear();
+        } else if (ch != '\r') {
+            cur.push_back(ch);
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+std::string trace_summary_path(const char* leaf) {
+    std::string dir = trim_ws(g_opts.trace_dir);
+    if (dir.empty()) dir = "state/trace";
+    return (std::filesystem::path(dir) / leaf).string();
+}
+
+bool read_trace_csv(const char* leaf,
+                    std::vector<std::vector<std::string>>& rows,
+                    std::string& status, std::size_t max_rows) {
+    const std::string path = trace_summary_path(leaf);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        rows.clear();
+        status = "not found: " + path;
+        return false;
+    }
+    rows.clear();
+    std::string line;
+    while (std::getline(in, line) && rows.size() < max_rows) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        rows.push_back(parse_csv_line(line));
+    }
+    if (rows.empty()) {
+        status = "empty: " + path;
+        return false;
+    }
+    status = "loaded " + std::to_string(rows.size()) + " rows: " + path;
+    return true;
 }
 
 const char* proc_kind_text(int kind) {
@@ -2292,6 +2524,624 @@ void draw_ws_orders(const hft::UiEngineMeta& e,
     }
 }
 
+struct WsDeltaStat {
+    std::uint32_t n = 0;
+    std::uint32_t fast_lead = 0;
+    std::uint32_t slow_lead = 0;
+    std::uint32_t tie = 0;
+    double        avg_us = 0.0;
+    double        p50_abs_us = 0.0;
+    double        p95_abs_us = 0.0;
+    double        max_abs_us = 0.0;
+    std::int64_t  last_ns = 0;
+};
+
+WsDeltaStat ws_delta_stat(const WsHistory& h, int span_sec) {
+    WsDeltaStat out{};
+    if (h.fd_count == 0) return out;
+    const std::uint64_t span_ns =
+        static_cast<std::uint64_t>(span_sec > 0 ? span_sec : 60) *
+        1000000000ULL;
+    const std::uint64_t last_ts = h.delta_at(h.fd_count - 1).ts_ns;
+    const std::uint64_t cutoff = last_ts > span_ns ? last_ts - span_ns : 0;
+    std::array<double, kWsFeedDeltas> abs_us{};
+    double sum = 0.0;
+    for (std::size_t k = 0; k < h.fd_count; ++k) {
+        const WsFeedDelta& d = h.delta_at(k);
+        if (d.ts_ns < cutoff) continue;
+        const double us = static_cast<double>(d.delta_ns) / 1000.0;
+        abs_us[out.n] = std::fabs(us);
+        sum += us;
+        if (d.delta_ns < 0) ++out.fast_lead;
+        else if (d.delta_ns > 0) ++out.slow_lead;
+        else ++out.tie;
+        ++out.n;
+    }
+    if (out.n == 0) return out;
+    out.avg_us = sum / static_cast<double>(out.n);
+    out.last_ns = h.delta_at(h.fd_count - 1).delta_ns;
+    std::sort(abs_us.begin(), abs_us.begin() + out.n);
+    const auto pick = [&](double pct) {
+        const double rank = std::ceil(pct * static_cast<double>(out.n));
+        std::size_t idx = rank > 0.0
+                              ? static_cast<std::size_t>(rank) - 1
+                              : 0;
+        if (idx >= static_cast<std::size_t>(out.n))
+            idx = static_cast<std::size_t>(out.n) - 1;
+        return abs_us[idx];
+    };
+    out.p50_abs_us = pick(0.50);
+    out.p95_abs_us = pick(0.95);
+    out.max_abs_us = abs_us[out.n - 1];
+    return out;
+}
+
+void draw_ws_feed_compare(const hft::UiEngineMeta& e, const WsHistory& h,
+                          std::uint64_t ui_now) {
+    (void)ui_now;
+    const WsDeltaStat st = ws_delta_stat(h, g_ws.span_sec);
+    ImGui::TextWrapped(
+        "PROVIDER A = fast feed (%s)   |   PROVIDER B = slow feed (%s)",
+        e.fast.source[0] ? e.fast.source : "unknown",
+        e.slow.source[0] ? e.slow.source : "unknown");
+    ImGui::TextDisabled("Select another processor in the rail to compare "
+                        "its provider pair. Positive delta = A arrived "
+                        "later (B leads); negative = A leads.");
+    ImGui::Spacing();
+
+    ImGui::SetNextItemWidth(220);
+    if (ImGui::Button("READ summary_feed.csv", ImVec2(210, 24))) {
+        (void)read_trace_csv("summary_feed.csv", g_feed_rows,
+                            g_feed_rows_status, 64);
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Trace dir", g_opts.trace_dir,
+                     sizeof(g_opts.trace_dir));
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(70, 24))) {
+        g_feed_rows.clear();
+        g_feed_rows_status.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("EXPORT SKEW CSV", ImVec2(150, 24))) {
+        SYSTEMTIME sys{};
+        GetSystemTime(&sys);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      sys.wYear, sys.wMonth, sys.wDay, sys.wHour,
+                      sys.wMinute, sys.wSecond);
+        const std::string path =
+            ui_state_dir() + "\\feed_skew_" + ws_safe_tag(e.name) + "_" +
+            stamp + ".csv";
+        std::ofstream out(path, std::ios::trunc);
+        if (!out) {
+            g_feed_export_status = "CSV not saved: cannot open " + path;
+        } else {
+            out << "utc,ts_ns,fast_tick_ns,slow_tick_ns,delta_us\n";
+            for (std::size_t k = 0; k < h.fd_count; ++k) {
+                const WsFeedDelta& d = h.delta_at(k);
+                char utc[40];
+                format_utc(d.ts_ns, utc, sizeof(utc));
+                out << utc << ',' << d.ts_ns << ',' << d.fast_tick_ns
+                    << ',' << d.slow_tick_ns << ','
+                    << static_cast<double>(d.delta_ns) / 1000.0 << '\n';
+            }
+            g_feed_export_status = out
+                ? "saved " + std::to_string(h.fd_count) +
+                      " skew rows -> " + path
+                : "CSV write failed: " + path;
+        }
+    }
+    if (!g_feed_export_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", g_feed_export_status.c_str());
+    }
+    if (!g_feed_rows_status.empty())
+        ImGui::TextDisabled("%s", g_feed_rows_status.c_str());
+
+    if (st.n == 0) {
+        ImGui::Spacing();
+        ImGui::TextDisabled(
+            "No paired samples yet - waiting for both feeds to publish a "
+            "tick stamp (%zu atomic observations).",
+            h.fd_count);
+        return;
+    }
+
+    if (ImGui::BeginTable("ws_feed_stats", 2,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("metric", ImGuiTableColumnFlags_WidthFixed,
+                                230.0f);
+        ImGui::TableSetupColumn("value",
+                                 ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* k, const char* v) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", k);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v);
+        };
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%u (window %d s)", st.n,
+                      g_ws.span_sec);
+        row("paired skew observations", buf);
+        std::snprintf(buf, sizeof(buf), "%.2f ms", st.avg_us / 1000.0);
+        row("mean signed delta (A - B)", buf);
+        std::snprintf(buf, sizeof(buf), "%.2f / %.2f ms",
+                      st.p50_abs_us / 1000.0, st.p95_abs_us / 1000.0);
+        row("absolute lead p50 / p95", buf);
+        std::snprintf(buf, sizeof(buf), "%.2f ms", st.max_abs_us / 1000.0);
+        row("absolute lead max", buf);
+        std::snprintf(buf, sizeof(buf), "%u (%.1f%%)", st.fast_lead,
+                      st.n > 0 ? 100.0 * static_cast<double>(st.fast_lead) /
+                                    static_cast<double>(st.n)
+                              : 0.0);
+        row("A ahead (A arrived first)", buf);
+        std::snprintf(buf, sizeof(buf), "%u (%.1f%%)", st.slow_lead,
+                      st.n > 0 ? 100.0 * static_cast<double>(st.slow_lead) /
+                                    static_cast<double>(st.n)
+                              : 0.0);
+        row("B ahead (B arrived first)", buf);
+        std::snprintf(buf, sizeof(buf), "%u (%.1f%%)", st.tie,
+                      st.n > 0 ? 100.0 * static_cast<double>(st.tie) /
+                                    static_cast<double>(st.n)
+                              : 0.0);
+        row("same receive nanosecond", buf);
+        std::snprintf(buf, sizeof(buf), "%+.1f us", st.last_ns / 1000.0);
+        row("latest A - B", buf);
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("Each point is the newest fast/slow tick stamp "
+                        "when either changes; this is a receive skew "
+                        "sample, not a matched update pair.");
+
+    ImGui::Spacing();
+    section_label("TIMELINE - SIGNED RECEIVE SKEW");
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = 170.0f;
+    const float lx = p.x + 74.0f;
+    const float rx = p.x + width - 12.0f;
+    const float ty = p.y + 8.0f;
+    const float by = p.y + height - 8.0f;
+    if (rx > lx + 10.0f) {
+        dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + width, p.y + height),
+                          kColCard, 4.0f);
+        dl->AddRect(ImVec2(p.x, p.y), ImVec2(p.x + width, p.y + height),
+                    kColBorder, 4.0f);
+        double range_us = 1000.0;
+        std::size_t first = 0;
+        for (; first + 1 < h.fd_count; ++first) {
+            const std::uint64_t cutoff =
+                static_cast<std::uint64_t>(g_ws.span_sec) * 1000000000ULL;
+            if (h.delta_at(h.fd_count - 1).ts_ns -
+                h.delta_at(first).ts_ns < cutoff)
+                break;
+        }
+        for (std::size_t k = first; k < h.fd_count; ++k) {
+            const double us =
+                std::fabs(static_cast<double>(h.delta_at(k).delta_ns)) /
+                1000.0;
+            if (us > range_us) range_us = us;
+        }
+        range_us *= 1.1;
+        const double t0 = static_cast<double>(h.delta_at(first).ts_ns);
+        const double t1 = static_cast<double>(
+            h.delta_at(h.fd_count - 1).ts_ns);
+        const float mid_y = (ty + by) / 2.0f;
+        if (t1 > t0)
+            dl->AddLine(ImVec2(lx, mid_y), ImVec2(rx, mid_y),
+                        kColBorder, 1.0f);
+        ImVec2 prior{};
+        bool have = false;
+        for (std::size_t k = first; k < h.fd_count; ++k) {
+            const WsFeedDelta& d = h.delta_at(k);
+            const double us = static_cast<double>(d.delta_ns) / 1000.0;
+            const float x = t1 > t0
+                ? lx + static_cast<float>((static_cast<double>(d.ts_ns) -
+                                           t0) / (t1 - t0)) * (rx - lx)
+                : (lx + rx) / 2.0f;
+            const float y = mid_y - static_cast<float>(
+                us / range_us) * (mid_y - ty);
+            if (have) dl->AddLine(prior, ImVec2(x, y), kColInfo, 1.2f);
+            prior = ImVec2(x, y);
+            have = true;
+        }
+        char top[32], bot[32], zero[32];
+        std::snprintf(top, sizeof(top), "%+.0f ms", range_us / 1000.0);
+        std::snprintf(bot, sizeof(bot), "%+.0f ms", -range_us / 1000.0);
+        std::snprintf(zero, sizeof(zero), "0");
+        dl->AddText(ImVec2(p.x + 4.0f, ty), kColMutedFg, top);
+        dl->AddText(ImVec2(p.x + 4.0f, by - 14.0f), kColMutedFg, bot);
+        dl->AddText(ImVec2(p.x + 4.0f, mid_y - 7.0f), kColMutedFg, zero);
+        dl->AddText(ImVec2(lx, by + 4.0f), kColMutedFg,
+                    "older -> newest");
+    }
+    ImGui::Dummy(ImVec2(width, height));
+
+    ImGui::Spacing();
+    section_label("HISTOGRAM - SIGNED SKEW BUCKETS");
+    static const char* kBinLabel[13] = {
+        "< -100 ms", "-100..-50", "-50..-20", "-20..-10", "-10..-5",
+        "-5..-2", "-2..+2", "+2..5", "+5..10", "+10..20",
+        "+20..50", "+50..100", "> +100 ms"};
+    static const double kBinEdge[12] = {
+        -100.0, -50.0, -20.0, -10.0, -5.0, -2.0,
+        2.0, 5.0, 10.0, 20.0, 50.0, 100.0};
+    std::uint32_t bins[13]{};
+    const auto bin_of = [](double us) {
+        for (int i = 0; i < 12; ++i)
+            if (us < kBinEdge[i]) return i;
+        return 12;
+    };
+    for (std::size_t k = 0; k < h.fd_count; ++k)
+        ++bins[bin_of(static_cast<double>(h.delta_at(k).delta_ns) /
+                      1000.0)];
+    std::uint32_t max_bin = 1;
+    for (const std::uint32_t v : bins)
+        if (v > max_bin) max_bin = v;
+    if (ImGui::BeginTable("ws_feed_hist", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("bucket",
+                                 ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn("count",
+                                 ImGuiTableColumnFlags_WidthFixed, 64.0f);
+        ImGui::TableSetupColumn("share",
+                                 ImGuiTableColumnFlags_WidthFixed, 72.0f);
+        ImGui::TableSetupColumn("bar",
+                                  ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < 13; ++i) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(kBinLabel[i]);
+            ImGui::TableNextColumn();
+            right_text("%u", bins[i]);
+            ImGui::TableNextColumn();
+            right_text("%.1f%%", h.fd_count > 0
+                               ? 100.0 * static_cast<double>(bins[i]) /
+                                     static_cast<double>(h.fd_count)
+                               : 0.0);
+            ImGui::TableNextColumn();
+            ImGui::ProgressBar(
+                static_cast<float>(bins[i]) /
+                    static_cast<float>(max_bin),
+                ImVec2(220, 12), "");
+        }
+        ImGui::EndTable();
+    }
+
+    if (g_feed_rows.size() > 1) {
+        ImGui::Spacing();
+        section_label("SESSION SUMMARY - summary_feed.csv");
+        ImGui::TextDisabled("Matching provider labels are highlighted. "
+                            "A positive avg means A arrived later (B led).");
+        if (ImGui::BeginTable("ws_feed_summary", 7,
+                              ImGuiTableFlags_Borders |
+                                  ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_ScrollY |
+                                  ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("provider a",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     150.0f);
+            ImGui::TableSetupColumn("provider b",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     150.0f);
+            ImGui::TableSetupColumn("samples",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     80.0f);
+            ImGui::TableSetupColumn("a lead",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     80.0f);
+            ImGui::TableSetupColumn("b lead",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     80.0f);
+            ImGui::TableSetupColumn("avg us",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     96.0f);
+            ImGui::TableSetupColumn("last us",
+                                     ImGuiTableColumnFlags_WidthFixed,
+                                     96.0f);
+            ImGui::TableHeadersRow();
+            const std::size_t limit =
+                std::min<std::size_t>(g_feed_rows.size(), 33);
+            for (std::size_t r = 1; r < limit; ++r) {
+                const auto& cols = g_feed_rows[r];
+                if (cols.size() < 2) continue;
+                const bool match =
+                    (std::strcmp(cols[0].c_str(), e.fast.source) == 0 &&
+                     std::strcmp(cols[1].c_str(), e.slow.source) == 0) ||
+                    (std::strcmp(cols[0].c_str(), e.slow.source) == 0 &&
+                     std::strcmp(cols[1].c_str(), e.fast.source) == 0);
+                ImGui::TableNextRow();
+                if (match)
+                    ImGui::TableSetBgColor(
+                        ImGuiTableBgTarget_RowBg0,
+                        IM_COL32(0x38, 0xBD, 0xF8, 40));
+                for (int c = 0; c < 7; ++c) {
+                    ImGui::TableNextColumn();
+                    if (c < static_cast<int>(cols.size()))
+                        ImGui::TextUnformatted(cols[c].c_str());
+                    else
+                        ImGui::TextDisabled("-");
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+}
+
+void draw_ws_discovery(const hft::UiEngineMeta& e,
+                       const hft::UiTradesBlob& blob, bool journal_ok) {
+    struct DiscBucket {
+        const char* label = "";
+        double      lo_ms = 0.0;
+        double      hi_ms = 0.0;
+    };
+    static const DiscBucket kDefs[9] = {
+        {"< 100 ms", 0.0, 100.0},
+        {"100..250 ms", 100.0, 250.0},
+        {"250..500 ms", 250.0, 500.0},
+        {"500..999 ms", 500.0, 1000.0},
+        {"1..2 s", 1000.0, 2000.0},
+        {"2..5 s", 2000.0, 5000.0},
+        {"5..10 s", 5000.0, 10000.0},
+        {"10..30 s", 10000.0, 30000.0},
+        {">= 30 s", 30000.0, 1.0e300},
+    };
+    struct DiscAgg {
+        std::uint32_t n = 0;
+        std::uint32_t wins = 0;
+        std::uint32_t zero_slip = 0;
+        double        pnl_points = 0.0;
+        double        pnl_currency = 0.0;
+    };
+    DiscAgg buckets[9]{};
+    std::uint32_t n = 0;
+    std::uint32_t wins = 0;
+    std::uint32_t under_100 = 0;
+    std::uint32_t under_1s = 0;
+    std::uint32_t zero_slip = 0;
+    std::uint32_t fast_loss = 0;
+    double sum_points = 0.0;
+    double sum_currency = 0.0;
+    double sum_hold = 0.0;
+    std::array<double, hft::kUiTradesRing> holds{};
+
+    if (journal_ok) {
+        for (std::uint32_t i = 0; i < blob.count; ++i) {
+            const hft::UiTradeRow& r = blob.rows[i];
+            if (std::strcmp(r.engine, e.name) != 0) continue;
+            const double hold = r.hold_ms > 0.0 ? r.hold_ms : 0.0;
+            if (n < hft::kUiTradesRing) holds[n] = hold;
+            const bool win = r.pnl_currency > 0.0;
+            const bool flat_slip =
+                r.entry_slip_pts <= 0.005 && r.exit_slip_pts <= 0.005;
+            ++n;
+            if (win) ++wins;
+            if (hold < 100.0) ++under_100;
+            if (hold < 1000.0) ++under_1s;
+            if (flat_slip) ++zero_slip;
+            if (hold < 1000.0 && r.pnl_currency < 0.0) ++fast_loss;
+            sum_points += r.pnl_points;
+            sum_currency += r.pnl_currency;
+            sum_hold += hold;
+            int b = 0;
+            for (int k = 0; k < 9; ++k) {
+                if (hold >= kDefs[k].lo_ms && hold < kDefs[k].hi_ms) {
+                    b = k;
+                    break;
+                }
+            }
+            ++buckets[b].n;
+            buckets[b].pnl_points += r.pnl_points;
+            buckets[b].pnl_currency += r.pnl_currency;
+            if (win) ++buckets[b].wins;
+            if (flat_slip) ++buckets[b].zero_slip;
+        }
+    }
+
+    ImGui::TextWrapped("Trades Discovery - %s / %s (confirmed-close window)",
+                       e.name, e.symbol);
+    ImGui::TextDisabled("Win means realized account-currency P&L > 0. "
+                        "Zero slip means entry and exit adverse slippage "
+                        "both 0. Fast means hold < 1 s.");
+    if (!journal_ok) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "Trade journal v1 is absent - relaunch hft_mvp "
+                           "with this build to collect discovery data.");
+    } else if (n == 0) {
+        ImGui::TextDisabled("No confirmed closes yet for this processor.");
+    }
+
+    if (ImGui::BeginTable("ws_disc_sum", 2,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("metric", ImGuiTableColumnFlags_WidthFixed,
+                                230.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        const auto row = [&](const char* k, const char* v) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", k);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(v);
+        };
+        char b0[128], b1[128], b2[128], b3[128], b4[128], b5[128];
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("confirmed closes");
+        ImGui::TableNextColumn();
+        right_text("%u", n);
+        std::snprintf(b0, sizeof b0, "%.1f%% (%u)",
+                      n ? 100.0 * under_100 / n : 0.0, under_100);
+        row("hold < 100 ms", b0);
+        std::snprintf(b1, sizeof b1, "%.1f%% (%u)",
+                      n ? 100.0 * under_1s / n : 0.0, under_1s);
+        row("hold < 1 s", b1);
+        std::snprintf(b2, sizeof b2, "%.1f%% (%u)",
+                      n ? 100.0 * zero_slip / n : 0.0, zero_slip);
+        row("zero adverse slip (entry+exit)", b2);
+        std::snprintf(b3, sizeof b3, "%.1f%% (%u)",
+                      n ? 100.0 * wins / n : 0.0, wins);
+        row("win rate", b3);
+        std::snprintf(b4, sizeof b4, "%.1f ms",
+                      n ? sum_hold / n : 0.0);
+        row("average hold", b4);
+        std::snprintf(b5, sizeof b5, "%+.2f pt / %+.2f",
+                      n ? sum_points / n : 0.0,
+                      n ? sum_currency / n : 0.0);
+        row("average P&L per close", b5);
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    section_label("HOLD-DURATION BUCKETS");
+    if (ImGui::BeginTable("ws_disc_buckets", 7,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("hold");
+        ImGui::TableSetupColumn("trades");
+        ImGui::TableSetupColumn("share");
+        ImGui::TableSetupColumn("win %");
+        ImGui::TableSetupColumn("avg pt");
+        ImGui::TableSetupColumn("avg $");
+        ImGui::TableSetupColumn("zero slip %");
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < 9; ++i) {
+            const DiscAgg& a = buckets[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(kDefs[i].label);
+            ImGui::TableNextColumn();
+            right_text("%u", a.n);
+            ImGui::TableNextColumn();
+            right_text("%.1f%%", n ? 100.0 * a.n / n : 0.0);
+            ImGui::TableNextColumn();
+            right_text("%.1f", a.n ? 100.0 * a.wins / a.n : 0.0);
+            ImGui::TableNextColumn();
+            right_text("%+.2f", a.n ? a.pnl_points / a.n : 0.0);
+            ImGui::TableNextColumn();
+            right_text("%+.2f", a.n ? a.pnl_currency / a.n : 0.0);
+            ImGui::TableNextColumn();
+            right_text("%.1f", a.n ? 100.0 * a.zero_slip / a.n : 0.0);
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Button("EXPORT DISCOVERY CSV", ImVec2(190, 26))) {
+        SYSTEMTIME sys{};
+        GetSystemTime(&sys);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      sys.wYear, sys.wMonth, sys.wDay, sys.wHour,
+                      sys.wMinute, sys.wSecond);
+        const std::string path =
+            ui_state_dir() + "\\discovery_" + ws_safe_tag(e.name) + "_" +
+            stamp + ".csv";
+        std::ofstream out(path, std::ios::trunc);
+        if (!out) {
+            g_disc_export_status = "CSV not saved: cannot open " + path;
+        } else {
+            out << "metric,value\n";
+            out << "engine," << e.name << "\n";
+            out << "symbol," << e.symbol << "\n";
+            out << "journal," << (journal_ok ? "v1" : "audit-fallback")
+                << "\n";
+            out << "confirmed_closes," << n << "\n";
+            out << "hold_lt_100ms_pct,"
+                << (n ? 100.0 * under_100 / n : 0.0) << "\n";
+            out << "hold_lt_1s_pct,"
+                << (n ? 100.0 * under_1s / n : 0.0) << "\n";
+            out << "zero_slip_pct,"
+                << (n ? 100.0 * zero_slip / n : 0.0) << "\n";
+            out << "win_pct," << (n ? 100.0 * wins / n : 0.0)
+                << "\n";
+            out << "fast_loss_pct,"
+                << (n ? 100.0 * fast_loss / n : 0.0) << "\n";
+            out << "avg_hold_ms," << (n ? sum_hold / n : 0.0) << "\n";
+            out << "avg_points," << (n ? sum_points / n : 0.0) << "\n";
+            out << "avg_currency," << (n ? sum_currency / n : 0.0)
+                << "\n";
+            out << "bucket,trades,share_pct,wins,win_pct,"
+                   "avg_points,avg_currency,zero_slip_pct\n";
+            for (int i = 0; i < 9; ++i) {
+                const DiscAgg& a = buckets[i];
+                out << kDefs[i].label << ',' << a.n << ','
+                    << (n ? 100.0 * a.n / n : 0.0) << ',' << a.wins
+                    << ',' << (a.n ? 100.0 * a.wins / a.n : 0.0)
+                    << ',' << (a.n ? a.pnl_points / a.n : 0.0)
+                    << ',' << (a.n ? a.pnl_currency / a.n : 0.0)
+                    << ',' << (a.n ? 100.0 * a.zero_slip / a.n : 0.0)
+                    << '\n';
+            }
+            g_disc_export_status = out
+                ? "saved " + std::to_string(n) + " closes -> " + path
+                : "CSV write failed: " + path;
+        }
+    }
+    if (!g_disc_export_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", g_disc_export_status.c_str());
+    }
+    ImGui::SameLine(0.0f, 18.0f);
+    if (ImGui::Button("READ summary_trades.csv", ImVec2(220, 26)))
+        (void)read_trace_csv("summary_trades.csv", g_disc_rows,
+                            g_disc_rows_status, 64);
+    if (!g_disc_rows_status.empty())
+        ImGui::TextDisabled("%s", g_disc_rows_status.c_str());
+    if (!g_disc_rows.empty()) {
+        ImGui::Spacing();
+        section_label("SESSION SUMMARY - summary_trades.csv");
+            const auto& header = g_disc_rows[0];
+        std::size_t engine_row = g_disc_rows.size();
+        for (std::size_t r = 1; r < g_disc_rows.size(); ++r) {
+            if (!g_disc_rows[r].empty() &&
+                std::strcmp(g_disc_rows[r][0].c_str(), e.name) == 0) {
+                engine_row = r;
+                break;
+            }
+        }
+        if (engine_row >= g_disc_rows.size()) {
+            ImGui::TextDisabled("No row for %s in this session summary.",
+                                e.name);
+        } else if (ImGui::BeginTable("ws_disc_session", 2,
+                                     ImGuiTableFlags_Borders |
+                                         ImGuiTableFlags_RowBg |
+                                         ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("field",
+                                     ImGuiTableColumnFlags_WidthFixed, 170.0f);
+            ImGui::TableSetupColumn(
+                "value", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            const auto& values = g_disc_rows[engine_row];
+            const std::size_t count =
+                std::min<std::size_t>(header.size(), values.size());
+            for (std::size_t c = 0; c < count; ++c) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", header[c].c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(values[c].c_str());
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("toxic_pct uses all closes as the denominator "
+                            "and only the fast losing closes as numerator; "
+                            "slow losses cannot raise it.");
+    }
+}
+
 void draw_ws_log(const hft::UiEngineMeta& e) {
     static bool all_engines = false;
     ImGui::Checkbox("All engines", &all_engines);
@@ -2921,7 +3771,8 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 7);
     ImGui::SetNextItemWidth(240);
     ImGui::Combo("Workspace view", &g_opts.ws_view,
-                 "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0", 7);
+                 "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0"
+                 "Feed\0Discovery\0", 9);
     ImGui::RadioButton("30 s", &g_ws.span_sec, 30);
     ImGui::SameLine();
     ImGui::RadioButton("60 s", &g_ws.span_sec, 60);
@@ -2953,6 +3804,11 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::TextDisabled("The isolated runner keeps its own log and never "
                         "writes the live UI bridge.");
     ImGui::TextDisabled("Reports: %s\\state\\reports", bt_work_dir().c_str());
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Trace dir (S20 summaries)", g_opts.trace_dir,
+                     sizeof(g_opts.trace_dir));
+    ImGui::TextDisabled("Feed/Discovery reads summary_feed.csv and "
+                            "summary_trades.csv here; read-only.");
 
     ImGui::Spacing();
     section_label("ENGINE IDENTITY - READ ONLY");
@@ -3001,6 +3857,717 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
                         "S23 Alerts.");
 }
 
+bool read_whole_file(const std::string& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+    return in.good() || in.eof();
+}
+
+double json_num_field(const std::string& text, const char* key) {
+    const std::string pat = std::string("\"") + key + "\"";
+    std::size_t at = text.find(pat);
+    if (at == std::string::npos) return 0.0;
+    at = text.find(':', at + pat.size());
+    if (at == std::string::npos) return 0.0;
+    const char* begin = text.c_str() + at + 1;
+    char* end = nullptr;
+    const double vats = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(vats)) return 0.0;
+    return vats;
+}
+
+std::string bt_report_dir() { return bt_work_dir() + "\\state\\reports"; }
+std::string bt_summary_path() {
+    return bt_report_dir() + "\\backtest_summary.json";
+}
+std::string bt_trades_path() { return bt_report_dir() + "\\backtest_trades.csv"; }
+std::string bt_baseline_path() {
+    return ui_state_dir() + "\\backtest_baseline.json";
+}
+
+void bt_parse_summary_file(const std::string& path, BtReport& rep) {
+    std::string text;
+    if (!read_whole_file(path, text)) return;
+    if (text.find("\"net_pnl\"") == std::string::npos) return;
+    rep.summary_ok = true;
+    rep.ticks = json_num_field(text, "ticks");
+    rep.bad_ticks = json_num_field(text, "bad_ticks");
+    rep.trades_n = json_num_field(text, "trades");
+    rep.pairs = json_num_field(text, "pairs");
+    rep.wins = json_num_field(text, "wins");
+    rep.win_rate = json_num_field(text, "win_rate_pct");
+    rep.gross = json_num_field(text, "gross_pnl");
+    rep.fees = json_num_field(text, "fees");
+    rep.net = json_num_field(text, "net_pnl");
+    rep.max_dd = json_num_field(text, "max_drawdown");
+    rep.sharpe = json_num_field(text, "sharpe_per_trade");
+    rep.avg_points = json_num_field(text, "avg_points");
+    rep.open_positions = json_num_field(text, "open_positions");
+    rep.pending_entries = json_num_field(text, "pending_entries");
+    rep.seed = json_num_field(text, "seed");
+    rep.latency_ms = json_num_field(text, "latency_ms");
+    rep.close_latency_ms = json_num_field(text, "close_latency_ms");
+    rep.slippage = json_num_field(text, "slippage_points");
+    rep.max_slippage = json_num_field(text, "max_slippage_points");
+    rep.zero_slip = json_num_field(text, "zero_slip_pct");
+    rep.fee_per_lot = json_num_field(text, "fee_per_lot");
+    rep.commission = json_num_field(text, "commission_per_lot");
+    rep.orphan_ms = json_num_field(text, "orphan_timeout_ms");
+}
+
+bool bt_load_report(BtReport& rep) {
+    rep = BtReport{};
+    bt_parse_summary_file(bt_summary_path(), rep);
+    std::ifstream in(bt_trades_path());
+    if (in) {
+        std::string line;
+        if (std::getline(in, line)) {
+            while (std::getline(in, line) &&
+                   rep.trades.size() < 20000) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const auto c = parse_csv_line(line);
+                if (c.size() < 15) continue;
+                BtTradeRow r{};
+                r.entry_ns = static_cast<std::uint64_t>(
+                    std::strtoll(c[0].c_str(), nullptr, 10));
+                r.exit_ns = static_cast<std::uint64_t>(
+                    std::strtoll(c[1].c_str(), nullptr, 10));
+                r.symbol = c[2];
+                r.side = c[3];
+                r.lots = std::strtoll(c[4].c_str(), nullptr, 10);
+                r.entry_px = std::strtoll(c[5].c_str(), nullptr, 10);
+                r.exit_px = std::strtoll(c[6].c_str(), nullptr, 10);
+                r.points = std::strtoll(c[7].c_str(), nullptr, 10);
+                r.pnl = std::strtod(c[8].c_str(), nullptr);
+                r.fees = std::strtod(c[9].c_str(), nullptr);
+                r.net = std::strtod(c[10].c_str(), nullptr);
+                r.venue = std::strtoll(c[11].c_str(), nullptr, 10);
+                r.engine = c[12];
+                r.leg = c[13];
+                r.reason = c[14];
+                rep.trades.push_back(std::move(r));
+            }
+            rep.trades_ok = !rep.trades.empty();
+            if (!rep.trades.empty()) {
+                std::vector<std::pair<std::uint64_t, std::size_t>> order;
+                order.reserve(rep.trades.size());
+                for (std::size_t i = 0; i < rep.trades.size(); ++i)
+                    order.emplace_back(rep.trades[i].exit_ns, i);
+                std::sort(order.begin(), order.end());
+                rep.equity.reserve(order.size());
+                double cumulative = 0.0;
+                double peak = 0.0;
+                for (const auto& entry : order) {
+                    cumulative += rep.trades[entry.second].net;
+                    if (cumulative > peak) peak = cumulative;
+                    const double dd = peak - cumulative;
+                    if (dd > rep.equity_max_dd) rep.equity_max_dd = dd;
+                    rep.equity.push_back(cumulative);
+                }
+            }
+        }
+    }
+    g_bt_load_status = rep.summary_ok
+        ? "summary loaded: " + bt_summary_path()
+        : "summary missing: " + bt_summary_path();
+    if (rep.trades_ok)
+        g_bt_load_status += "  |  " + std::to_string(rep.trades.size()) +
+                            " trade rows";
+    return rep.summary_ok || rep.trades_ok;
+}
+
+void bt_scan_traces() {
+    g_bt_trace_n = 0;
+    g_bt_trace_status.clear();
+    const std::string dir = trim_ws(g_opts.trace_dir);
+    std::error_code ec;
+    if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
+        g_bt_trace_status = "trace dir not found: " + dir;
+        return;
+    }
+    std::vector<std::string> found;
+    for (std::filesystem::directory_iterator it(dir, ec), end;
+         it != end && !ec && found.size() < 64; ++it) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string leaf = it->path().filename().string();
+        const std::string ext = it->path().extension().string();
+        if (ext == ".ticks" || ext == ".tfx" || ext == ".TFX")
+            found.push_back(it->path().string());
+        (void)leaf;
+    }
+    std::sort(found.begin(), found.end());
+    for (const auto& p : found) {
+        if (g_bt_trace_n >= static_cast<int>(g_bt_traces.size())) break;
+        g_bt_traces[g_bt_trace_n] = p;
+        g_bt_trace_pick[g_bt_trace_n] = false;
+        ++g_bt_trace_n;
+    }
+    g_bt_trace_status =
+        "found " + std::to_string(g_bt_trace_n) + " trace input(s) in " + dir;
+}
+
+std::string bt_number(double v) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.6f", v);
+    return buf;
+}
+
+std::string bt_command_ticks() {
+    std::string combined = trim_ws(g_opts.bt_ticks);
+    for (int i = 0; i < g_bt_trace_n; ++i) {
+        if (!g_bt_trace_pick[i]) continue;
+        if (!combined.empty()) combined += ';';
+        combined += g_bt_traces[i];
+    }
+    return combined;
+}
+
+bool bt_order_matches(const BtTradeRow& r) {
+    if (g_bt_filter[0] == '\0') return true;
+    return contains_ci(r.symbol.c_str(), g_bt_filter) ||
+           contains_ci(r.side.c_str(), g_bt_filter) ||
+           contains_ci(r.engine.c_str(), g_bt_filter) ||
+           contains_ci(r.leg.c_str(), g_bt_filter) ||
+           contains_ci(r.reason.c_str(), g_bt_filter);
+}
+
+std::string bt_make_baseline() {
+    if (!g_bt_cur.summary_ok)
+        return "baseline not saved: load a completed report first";
+    std::error_code ec;
+    std::filesystem::copy_file(
+        bt_summary_path(), bt_baseline_path(),
+        std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) return "baseline failed: " + ec.message();
+    g_bt_base = BtReport{};
+    bt_parse_summary_file(bt_baseline_path(), g_bt_base);
+    return "baseline saved -> " + bt_baseline_path();
+}
+
+void draw_bt_orders(const BtReport& rep) {
+    ImGui::SetNextItemWidth(220);
+    ImGui::InputTextWithHint("##bt_filter", "filter symbol / side / leg / reason",
+                             g_bt_filter, IM_ARRAYSIZE(g_bt_filter));
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(70, 24))) g_bt_filter[0] = '\0';
+    ImGui::SameLine(0.0f, 18.0f);
+    if (ImGui::Button("EXPORT ORDERS CSV", ImVec2(170, 24))) {
+        SYSTEMTIME sys{};
+        GetSystemTime(&sys);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      sys.wYear, sys.wMonth, sys.wDay, sys.wHour,
+                      sys.wMinute, sys.wSecond);
+        const std::string path =
+            ui_state_dir() + "\\backtest_orders_" + stamp + ".csv";
+        std::ofstream out(path, std::ios::trunc);
+        std::uint32_t written = 0;
+        if (out) {
+            out << "entry_ts,exit_ts,symbol,side,lots,entry_px,exit_px,"
+                   "points,pnl,fees,net,venue,engine,leg,reason\n";
+            for (const BtTradeRow& r : rep.trades) {
+                if (!bt_order_matches(r)) continue;
+                out << r.entry_ns << ',' << r.exit_ns << ','
+                    << r.symbol << ',' << r.side << ',' << r.lots << ','
+                    << r.entry_px << ',' << r.exit_px << ',' << r.points
+                    << ',' << r.pnl << ',' << r.fees << ',' << r.net
+                    << ',' << r.venue << ',' << r.engine << ',' << r.leg
+                    << ',' << r.reason << '\n';
+                ++written;
+            }
+            g_bt_export_status = out
+                ? "saved " + std::to_string(written) + " rows -> " + path
+                : "write failed: " + path;
+        } else {
+            g_bt_export_status = "cannot open " + path;
+        }
+    }
+    if (!g_bt_export_status.empty()) ImGui::TextDisabled("%s", g_bt_export_status.c_str());
+
+    if (ImGui::BeginTable("bt_orders_tbl", 14,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY |
+                              ImGuiTableFlags_ScrollX |
+                              ImGuiTableFlags_SizingFixedFit,
+                          ImVec2(0, 235))) {
+        ImGui::TableSetupColumn("exit utc",
+                                 ImGuiTableColumnFlags_WidthFixed, 80.0f);
+        ImGui::TableSetupColumn("symbol", ImGuiTableColumnFlags_WidthFixed, 88.0f);
+        ImGui::TableSetupColumn("side", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+        ImGui::TableSetupColumn("lots", ImGuiTableColumnFlags_WidthFixed, 58.0f);
+        ImGui::TableSetupColumn("entry", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+        ImGui::TableSetupColumn("exit", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+        ImGui::TableSetupColumn("pts", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+        ImGui::TableSetupColumn("pnl", ImGuiTableColumnFlags_WidthFixed, 66.0f);
+        ImGui::TableSetupColumn("fees", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+        ImGui::TableSetupColumn("net", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+        ImGui::TableSetupColumn("venue", ImGuiTableColumnFlags_WidthFixed, 50.0f);
+        ImGui::TableSetupColumn("engine", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+        ImGui::TableSetupColumn("leg", ImGuiTableColumnFlags_WidthFixed, 50.0f);
+        ImGui::TableSetupColumn("reason",
+                                 ImGuiTableColumnFlags_WidthFixed, 92.0f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        std::uint32_t shown = 0;
+        for (int i = static_cast<int>(rep.trades.size()) - 1; i >= 0; --i) {
+            const BtTradeRow& r = rep.trades[i];
+            if (!bt_order_matches(r)) continue;
+            ++shown;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            char ts[16];
+            format_utc_short(r.exit_ns, ts, sizeof(ts));
+            ImGui::TextDisabled("%s", ts);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.symbol.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.side.c_str());
+            ImGui::TableNextColumn();
+            char lots[32];
+            std::snprintf(lots, sizeof(lots), "%lld.%02lld",
+                          static_cast<long long>(r.lots / 100),
+                          static_cast<long long>(std::llabs(r.lots % 100)));
+            right_text("%s", lots);
+            ImGui::TableNextColumn();
+            char epx[32], xpx[32];
+            std::snprintf(epx, sizeof(epx), "%lld.%05lld",
+                          static_cast<long long>(r.entry_px / 1000),
+                          static_cast<long long>(
+                              std::llabs(r.entry_px % 1000)));
+            std::snprintf(xpx, sizeof(xpx), "%lld.%05lld",
+                          static_cast<long long>(r.exit_px / 1000),
+                          static_cast<long long>(
+                              std::llabs(r.exit_px % 1000)));
+            right_text("%s", epx);
+            ImGui::TableNextColumn();
+            right_text("%s", xpx);
+            ImGui::TableNextColumn();
+            right_text("%lld", static_cast<long long>(r.points));
+            ImGui::TableNextColumn();
+            right_text("%+.2f", r.pnl);
+            ImGui::TableNextColumn();
+            right_text("%.2f", r.fees);
+            ImGui::TableNextColumn();
+            right_text("%+.2f", r.net);
+            ImGui::TableNextColumn();
+            right_text("%lld", static_cast<long long>(r.venue));
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.engine.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.leg.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.reason.c_str());
+        }
+        if (shown == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled(rep.trades.empty()
+                                    ? "No trade rows in the report."
+                                    : "Filter matched no rows.");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void draw_bt_equity(const BtReport& rep) {
+    if (rep.equity.size() < 2) {
+        ImGui::TextDisabled("Equity curve needs at least two closed legs.");
+        return;
+    }
+    double min_v = rep.equity[0];
+    double max_v = rep.equity[0];
+    for (const double v : rep.equity) {
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    if (min_v > 0.0) min_v = 0.0;
+    if (max_v < 0.0) max_v = 0.0;
+    const double span = (std::max)(1.0e-9, max_v - min_v);
+    char info[192];
+    std::snprintf(info, sizeof(info),
+                  "closed legs %zu   final net %+.2f   peak %+.2f   "
+                  "curve max DD %.2f",
+                  rep.equity.size(), rep.equity.back(), max_v,
+                  rep.equity_max_dd);
+    ImGui::TextDisabled("%s", info);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = 230.0f;
+    const float lx = p.x + 74.0f;
+    const float rx = p.x + width - 12.0f;
+    const float ty = p.y + 8.0f;
+    const float by = p.y + height - 8.0f;
+    dl->AddRectFilled(ImVec2(p.x, p.y),
+                      ImVec2(p.x + width, p.y + height), kColCard, 4.0f);
+    dl->AddRect(ImVec2(p.x, p.y), ImVec2(p.x + width, p.y + height),
+                kColBorder, 4.0f);
+    const auto yof = [&](double v) {
+        return by - static_cast<float>(
+            (v - min_v) / span) * (by - ty);
+    };
+    const float zero_y = yof(0.0);
+    dl->AddLine(ImVec2(lx, zero_y), ImVec2(rx, zero_y), kColBorder, 1.0f);
+    const std::size_t n = rep.equity.size();
+    const std::size_t stride = (std::max<std::size_t>)(1, n / 800);
+    ImVec2 prior{};
+    bool have = false;
+    for (std::size_t k = 0; k < n; k += stride) {
+        const float x = lx + static_cast<float>(
+            static_cast<double>(k) /
+            static_cast<double>((std::max<std::size_t>)(1, n - 1))) *
+            (rx - lx);
+        const ImVec2 cur(x, yof(rep.equity[k]));
+        if (have) dl->AddLine(prior, cur, kColInfo, 1.3f);
+        prior = cur;
+        have = true;
+    }
+    if (have && n > 0) {
+        const float x = rx;
+        const ImVec2 cur(x, yof(rep.equity[n - 1]));
+        dl->AddLine(prior, cur, kColInfo, 1.3f);
+    }
+    char top[32], bot[32];
+    std::snprintf(top, sizeof(top), "%+.1f", max_v);
+    std::snprintf(bot, sizeof(bot), "%+.1f", min_v);
+    dl->AddText(ImVec2(p.x + 4.0f, ty), kColMutedFg, top);
+    dl->AddText(ImVec2(p.x + 4.0f, by - 14.0f), kColMutedFg, bot);
+    dl->AddText(ImVec2(lx, by + 4.0f), kColMutedFg, "oldest -> newest");
+    ImGui::Dummy(ImVec2(width, height));
+    if (rep.max_dd > 0.0) {
+        char warn[128];
+        std::snprintf(warn, sizeof(warn),
+                      "Report max drawdown %.2f (summary field).",
+                      rep.max_dd);
+        ImGui::TextDisabled("%s", warn);
+    }
+}
+
+void draw_bt_gap(const BtReport& rep) {
+    if (rep.trades.empty()) {
+        ImGui::TextDisabled("No closed legs in the report.");
+        return;
+    }
+    static const char* kLabel[11] = {
+        "< -20", "-20..-10", "-10..-5", "-5..-2", "-2..0",
+        "0", "0..2", "2..5", "5..10", "10..20", "> 20"};
+    std::uint32_t count[11]{};
+    std::uint32_t wins[11]{};
+    double net_sum[11]{};
+    long long pts_sum[11]{};
+    long long pts_total = 0;
+    double net_total = 0.0;
+    for (const BtTradeRow& r : rep.trades) {
+        const long long p = r.points;
+        const int b = p < -20 ? 0 : p < -10 ? 1 : p < -5 ? 2
+                      : p < -2 ? 3 : p < 0 ? 4 : p == 0 ? 5
+                      : p < 2 ? 6 : p < 5 ? 7 : p < 10 ? 8
+                      : p < 20 ? 9 : 10;
+        ++count[b];
+        if (r.net > 0.0) ++wins[b];
+        net_sum[b] += r.net;
+        pts_sum[b] += p;
+        pts_total += p;
+        net_total += r.net;
+    }
+    const std::size_t n = rep.trades.size();
+    char head[192];
+    std::snprintf(head, sizeof(head),
+                  "legs %zu   points sum %+lld   net sum %+.2f   "
+                  "avg points %+.2f",
+                  n, pts_total, net_total,
+                  static_cast<double>(pts_total) /
+                      static_cast<double>(n));
+    ImGui::TextDisabled("%s", head);
+    ImGui::TextDisabled("Gap view is realized leg points from the report, "
+                        "not a quote-to-quote spread series.");
+    if (ImGui::BeginTable("bt_gap_tbl", 5,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("points bucket");
+        ImGui::TableSetupColumn("legs");
+        ImGui::TableSetupColumn("share");
+        ImGui::TableSetupColumn("sum points");
+        ImGui::TableSetupColumn("avg net");
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < 11; ++i) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(kLabel[i]);
+            ImGui::TableNextColumn();
+            right_text("%u", count[i]);
+            ImGui::TableNextColumn();
+            right_text("%.1f%%", n ? 100.0 * count[i] / n : 0.0);
+            ImGui::TableNextColumn();
+            right_text("%+lld", pts_sum[i]);
+            ImGui::TableNextColumn();
+            right_text("%+.2f", count[i] ? net_sum[i] / count[i] : 0.0);
+        }
+        ImGui::EndTable();
+    }
+}
+
+void draw_bt_compare(const BtReport& cur, const BtReport& base) {
+    if (!base.summary_ok) {
+        ImGui::TextDisabled("No baseline yet. Press SET CURRENT AS BASELINE "
+                            "after a run.");
+        return;
+    }
+    const auto numrow = [&](const char* key, double c, double b) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", key);
+        ImGui::TableNextColumn();
+        right_text("%.6g", c);
+        ImGui::TableNextColumn();
+        right_text("%.6g", b);
+        ImGui::TableNextColumn();
+        right_text("%+.6g", c - b);
+    };
+    section_label("AGGREGATE");
+    if (ImGui::BeginTable("bt_cmp_agg", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("metric");
+        ImGui::TableSetupColumn("current");
+        ImGui::TableSetupColumn("baseline");
+        ImGui::TableSetupColumn("delta");
+        ImGui::TableHeadersRow();
+        numrow("ticks", cur.ticks, base.ticks);
+        numrow("bad ticks", cur.bad_ticks, base.bad_ticks);
+        numrow("trades", cur.trades_n, base.trades_n);
+        numrow("pairs", cur.pairs, base.pairs);
+        numrow("wins", cur.wins, base.wins);
+        numrow("win rate %", cur.win_rate, base.win_rate);
+        numrow("gross", cur.gross, base.gross);
+        numrow("fees", cur.fees, base.fees);
+        numrow("net", cur.net, base.net);
+        numrow("max drawdown", cur.max_dd, base.max_dd);
+        numrow("sharpe", cur.sharpe, base.sharpe);
+        numrow("avg points", cur.avg_points, base.avg_points);
+        numrow("open positions", cur.open_positions, base.open_positions);
+        numrow("pending entries", cur.pending_entries, base.pending_entries);
+        ImGui::EndTable();
+    }
+    section_label("EXECUTION MODEL (config + overrides)");
+    if (ImGui::BeginTable("bt_cmp_model", 4,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("metric");
+        ImGui::TableSetupColumn("current");
+        ImGui::TableSetupColumn("baseline");
+        ImGui::TableSetupColumn("delta");
+        ImGui::TableHeadersRow();
+        numrow("open latency ms", cur.latency_ms, base.latency_ms);
+        numrow("close latency ms", cur.close_latency_ms, base.close_latency_ms);
+        numrow("slip base pts", cur.slippage, base.slippage);
+        numrow("slip max pts", cur.max_slippage, base.max_slippage);
+        numrow("zero slip %", cur.zero_slip, base.zero_slip);
+        numrow("fee per lot", cur.fee_per_lot, base.fee_per_lot);
+        numrow("commission per lot", cur.commission, base.commission);
+        numrow("orphan timeout ms", cur.orphan_ms, base.orphan_ms);
+        numrow("seed", cur.seed, base.seed);
+        ImGui::EndTable();
+    }
+    char verdict[192];
+    std::snprintf(verdict, sizeof(verdict),
+                  "net delta %+.2f  |  trade delta %+.0f  |  "
+                  "win-rate delta %+.2f pp",
+                  cur.net - base.net,
+                  cur.trades_n - base.trades_n,
+                  cur.win_rate - base.win_rate);
+    ImGui::TextDisabled("%s", verdict);
+    if (ImGui::Button("EXPORT COMPARE CSV", ImVec2(170, 24))) {
+        SYSTEMTIME sys{};
+        GetSystemTime(&sys);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      sys.wYear, sys.wMonth, sys.wDay, sys.wHour,
+                      sys.wMinute, sys.wSecond);
+        const std::string path =
+            ui_state_dir() + "\\backtest_compare_" + stamp + ".csv";
+        std::ofstream out(path, std::ios::trunc);
+        if (!out) {
+            g_bt_cmp_status = "CSV not saved: cannot open " + path;
+        } else {
+            out << "metric,current,baseline,delta\n";
+            out << "ticks," << cur.ticks << ',' << base.ticks << ','
+                << cur.ticks - base.ticks << "\n";
+            out << "trades," << cur.trades_n << ',' << base.trades_n << ','
+                << cur.trades_n - base.trades_n << "\n";
+            out << "pairs," << cur.pairs << ',' << base.pairs << ','
+                << cur.pairs - base.pairs << "\n";
+            out << "wins," << cur.wins << ',' << base.wins << ','
+                << cur.wins - base.wins << "\n";
+            out << "win_rate_pct," << cur.win_rate << ',' << base.win_rate
+                << ',' << cur.win_rate - base.win_rate << "\n";
+            out << "gross_pnl," << cur.gross << ',' << base.gross << ','
+                << cur.gross - base.gross << "\n";
+            out << "fees," << cur.fees << ',' << base.fees << ','
+                << cur.fees - base.fees << "\n";
+            out << "net_pnl," << cur.net << ',' << base.net << ','
+                << cur.net - base.net << "\n";
+            out << "max_drawdown," << cur.max_dd << ',' << base.max_dd
+                << ',' << cur.max_dd - base.max_dd << "\n";
+            out << "sharpe_per_trade," << cur.sharpe << ',' << base.sharpe
+                << ',' << cur.sharpe - base.sharpe << "\n";
+            out << "avg_points," << cur.avg_points << ',' << base.avg_points
+                << ',' << cur.avg_points - base.avg_points << "\n";
+            out << "open_latency_ms," << cur.latency_ms << ','
+                << base.latency_ms << ',' << cur.latency_ms - base.latency_ms
+                << "\n";
+            out << "close_latency_ms," << cur.close_latency_ms << ','
+                << base.close_latency_ms << ','
+                << cur.close_latency_ms - base.close_latency_ms << "\n";
+            out << "max_slippage_points," << cur.max_slippage << ','
+                << base.max_slippage << ','
+                << cur.max_slippage - base.max_slippage << "\n";
+            out << "zero_slip_pct," << cur.zero_slip << ','
+                << base.zero_slip << ',' << cur.zero_slip - base.zero_slip
+                << "\n";
+            g_bt_cmp_status = out ? "saved -> " + path
+                                  : "write failed: " + path;
+        }
+    }
+    if (!g_bt_cmp_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", g_bt_cmp_status.c_str());
+    }
+}
+
+void draw_bt_results() {
+    static bool was_running = false;
+    if (!g_bt_baseline_tried) {
+        g_bt_baseline_tried = true;
+        bt_parse_summary_file(bt_baseline_path(), g_bt_base);
+    }
+
+    ImGui::Spacing();
+    section_label("RESULTS - state/reports");
+    if (ImGui::Button("LOAD RESULTS", ImVec2(120, 26))) {
+        BtReport loaded;
+        if (bt_load_report(loaded)) g_bt_cur = std::move(loaded);
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!g_bt_cur.summary_ok);
+    if (ImGui::Button("SET AS BASELINE", ImVec2(140, 26)))
+        g_bt_cmp_status = bt_make_baseline();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("CLEAR BASELINE", ImVec2(130, 26))) {
+        std::error_code ec;
+        std::filesystem::remove(bt_baseline_path(), ec);
+        g_bt_base = BtReport{};
+        g_bt_cmp_status = ec ? "clear failed: " + ec.message()
+                            : "baseline cleared";
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", g_bt_load_status.empty()
+                              ? "no report loaded"
+                              : g_bt_load_status.c_str());
+    if (!g_bt_cmp_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", g_bt_cmp_status.c_str());
+    }
+
+    if (was_running && !g_bt.running && g_bt.exit_code == 0) {
+        BtReport loaded;
+        if (bt_load_report(loaded)) g_bt_cur = std::move(loaded);
+    }
+    was_running = g_bt.running;
+
+    if (!g_bt_cur.summary_ok && !g_bt_cur.trades_ok) {
+        ImGui::TextDisabled("No reports loaded. Run once, then LOAD RESULTS "
+                            "or let exit 0 reload them automatically.");
+        return;
+    }
+
+    if (!g_bt_cur.summary_ok) {
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+            "summary JSON missing - KPI panel is marked unavailable, not "
+            "zero. Trade rows below come from backtest_trades.csv.");
+    }
+    char a[48], b[48], c[48];
+    const auto row3 = [&](const char* k1, const char* v1, const char* k2,
+                          const char* v2, const char* k3, const char* v3) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", k1);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(v1);
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", k2);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(v2);
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", k3);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(v3);
+    };
+    if (g_bt_cur.summary_ok &&
+        ImGui::BeginTable("bt_kpi", 6, ImGuiTableFlags_Borders |
+                                          ImGuiTableFlags_RowBg |
+                                          ImGuiTableFlags_SizingStretchProp)) {
+        std::snprintf(a, sizeof(a), "%.0f", g_bt_cur.ticks);
+        std::snprintf(b, sizeof(b), "%.0f", g_bt_cur.trades_n);
+        std::snprintf(c, sizeof(c), "%.0f", g_bt_cur.pairs);
+        row3("ticks", a, "trades", b, "pairs", c);
+        std::snprintf(a, sizeof(a), "%.0f", g_bt_cur.wins);
+        std::snprintf(b, sizeof(b), "%.2f%%", g_bt_cur.win_rate);
+        std::snprintf(c, sizeof(c), "%.0f", g_bt_cur.bad_ticks);
+        row3("wins", a, "win rate", b, "bad ticks", c);
+        std::snprintf(a, sizeof(a), "%+.2f", g_bt_cur.gross);
+        std::snprintf(b, sizeof(b), "%.2f", g_bt_cur.fees);
+        std::snprintf(c, sizeof(c), "%+.2f", g_bt_cur.net);
+        row3("gross", a, "fees", b, "net", c);
+        std::snprintf(a, sizeof(a), "%.2f", g_bt_cur.max_dd);
+        std::snprintf(b, sizeof(b), "%.2f", g_bt_cur.sharpe);
+        std::snprintf(c, sizeof(c), "%+.2f", g_bt_cur.avg_points);
+        row3("max DD", a, "sharpe", b, "avg points", c);
+        std::snprintf(a, sizeof(a), "%.0f", g_bt_cur.open_positions);
+        std::snprintf(b, sizeof(b), "%.0f", g_bt_cur.pending_entries);
+        std::snprintf(c, sizeof(c), "%.0f", g_bt_cur.seed);
+        row3("open", a, "pending", b, "seed", c);
+        std::snprintf(a, sizeof(a), "%.1f", g_bt_cur.latency_ms);
+        std::snprintf(b, sizeof(b), "%.1f", g_bt_cur.close_latency_ms);
+        std::snprintf(c, sizeof(c), "%.1f", g_bt_cur.max_slippage);
+        row3("open ms", a, "close ms", b, "max slip", c);
+        std::snprintf(a, sizeof(a), "%.2f", g_bt_cur.zero_slip);
+        std::snprintf(b, sizeof(b), "%.4f", g_bt_cur.fee_per_lot);
+        std::snprintf(c, sizeof(c), "%.4f", g_bt_cur.commission);
+        row3("zero slip %", a, "fee/lot", b, "comm/lot", c);
+        ImGui::EndTable();
+    }
+
+    if (ImGui::BeginTabBar("bt_result_views")) {
+        if (ImGui::BeginTabItem("Orders")) {
+            draw_bt_orders(g_bt_cur);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Equity")) {
+            draw_bt_equity(g_bt_cur);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Gap")) {
+            draw_bt_gap(g_bt_cur);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Compare")) {
+            draw_bt_compare(g_bt_cur, g_bt_base);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+}
+
 void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
     (void)s;
     ImGui::TextUnformatted("Backtester");
@@ -3033,6 +4600,51 @@ void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                         "directories; separate multiple inputs with ';'.");
 
     ImGui::Spacing();
+    section_label("TRACE INPUTS - S20 PER PROVIDER");
+    if (ImGui::Button("SCAN TRACE DIR", ImVec2(140, 24)))
+        bt_scan_traces();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", g_bt_trace_status.empty()
+                              ? "scan to list .ticks / .tfx inputs"
+                              : g_bt_trace_status.c_str());
+    ImGui::SetNextItemWidth(560);
+    ImGui::InputText("Trace dir", g_opts.trace_dir,
+                     sizeof(g_opts.trace_dir));
+    if (g_bt_trace_n > 0) {
+        ImGui::BeginChild("bt_traces", ImVec2(0, 92),
+                          ImGuiChildFlags_Borders);
+        for (int i = 0; i < g_bt_trace_n; ++i) {
+            char id[24];
+            std::snprintf(id, sizeof(id), "##trace%d", i);
+            bool picked = g_bt_trace_pick[i];
+            if (ImGui::Checkbox(id, &picked))
+                g_bt_trace_pick[i] = picked;
+            ImGui::SameLine();
+            ImGui::TextUnformatted(g_bt_traces[i].c_str());
+        }
+        ImGui::EndChild();
+    }
+
+    ImGui::Spacing();
+    section_label("EXECUTION MODEL OVERRIDE - ALL VENUES");
+    ImGui::Checkbox("Apply what-if overrides", &g_opts.bt_model_override);
+    ImGui::BeginDisabled(!g_opts.bt_model_override);
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputDouble("Open ms", &g_opts.bt_open_ms, 0.0, 0.0, "%.1f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputDouble("Close ms", &g_opts.bt_close_ms, 0.0, 0.0, "%.1f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputDouble("Max slip", &g_opts.bt_max_slip, 0.0, 0.0, "%.1f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputDouble("Zero slip %", &g_opts.bt_zero_slip, 0.0, 0.0,
+                       "%.2f");
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("Config slippage/fees/seed stay; overrides pass as "
+                        "--open-ms --close-ms --max-slip --zero-slip-pct.");
+    ImGui::Spacing();
     ImGui::BeginDisabled(g_bt.running);
     if (ImGui::Button("RUN ISOLATED BACKTEST", ImVec2(210, 32)))
         bt_start();
@@ -3059,10 +4671,15 @@ void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
     }
 
     ImGui::Spacing();
+    ImGui::BeginChild("bt_results_box", ImVec2(0, 320),
+                      ImGuiChildFlags_Borders);
+    draw_bt_results();
+    ImGui::EndChild();
+
     section_label("CAPTURED OUTPUT - READ ONLY");
     ImGui::SameLine();
     ImGui::Checkbox("Follow", &g_bt_follow);
-    ImGui::BeginChild("bt_log", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("bt_log", ImVec2(0, 170), ImGuiChildFlags_Borders);
     if (g_bt.log.empty()) {
         ImGui::TextDisabled(
             g_bt.running
@@ -3186,6 +4803,12 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
             draw_ws_orders(e, g_trades_blob, g_trades_seen);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Discovery", nullptr,
+                                ws_view_flags(WsView_Discovery))) {
+            g_ws.view = g_opts.ws_view = WsView_Discovery;
+            draw_ws_discovery(e, g_trades_blob, g_trades_seen);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Log", nullptr,
                                 ws_view_flags(WsView_Log))) {
             g_ws.view = g_opts.ws_view = WsView_Log;
@@ -3197,6 +4820,12 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
             g_ws.view = g_opts.ws_view = WsView_Debug;
             draw_ws_debug(s, m, e, meta_fresh, live, ns, observer,
                           can_control, ui_now);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Feed", nullptr,
+                                ws_view_flags(WsView_Feed))) {
+            g_ws.view = g_opts.ws_view = WsView_Feed;
+            draw_ws_feed_compare(e, g_ws_hist[sel], ui_now);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Settings", nullptr,

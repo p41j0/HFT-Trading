@@ -969,6 +969,17 @@ read-only. Working directory proses anak adalah
 `...\backtest\state\reports\`; CLI tetap memakai CWD shell. **STOP**
 menghentikan hanya proses anak itu; menutup UI juga menghentikannya.
 
+**SCAN TRACE DIR** membaca `Trace dir` (default `state/trace`) dan
+mencentang file `.ticks`/`.tfx` yang ikut dirun. **EXECUTION MODEL OVERRIDE**
+mengirim `--open-ms`, `--close-ms`, `--max-slip`, `--zero-slip-pct`; nilai
+berlaku untuk semua venue, sementara slippage/fee/seed config tetap. Report
+JSON merekam nilai efektif. **RESULTS** menampilkan aggregate KPI dan tab
+**Orders** / **Equity** / **Gap** dari `state\reports`, dengan EXPORT CSV.
+**SET AS BASELINE** menyalin summary ke
+`%LOCALAPPDATA%\hft-platform\backtest_baseline.json`; **Compare** menampilkan
+current vs baseline dan `EXPORT COMPARE CSV`. Tidak ada file yang ditulis ke
+repo.
+
 Model eksekusi: entry diisi pada tick venue leg pertama setelah
 `backtest_latency_ms` (default 150 ms) di sisi BBO + `backtest_slippage_points`
 (default 2); exit memakai mark BBO venue → bid−slip (buy) / ask+slip (sell).

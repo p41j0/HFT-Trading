@@ -24,10 +24,14 @@ Live-verified on demo accounts (2026-11-21..23):
   with filters/CSV, UI-P1/P2 per-processor workspace (rail, per-provider
   Datafeed Analyse with average spread and TPS peak, 10 Hz price/gap chart
   with levels/markers/Save Trace, fill-level Orders journal with
-  slippage/Execution/Execution2/P50/P95/CSV, audit log, paused tick-gate matrix
-  with CSV export, read-only UTC Schedule), persistent layout presets/options
-  outside the repo, and an isolated `hft_backtest` runner (separate process,
-  captured output; no second `hft_mvp`). Commands remain one path in Processors:
+  slippage/Execution/Execution2/P50/P95/CSV, Trades Discovery buckets with a
+  read-only S20 summary reader, provider Feed compare with skew timeline and
+  histogram, audit log, paused tick-gate matrix with CSV export, read-only UTC
+  Schedule), persistent layout presets/options outside the repo, and an
+  isolated `hft_backtest` runner (separate process, captured output, trace
+  selection, all-venue execution-model overrides, Orders/Equity/Gap report
+  views, baseline compare, CSV exports; no second `hft_mvp`). Commands remain
+  one path in Processors:
   START/STOP, Pause/Resume entries, and press-and-hold FLATTEN engine/PAIR/ALL.
   S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-
   encrypted connection profiles are stored OUTSIDE the repo. Connections also carries
@@ -344,8 +348,10 @@ attach and live fills are not tested).
   entry/exit/requested prices, entry and exit adverse slippage, Execution and
   Execution2 fill latency, hold time, realized points/currency and close
   reason. The workspace Orders tab derives P50/P95 and exports the filtered
-  rows as CSV; an older engine without the mapping falls back to the audit ring
-  and labels the journal as off. Frozen v2/meta v1 layouts are not changed.
+  rows as CSV; Discovery derives hold buckets, under-100 ms / under-1 s share,
+  zero-slip share and win rate per bucket from the same window. An older engine
+  without the mapping falls back to the audit ring and labels the journal as
+  off. Frozen v2/meta v1 layouts are not changed.
 - Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
   reference venue ids in addition to the primary `fast_venue_id`;
   `signal_venues` adds reference-only SIGNAL providers that refresh the same

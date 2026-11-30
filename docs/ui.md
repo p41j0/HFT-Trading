@@ -11,8 +11,9 @@ without it. UI-P0 is the safety/correctness batch: no fake identity, no fake
 zeroes, no one-click flatten, deterministic control of which window can
 command the engine, and enough feed/guard diagnostics to understand a
 standstill without reading logs. UI-P1 adds a per-processor workspace
-(Overview / Chart / Orders / Log / Debug / Settings); the UI-P1/P2 remainder
-adds the read-only UTC **Schedule** view, persistent **Options** presets and an
+(Overview / Chart / Orders / Discovery / Log / Debug / Feed / Settings) and a
+fill-level Orders journal; the rest of UI-P1/P2 adds the read-only UTC
+**Schedule** view, persistent **Options** presets and an
 **isolated Backtester** launcher. Connections holds named MT5/cTrade profiles
 and START TRADING; every command path stays in Processors: one controller,
 arm-to-confirm, no duplicate flatten.
@@ -38,9 +39,9 @@ part of this UI and have no hidden screen or command path.
 |  Connections: MT5/cTrade profiles + Strategy Trading / START TRADING      |
 |  Orders / Audit: newest-first trail, engine/kind/text filters, hold, copy,  |
 |                  CSV export, clear view                                     |
-|  Backtester: isolated hft_backtest runner, inputs, captured output          |
-|  Workspace: processor rail + Overview/Chart/Orders/Log/Debug/Settings/       |
-|             Schedule                                                        |
+|  Backtester: isolated runner, trace/model inputs, report views, compare    |
+|  Workspace: processor rail + Overview/Chart/Orders/Discovery/Log/Debug/    |
+|             Feed/Settings/Schedule                                          |
 |  Options: layout presets, startup/chart defaults, backtester paths, role    |
 +-----------------------------------------------------------------------------+
 | CPU 12%  MEM 8%  DISK 28%  |  DEMO cfix  |  engine XAUUSDs/A  |  PID 12345    |
@@ -230,6 +231,19 @@ there is still exactly one control path.
   P50/P95 for Execution, Execution2 and hold; filter and **EXPORT CSV** write
   under `%LOCALAPPDATA%\hft-platform`. Older engines fall back to the
   audit-derived lifecycle (newest 250) and say so instead of showing zeros.
+- **Discovery** — trades discovery from the same confirmed-close journal:
+  hold-duration buckets (`< 100 ms` through `>= 30 s`), share under 100 ms
+  and under 1 s, zero-slip share (entry and exit adverse slip both 0), win
+  rate and average points/currency per bucket, plus **EXPORT CSV**. A
+  read-only **SESSION SUMMARY** reader parses the engine's S20
+  `summary_trades.csv` (13 columns) from the trace directory and shows the
+  row for the selected engine.
+- **Feed** — provider speed compare for the selected engine: provider A =
+  fast, provider B = slow, signed skew timeline, absolute lead p50/p95,
+  A-ahead/B-ahead counts, 13-bin histogram and **EXPORT SKEW CSV**. One
+  sample is taken whenever either newest tick stamp changes; it is a
+  receive-clock skew sample, not a matched update pair. **READ
+  summary_feed.csv** shows the engine-side session averages.
 - **Log** — engine and global system events, newest 300, with an
   **All engines** switch and the shared text filter.
 - **Debug** — raw bridge values (namespace/role, snapshot/meta age, build,
@@ -510,16 +524,38 @@ snapshot and cannot write the command ring.
   before spawn; relative paths resolve from the UI working directory and are
   passed to the child as absolute paths. Trace inputs share the host receive
   clock, so the CLI merges them chronologically.
+- **TRACE INPUTS**: `SCAN TRACE DIR` lists `.ticks`/`.tfx` files under the
+  configured trace directory (default `state/trace`); checked files are
+  appended to the tick list for that run. The directory is persisted with the
+  other UI preferences, never in engine config.
+- **EXECUTION MODEL OVERRIDE** (what-if, all venues): open ms, close ms,
+  max adverse slip and zero-slip percent. The UI passes
+  `--open-ms --close-ms --max-slip --zero-slip-pct`; config slippage/fees/seed
+  stay in force, and `max-slip` is clamped up to the venue base slip so the
+  effective model stays valid. The report JSON records the effective values.
 - Working directory `%LOCALAPPDATA%\hft-platform\backtest`; stdout+stderr go
   to `backtest_last.log` in the UI state directory (read-only captured view
   in the tab). Reports are produced under
   `%LOCALAPPDATA%\hft-platform\backtest\state\reports`.
+- **RESULTS** reads `backtest_summary.json` and `backtest_trades.csv`:
+  aggregate KPI strip (ticks/trades/pairs/wins/win rate, gross/fees/net, max
+  DD, Sharpe, avg points, open/pending, seed, effective execution model) and
+  tabs **Orders**, **Equity**, **Gap**. Orders is the per-leg table with a
+  filter and CSV export; Equity is cumulative net by close time; Gap is the
+  realized leg-points distribution. **LOAD RESULTS** re-reads the reports,
+  and a clean exit 0 reloads automatically.
+- **SET AS BASELINE** copies the current summary to
+  `%LOCALAPPDATA%\hft-platform\backtest_baseline.json`; the Compare view shows
+  current vs baseline for aggregates and the effective execution model, with
+  `EXPORT COMPARE CSV`. **CLEAR BASELINE** removes that file. Nothing is
+  written into the repo.
 - Status shows PID, elapsed time, exit code and the last run log; **STOP**
   terminates only the spawned child. Closing the UI stops it too.
 - Paths are persisted by **Options**, not in engine config.
 - The CLI remains equivalent:
-  `hft_backtest <config.json> <file_or_dir> [file_or_dir ...]` (reports then
-  land under the CLI working directory's `state\reports`).
+  `hft_backtest <config.json> <file_or_dir> ... [--open-ms N]
+  [--close-ms N] [--max-slip N] [--zero-slip-pct N]` (reports then land under
+  the CLI working directory's `state\reports`).
 
 ## Bridge protocol
 
@@ -673,6 +709,19 @@ and similar ASCII are expected (the name is appended verbatim).
   P&L; EXPORT CSV must match the row. An older engine without
   `hft_ui_trades_v1` must show the audit fallback and the journal-off sentence,
   never zeroed percentiles.
+- Discovery/Feed: Discovery bucket counts must sum to the Orders count and its
+  EXPORT must not invent a percentile when the journal is absent. Feed waits
+  for both tick stamps, histogram bins must sum to the sample count, and
+  EXPORT SKEW must match the visible p50/p95; READ `summary_feed.csv` must
+  point at the engine trace directory or say `not found`. Neither tab sends a
+  command.
+- Backtester results: run with `--open-ms`/`--close-ms`/`--max-slip`/
+  `--zero-slip-pct`; the summary JSON must show the same effective model for
+  the fallback and every venue. LOAD RESULTS must fill the KPI strip and the
+  Orders/Equity/Gap views from that run; SET AS BASELINE then a second run must
+  show finite deltas in Compare and write only under LOCALAPPDATA. STOP must
+  leave the live engine snapshot advancing and `tasklist` must show no
+  second `hft_mvp`.
 - Schedule: enable a short window in an isolated namespace; the engine prints
   `SCHEDULE ...`, the UI Schedule tab shows the same state, next boundary and
   news windows. `--check-config` reports the effective window. An old engine
@@ -709,7 +758,21 @@ and similar ASCII are expected (the name is appended verbatim).
 - The Orders table reads the engine's additive `hft_ui_trades_v1` ring (newest
   256 confirmed closes). Before this mapping exists it falls back to the
   512-entry UI audit ring and says so; neither is a broker ticket archive, and
-  P&L fields are display copies of the engine's exact integers.
+  P&L fields are display copies of the engine's exact integers. Discovery uses
+  that same 256-row window; it is not the full session history.
+- Feed Speed Compare is a UI sampling view. It records a skew sample when the
+  newest fast or slow tick stamp changes (about 10 Hz observation), labels the
+  direction from the shared receive clock, and never fabricates a matched
+  update pair. It is not the engine S20 `summary_feed.csv` counter; the READ
+  button shows that file separately and only when pointed at the trace dir.
+- Trades Discovery's SESSION SUMMARY is a read-only parse of the first 64 rows
+  of `summary_trades.csv` and assumes the documented 13-column schema. A
+  missing/reformatted file is reported, never replaced with zeros.
+- The Backtester RESULT views parse `backtest_summary.json` by key and
+  `backtest_trades.csv` by the documented 15-column schema. The equity curve
+  and Gap buckets are derived from the closed legs in the report; open legs at
+  the end stay marked by the runner and are not marked to market here. The
+  compare baseline is a copy under LOCALAPPDATA and is not a broker report.
 - Schedule: named profiles and holiday dates are config-file; the workspace can
   edit the live window/timezone/holidays and per-tab link for the running engine
   only (process memory, not persisted). UTC remains the default; New York and

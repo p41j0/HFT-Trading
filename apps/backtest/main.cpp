@@ -2,6 +2,12 @@
 //
 // Usage:
 //   hft_backtest <config.json> <file_or_dir> [file_or_dir ...]
+//                [--open-ms N] [--close-ms N] [--max-slip N]
+//                [--zero-slip-pct N]
+//
+// The optional overrides apply to every venue after the config model is
+// loaded (what-if runs from the UI Backtester workspace); the effective
+// values are written to backtest_summary.json.
 //
 // Inputs:
 //   .tfx       plain TFW1 TickWriter archive (16-byte header, 64-byte records)
@@ -1460,6 +1466,92 @@ int main(int argc, char** argv) {
         std::printf(
             "  input: .tfx (TFW1), S20 provider .ticks, or a directory "
             "containing them\n");
+        std::printf(
+            "  overrides: --open-ms N --close-ms N --max-slip N "
+            "--zero-slip-pct N\n");
+        return 2;
+    }
+
+    // UI-P1 Backtester workspace: optional execution-model overrides for
+    // what-if runs. They apply to every venue after the config is loaded;
+    // the report still records the effective model. Parsing is deliberately
+    // strict so a typo never becomes a silent zero.
+    double ov_open_ms = -1.0;
+    double ov_close_ms = -1.0;
+    double ov_max_slip = -1.0;
+    double ov_zero_slip = -1.0;
+    bool   ov_open_set = false;
+    bool   ov_close_set = false;
+    bool   ov_max_set = false;
+    bool   ov_zero_set = false;
+    bool   ov_any = false;
+    std::vector<std::string> inputs;
+    const auto ov_bad = [](const char* what, int i) {
+        std::printf("backtest: bad value for %s at argument %d\n", what,
+                    i);
+    };
+    for (int i = 2; i < argc; ++i) {
+        const char* a = argv[i];
+        double* dst = nullptr;
+        bool* dst_set = nullptr;
+        const char* what = nullptr;
+        if (std::strcmp(a, "--open-ms") == 0) {
+            dst = &ov_open_ms;
+            dst_set = &ov_open_set;
+            what = "--open-ms";
+        } else if (std::strcmp(a, "--close-ms") == 0) {
+            dst = &ov_close_ms;
+            dst_set = &ov_close_set;
+            what = "--close-ms";
+        } else if (std::strcmp(a, "--max-slip") == 0) {
+            dst = &ov_max_slip;
+            dst_set = &ov_max_set;
+            what = "--max-slip";
+        } else if (std::strcmp(a, "--zero-slip-pct") == 0) {
+            dst = &ov_zero_slip;
+            dst_set = &ov_zero_set;
+            what = "--zero-slip-pct";
+        }
+        if (what != nullptr) {
+            if (i + 1 >= argc) {
+                ov_bad(what, i);
+                return 2;
+            }
+            char* end = nullptr;
+            const double v = std::strtod(argv[++i], &end);
+            if (end == argv[i] || *end != '\0' || !std::isfinite(v)) {
+                ov_bad(what, i);
+                return 2;
+            }
+            *dst = v;
+            if (dst_set != nullptr) *dst_set = true;
+            ov_any = true;
+            continue;
+        }
+        if (a[0] == '-' && a[1] == '-') {
+            std::printf("backtest: unknown option %s\n", a);
+            return 2;
+        }
+        inputs.emplace_back(a);
+    }
+    if (inputs.empty()) {
+        std::printf("backtest: no tick input\n");
+        return 2;
+    }
+    if (ov_open_set && (ov_open_ms < 0.0 || ov_open_ms > 3600000.0)) {
+        std::printf("backtest: --open-ms must be 0..3600000\n");
+        return 2;
+    }
+    if (ov_close_set && (ov_close_ms < 0.0 || ov_close_ms > 3600000.0)) {
+        std::printf("backtest: --close-ms must be 0..3600000\n");
+        return 2;
+    }
+    if (ov_max_set && (ov_max_slip < 0.0 || ov_max_slip > 9.0e15)) {
+        std::printf("backtest: --max-slip must be 0..9e15\n");
+        return 2;
+    }
+    if (ov_zero_set && (ov_zero_slip < 0.0 || ov_zero_slip > 100.0)) {
+        std::printf("backtest: --zero-slip-pct must be 0..100\n");
         return 2;
     }
 
@@ -1536,6 +1628,43 @@ int main(int argc, char** argv) {
         std::printf("backtest: %s\n", model_error.c_str());
         return 2;
     }
+    if (ov_any) {
+        const auto apply_model = [&](BacktestVenueModel& model) {
+            if (ov_open_set) model.open_latency_ms = ov_open_ms;
+            if (ov_close_set) model.close_latency_ms = ov_close_ms;
+            if (ov_max_set) model.max_slippage_points = ov_max_slip;
+            if (ov_zero_set) model.zero_slip_pct = ov_zero_slip;
+            if (model.max_slippage_points < model.slippage_points) {
+                std::printf(
+                    "backtest: max_slippage_points %.1f < slippage %.1f; "
+                    "clamped up\n",
+                    model.max_slippage_points, model.slippage_points);
+                model.max_slippage_points = model.slippage_points;
+            }
+        };
+        apply_model(sim.models.fallback);
+        for (auto& entry : sim.models.venues)
+            apply_model(entry.second);
+        if (!sim.models.fallback.valid()) {
+            std::printf("backtest: execution override rejected by model\n");
+            return 2;
+        }
+        for (const auto& entry : sim.models.venues)
+            if (!entry.second.valid()) {
+                std::printf(
+                    "backtest: execution override rejected at venue %u\n",
+                    static_cast<unsigned>(entry.first));
+                return 2;
+            }
+        std::printf(
+            "backtest: execution override open=%.1f close=%.1f "
+            "max_slip=%.1f zero_slip=%.2f%% (all venues, config "
+            "slippage/fees kept)\n",
+            sim.models.fallback.open_latency_ms,
+            sim.models.fallback.close_latency_ms,
+            sim.models.fallback.max_slippage_points,
+            sim.models.fallback.zero_slip_pct);
+    }
     sim.slip_rng = sim.models.seed;
     sim.orphan_timeout_ns =
         static_cast<Nanos>(std::llround(orphan_ms * 1e6));
@@ -1567,7 +1696,7 @@ int main(int argc, char** argv) {
     std::vector<TickData> ticks;
     std::string load_error;
     if (!load_tick_sources(
-            std::vector<std::string>(argv + 2, argv + argc), ticks,
+            inputs, ticks,
             sources, &load_error, limit)) {
         std::printf("backtest: %s\n", load_error.c_str());
         std::fclose(sim.csv);
