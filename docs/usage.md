@@ -274,8 +274,14 @@ password/token, satu `<provider>.ticks` binary per venue (header `HFTTICK1`
 untuk event SEND/REPORT. `trace_quotes_csv: 1` menambah `qu_<provider>.csv`
 per update quote. `summary_trades.csv` berisi Trades Discovery per engine:
 orders, fills, rejects, avg fill ms, fast-fill %, closed, win %, fast closed,
-win < 1 s %, toxic %, avg hold ms. `summary_feed.csv` berisi Feed Speed
-Compare per pasangan provider: samples, a_lead, b_lead, avg/last
+win < 1 s %, `fast_loss_pct` (fast losers / closes under 1 s), `toxic_pct`
+(fast losers / all closes), avg hold ms. `toxic_pct` sengaja memakai semua
+close sebagai penyebut: nilainya naik hanya bila frekuensi close cepat yang
+rugi ikut naik, bukan bila loss lambat bertambah. `fast_loss_pct` mengukur
+kualitas close cepat itu sendiri dan bernilai 0 bila tidak ada close di bawah
+1 s atau tidak ada yang rugi; cek `fast_closed` untuk membedakan keduanya.
+`summary_feed.csv` berisi Feed Speed Compare per pasangan provider:
+samples, a_lead, b_lead, avg/last
 `a_minus_b_us`; `summary.txt` adalah ringkasan yang mudah dibaca. Pasangan
 feed memakai **jam receive host yang sama** (bukan exchange), jadi skew jam
 antar broker tidak membalik hasil; delta positif berarti A datang setelah B

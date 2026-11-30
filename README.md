@@ -260,8 +260,9 @@ attach and live fills are not tested).
   per venue under `trace_dir`; `trace_quotes_csv` adds `qu_` quote CSVs and
   every session writes `db_<engine>.csv` order events. Runtime summaries
   carry Trades Discovery (order duration, fill under 1 s share, hold time,
-  win rate, toxic-loss share of the under-1 s trades) and Feed Speed Compare
-  (paired provider updates on the host receive clock, window
+  win rate, `fast_loss_pct` = fast losers / closes under 1 s, and
+  `toxic_pct` = fast losers / all closes) and Feed Speed Compare (paired
+  provider updates on the host receive clock, window
   `trace_feed_window_ms`).
 - Broker-side Real TP/SL (S8, MT5 EA bridge, off by default):
   `broker_tp_sl_enabled` sends an absolute `PROTECT` bracket for every filled

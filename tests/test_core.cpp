@@ -1821,6 +1821,82 @@ int main() {
         close.done_ns     = 2200000000LL;
         close.position_id = 55;
         tr.on_report(close, "eng");
+
+        // Two more closes make the definition testable: one fast loser and one
+        // slow loser. With the existing fast winner the expected row is
+        // closed=3, win=33.33%, fast_closed=2, win_lt_1s=50.00%,
+        // fast_loss=50.00%, toxic=33.33%.
+        OrderRequest e2{};
+        e2.venue_id    = 2;
+        e2.side        = Side::Buy;
+        e2.qty         = 1;
+        e2.limit_price = 108452000;
+        e2.created_ns  = 2300000000LL;
+        std::strncpy(e2.symbol, "EURUSD", sizeof(e2.symbol) - 1);
+        tr.on_order(9, "eng", e2, 2300000000LL);
+
+        ExecutionReport fill2{};
+        fill2.client_order_id = 9;
+        std::strncpy(fill2.status, "FILLED", sizeof(fill2.status) - 1);
+        fill2.filled_qty  = 1;
+        fill2.avg_price   = 108452000;
+        fill2.done_ns     = 2600000000LL;
+        fill2.position_id = 56;
+        tr.on_report(fill2, "eng");
+
+        OrderRequest c2{};
+        c2.venue_id    = 2;
+        c2.side        = Side::Sell;
+        c2.qty         = 1;
+        c2.position_id = 56;
+        c2.created_ns  = 2650000000LL;
+        std::strncpy(c2.symbol, "EURUSD", sizeof(c2.symbol) - 1);
+        tr.on_order(10, "eng", c2, 2650000000LL);
+
+        ExecutionReport close2{};
+        close2.client_order_id = 10;
+        std::strncpy(close2.status, "FILLED", sizeof(close2.status) - 1);
+        close2.filled_qty  = 1;
+        close2.avg_price   = 108442000;
+        close2.done_ns     = 2850000000LL;
+        close2.position_id = 56;
+        tr.on_report(close2, "eng");
+
+        OrderRequest e3{};
+        e3.venue_id    = 2;
+        e3.side        = Side::Buy;
+        e3.qty         = 1;
+        e3.limit_price = 108452000;
+        e3.created_ns  = 3000000000LL;
+        std::strncpy(e3.symbol, "EURUSD", sizeof(e3.symbol) - 1);
+        tr.on_order(11, "eng", e3, 3000000000LL);
+
+        ExecutionReport fill3{};
+        fill3.client_order_id = 11;
+        std::strncpy(fill3.status, "FILLED", sizeof(fill3.status) - 1);
+        fill3.filled_qty  = 1;
+        fill3.avg_price   = 108452000;
+        fill3.done_ns     = 3800000000LL;
+        fill3.position_id = 57;
+        tr.on_report(fill3, "eng");
+
+        OrderRequest c3{};
+        c3.venue_id    = 2;
+        c3.side        = Side::Sell;
+        c3.qty         = 1;
+        c3.position_id = 57;
+        c3.created_ns  = 3900000000LL;
+        std::strncpy(c3.symbol, "EURUSD", sizeof(c3.symbol) - 1);
+        tr.on_order(12, "eng", c3, 3900000000LL);
+
+        ExecutionReport close3{};
+        close3.client_order_id = 12;
+        std::strncpy(close3.status, "FILLED", sizeof(close3.status) - 1);
+        close3.filled_qty  = 1;
+        close3.avg_price   = 108442000;
+        close3.done_ns     = 5800000000LL;
+        close3.position_id = 57;
+        tr.on_report(close3, "eng");
         tr.flush_summary();
 
         CHECK(std::filesystem::exists(dir + "/Fast.ticks"));
@@ -1842,8 +1918,11 @@ int main() {
         std::ifstream trades(dir + "/summary_trades.csv");
         const std::string t((std::istreambuf_iterator<char>(trades)),
                             std::istreambuf_iterator<char>());
-        CHECK(t.find("eng,2,1,0,500.000,100.00,1,100.00,1,100.00,0.00,600.000")
-              != std::string::npos);
+        CHECK(t.find("engine,orders,fills,rejects,avg_fill_ms,fast_fill_pct,"
+                     "closed,win_pct,fast_closed,win_lt_1s_pct,fast_loss_pct,"
+                     "toxic_pct,avg_hold_ms") != std::string::npos);
+        CHECK(t.find("eng,6,3,0,533.333,100.00,3,33.33,2,50.00,50.00,33.33,"
+                     "950.000") != std::string::npos);
 
         std::ifstream feed(dir + "/summary_feed.csv");
         const std::string f((std::istreambuf_iterator<char>(feed)),

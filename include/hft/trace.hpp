@@ -15,8 +15,10 @@
 //   fast fill ratio     fills faster than 1 s
 //   hold time           entry fill -> closing FILLED report
 //   win rate < 1 s      winning trades closed within 1 s
-//   toxic %             closed trades that lost; the < 1 s subset is the
-//                       toxic-fill signal
+//   toxic %             share of ALL closed trades that were fast (< 1 s)
+//                       losers
+//   fast-loss %         share of the under-1 s closed trades that lost; this
+//                       is the toxic-fill signal (0 when no fast close)
 //
 // Feed speed compare uses the SAME host receive clock for both providers.
 // delta = t(a) - t(b) on paired updates within trace_feed_window_ms; a_lead
@@ -392,8 +394,8 @@ private:
         std::FILE* f = std::fopen(path.c_str(), "wb");
         if (f == nullptr) return;
         std::fprintf(f, "engine,orders,fills,rejects,avg_fill_ms,fast_fill_pct,"
-                        "closed,win_pct,fast_closed,win_lt_1s_pct,toxic_pct,"
-                        "avg_hold_ms\n");
+                        "closed,win_pct,fast_closed,win_lt_1s_pct,fast_loss_pct,"
+                        "toxic_pct,avg_hold_ms\n");
         for (const auto& [name, st] : engines_) {
             const double fill_ms = st.fill_ms_n != 0
                 ? static_cast<double>(st.fill_ms_sum) /
@@ -410,12 +412,15 @@ private:
             const double toxic_pct = st.closed != 0
                 ? 100.0 * static_cast<double>(st.toxic) /
                       static_cast<double>(st.closed) : 0.0;
+            const double fast_loss_pct = st.fast_closed != 0
+                ? 100.0 * static_cast<double>(st.toxic) /
+                      static_cast<double>(st.fast_closed) : 0.0;
             const double hold_ms = st.hold_ms_n != 0
                 ? static_cast<double>(st.hold_ms_sum) /
                       static_cast<double>(st.hold_ms_n) : 0.0;
             std::fprintf(f,
                          "%s,%llu,%llu,%llu,%.3f,%.2f,%llu,%.2f,%llu,%.2f,"
-                         "%.2f,%.3f\n",
+                         "%.2f,%.2f,%.3f\n",
                          name.c_str(),
                          static_cast<unsigned long long>(st.orders),
                          static_cast<unsigned long long>(st.fills),
@@ -424,7 +429,7 @@ private:
                          static_cast<unsigned long long>(st.closed),
                          win_pct,
                          static_cast<unsigned long long>(st.fast_closed),
-                         fast_win_pct, toxic_pct, hold_ms);
+                         fast_win_pct, fast_loss_pct, toxic_pct, hold_ms);
         }
         std::fclose(f);
 
