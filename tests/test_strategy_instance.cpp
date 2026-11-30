@@ -264,6 +264,12 @@ int main() {
         p = base_preset();
         p.scheduler = "desk";
         error.clear();
+        CHECK(p.validate(&error));
+        CHECK(p.scheduler == "desk");
+
+        p = base_preset();
+        p.scheduler = "bad name";
+        error.clear();
         CHECK(!p.validate(&error));
         CHECK(has_text(error, "scheduler"));
 

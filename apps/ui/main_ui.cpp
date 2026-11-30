@@ -26,6 +26,7 @@
 
 #include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 #include "connections_ui.hpp"
+#include "schedule_ui.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1100,6 +1101,7 @@ const char* schedule_state_label(std::int32_t state) {
         case 2: return "CLOSED";
         case 3: return "NEWS BLACKOUT";
         case 4: return "INVALID";
+        case 5: return "HOLIDAY";
         default: return "UNKNOWN";
     }
 }
@@ -1108,6 +1110,7 @@ ImU32 schedule_state_color(std::int32_t state) {
     switch (state) {
         case 1: return kColPositive;
         case 3: return kColWarnFg;
+        case 5: return kColWarnFg;
         case 4: return kColNegative;
         default: return kColMutedFg;
     }
@@ -2035,8 +2038,11 @@ void format_minute_of_day(int minute, char* out, std::size_t out_len) {
 }
 
 void draw_ws_schedule(const hft::UiScheduleBlob& b, bool ok, bool fresh,
-                      hft::Nanos now) {
-    section_label("ENTRY SCHEDULE - UTC");
+                      hft::Nanos now,
+                      const hft::UiScheduleBlobV2& b2, bool v2_ok,
+                      const hft::UiInstanceBlobV3* tabs, bool tabs_ok,
+                      hft::UiScheduleEditWriter* editor, bool can_edit) {
+    section_label("ENTRY SCHEDULE - LOCAL ZONE");
     if (!ok) {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
                            "SCHEDULE MAPPING OFF");
@@ -2180,9 +2186,12 @@ void draw_ws_schedule(const hft::UiScheduleBlob& b, bool ok, bool fresh,
     }
     ImGui::Spacing();
     ImGui::TextWrapped(
-        "CLOSED and NEWS BLACKOUT block NEW entries only. Exits, TP/SL, "
-        "holding-time policies and the watchdog keep running. This view is "
-        "read-only; edit the schedule_* keys in the engine config and restart.");
+        "CLOSED, HOLIDAY and NEWS BLACKOUT block NEW entries only. Exits, "
+        "TP/SL, holding-time policies and the watchdog keep running. This "
+        "summary is read-only; the live editor below changes process memory "
+        "only and never writes the repo config.");
+    hft::ui::draw_schedule_editor(b2, v2_ok, tabs, tabs_ok, editor,
+                                 can_edit, now);
 }
 
 void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
@@ -2366,7 +2375,10 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                     bool meta_fresh, bool has_meta, bool live, bool observer,
                     bool can_control, int& sel, const char* ns,
                     std::uint64_t ui_now, const hft::UiScheduleBlob& sched,
-                    bool sched_ok, bool sched_fresh) {
+                    bool sched_ok, bool sched_fresh,
+                    const hft::UiScheduleBlobV2& sched2, bool sched2_ok,
+                    const hft::UiInstanceBlobV3& tabs, bool tabs_ok,
+                    hft::UiScheduleEditWriter* editor) {
     const float rail_w = 224.0f;
     draw_ws_rail(m, meta_fresh, sel, rail_w);
     ImGui::SameLine();
@@ -2386,7 +2398,7 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
             if (ImGui::BeginTabItem("Schedule", nullptr,
                                     ws_view_flags(WsView_Schedule))) {
                 g_ws.view = g_opts.ws_view = WsView_Schedule;
-                draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now);
+                draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now, sched2, sched2_ok, &tabs, tabs_ok, editor, can_control);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
@@ -2476,7 +2488,7 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
         if (ImGui::BeginTabItem("Schedule", nullptr,
                                 ws_view_flags(WsView_Schedule))) {
             g_ws.view = g_opts.ws_view = WsView_Schedule;
-            draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now);
+            draw_ws_schedule(sched, sched_ok, sched_fresh, ui_now, sched2, sched2_ok, &tabs, tabs_ok, editor, can_control);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -2592,6 +2604,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     BridgeLink<hft::UiReader> ui_reader(ui_bridge_ns);
     BridgeLink<hft::UiMetaReader> meta_reader(ui_bridge_ns);
     BridgeLink<hft::UiScheduleReader> sched_reader(ui_bridge_ns);
+    BridgeLink<hft::UiScheduleReaderV2> sched2_reader(ui_bridge_ns);
+    BridgeLink<hft::UiScheduleEditWriter> sched_editor(ui_bridge_ns);
     BridgeLink<hft::UiControls> ui_controls(ui_bridge_ns); // UI -> engine
     // S26: additive per-tab mapping. Missing on an older engine: the tab
     // panel simply reports "v3 off" and every v2 control keeps working.
@@ -2601,6 +2615,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
     hft::UiScheduleBlob sched{};
+    hft::UiScheduleBlobV2 sched2{};
     hft::UiInstanceBlobV3 tab_blob{};
     bool tab_seen = false;
     int  sel_tab = 0;
@@ -2707,6 +2722,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ui_reader.ensure(ui_now);
         meta_reader.ensure(ui_now);
         sched_reader.ensure(ui_now);
+        sched2_reader.ensure(ui_now);
+        sched_editor.ensure(ui_now);
         ui_controls.ensure(ui_now);
         tab_reader.ensure(ui_now);
         if (!observer) tab_controls.ensure(ui_now);
@@ -2738,6 +2755,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             sched_ok && sched.ts_ns > 0 &&
             ui_now >= static_cast<hft::Nanos>(sched.ts_ns) &&
             ui_now - static_cast<hft::Nanos>(sched.ts_ns) < 2000000000LL;
+
+        // S22 additive profile diagnostics + live editor ring.
+        const bool sched2_ok =
+            sched2_reader.valid() &&
+            sched2_reader->read_latest(sched2) &&
+            sched2.ts_ns > 0 &&
+            ui_now >= static_cast<hft::Nanos>(sched2.ts_ns) &&
+            ui_now - static_cast<hft::Nanos>(sched2.ts_ns) <
+                2000000000LL;
 
         // S26: additive per-tab snapshot. Absent/stale = v2-only view above.
         hft::UiInstanceBlobV3 tabs_new{};
@@ -4050,7 +4076,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::BeginChild("workspace", content_sz);
             if (draw_workspace(s, M, meta_fresh, has_meta, live, observer,
                                can_control, sel_engine, ui_bridge_ns, ui_now,
-                               sched, sched_ok, sched_fresh))
+                               sched, sched_ok, sched_fresh,
+                               sched2, sched2_ok, tab_blob, tab_fresh,
+                               sched_editor.operator->()))
                 current_tab = 1;
             ImGui::EndChild();
         } else if (current_tab == 6) {

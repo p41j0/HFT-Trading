@@ -1,4 +1,5 @@
 #include "hft/strategy_instance.hpp"
+#include "hft/trading_schedule.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -666,7 +667,8 @@ bool InstancePreset::validate(std::string* error) {
     if (!simple_text(group, 7))
         return bad("invalid group");
     if (scheduler.empty()) scheduler = "global";
-    if (scheduler != "global")
+    if (scheduler != "global" &&
+        !schedule_profile_name_valid(scheduler))
         return bad("unsupported scheduler link '" + scheduler + "'");
     InstanceState parsed_state{};
     if (!parse_instance_state(state, parsed_state))

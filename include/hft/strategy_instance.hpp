@@ -71,9 +71,10 @@ struct InstancePreset {
     std::string   strategy;
     std::string   symbol;
     std::string   group = "A";
-    // S20 scheduler link. "global" binds the instance to the process-wide
-    // trading schedule; an empty value is normalized to "global". A named
-    // per-instance schedule is future work and is rejected fail-closed.
+    // S20/S22 scheduler link. "global" binds the instance to the process-wide
+    // trading schedule; an empty value is normalized to "global". Any other
+    // value must be a profile declared in the engine config
+    // (schedule_profiles) and is resolved fail-closed at startup.
     std::string   scheduler = "global";
     // Last persisted lifecycle state. Loading parameters does not start the
     // instance by itself; the launcher decides whether to restore this.

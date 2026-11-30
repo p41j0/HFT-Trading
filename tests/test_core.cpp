@@ -23,6 +23,8 @@
 #include "hft/market_data.hpp"
 #include "hft/position.hpp"
 #include "hft/recovery.hpp"
+#include "hft/strategy_instance.hpp"
+#include "hft/ui_schedule.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/session_control.hpp"
@@ -3727,6 +3729,346 @@ int main() {
         CHECK(!load_backtest_models(bad_latency, {}, &models, &error));
         CHECK(!error.empty());
     }
+
+    // 64. S22 trading calendar: zone aliases, DST boundaries, date holidays,
+    // holiday state precedence and next-change in a non-UTC zone.
+    {
+        using hft::ScheduleState;
+        using hft::ScheduleZone;
+        ScheduleZone zone = ScheduleZone::London;
+        CHECK(hft::schedule_parse_zone("UTC", zone));
+        CHECK(zone == ScheduleZone::Utc);
+        CHECK(hft::schedule_parse_zone(" America/New_York ",
+                                       zone));
+        CHECK(zone == ScheduleZone::NewYork);
+        CHECK(hft::schedule_parse_zone("Europe/London", zone));
+        CHECK(zone == ScheduleZone::London);
+        CHECK(!hft::schedule_parse_zone("Asia/Tokyo", zone));
+        CHECK(std::string(hft::schedule_zone_text(
+                  ScheduleZone::NewYork)) == "America/New_York");
+
+        const auto at = [](const char* text) {
+            hft::Nanos ns = 0;
+            CHECK(hft::schedule_parse_utc_ns(text, ns));
+            return ns;
+        };
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::NewYork,
+                  at("2026-03-08T06:59:00Z")) == -300);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::NewYork,
+                  at("2026-03-08T07:00:00Z")) == -240);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::NewYork,
+                  at("2026-11-01T05:59:00Z")) == -240);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::NewYork,
+                  at("2026-11-01T06:00:00Z")) == -300);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::London,
+                  at("2026-03-29T00:59:00Z")) == 0);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::London,
+                  at("2026-03-29T01:00:00Z")) == 60);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::London,
+                  at("2026-10-25T00:59:00Z")) == 60);
+        CHECK(hft::schedule_zone_offset_min(
+                  ScheduleZone::London,
+                  at("2026-10-25T01:00:00Z")) == 0);
+
+        const hft::ScheduleConfig ny =
+            hft::schedule_from_strings_ex(
+                true, "09:30", "16:00", "Mon-Fri", "",
+                "America/New_York", "2026-12-25");
+        CHECK(ny.valid);
+        CHECK(ny.zone == ScheduleZone::NewYork);
+        // EST winter: 09:30 New York == 14:30 UTC.
+        CHECK(hft::schedule_state_at(
+                  ny, at("2026-01-05T14:29:00Z")) ==
+              ScheduleState::Closed);
+        CHECK(hft::schedule_state_at(
+                  ny, at("2026-01-05T14:30:00Z")) ==
+              ScheduleState::Open);
+        // EDT summer: 09:30 New York == 13:30 UTC.
+        CHECK(hft::schedule_state_at(
+                  ny, at("2026-07-06T13:29:00Z")) ==
+              ScheduleState::Closed);
+        CHECK(hft::schedule_state_at(
+                  ny, at("2026-07-06T13:30:00Z")) ==
+              ScheduleState::Open);
+        CHECK(hft::schedule_next_change_ns(
+                  ny, at("2026-07-06T13:00:00Z")) ==
+              at("2026-07-06T13:30:00Z"));
+        CHECK(hft::schedule_next_change_ns(
+                  ny, at("2026-01-05T14:00:00Z")) ==
+              at("2026-01-05T14:30:00Z"));
+
+        const hft::ScheduleConfig london =
+            hft::schedule_from_strings_ex(
+                true, "08:00", "16:30", "Mon-Fri", "",
+                "Europe/London", "");
+        CHECK(london.valid);
+        CHECK(hft::schedule_state_at(
+                  london, at("2026-07-06T06:59:00Z")) ==
+              ScheduleState::Closed);
+        CHECK(hft::schedule_state_at(
+                  london, at("2026-07-06T07:00:00Z")) ==
+              ScheduleState::Open);
+        CHECK(hft::schedule_state_at(
+                  london, at("2026-01-05T08:00:00Z")) ==
+              ScheduleState::Open);
+
+        const hft::ScheduleConfig hol =
+            hft::schedule_from_strings_ex(
+                true, "00:00", "00:00", "Mon-Fri",
+                "2026-12-24T12:00Z/2026-12-24T13:00Z",
+                "UTC", "12-25;07-04;02-29;2026-12-31");
+        CHECK(hol.valid);
+        CHECK(hol.holiday_count == 4);
+        // Christmas overrides a weekday, and a Saturday date too.
+        CHECK(hft::schedule_state_at(
+                  hol, at("2026-12-25T12:00:00Z")) ==
+              ScheduleState::Holiday);
+        CHECK(hft::schedule_state_at(
+                  hol, at("2027-12-25T12:00:00Z")) ==
+              ScheduleState::Holiday);
+        // Annual holiday on a Saturday is still a holiday.
+        CHECK(hft::schedule_state_at(
+                  hol, at("2026-12-31T12:00:00Z")) ==
+              ScheduleState::Holiday);
+        CHECK(hft::schedule_state_at(
+                  hol, at("2027-07-04T12:00:00Z")) ==
+              ScheduleState::Holiday);
+        // Leap-day rule is annual and only matches leap years.
+        CHECK(hft::schedule_state_at(
+                  hol, at("2028-02-29T12:00:00Z")) ==
+              ScheduleState::Holiday);
+        CHECK(hft::schedule_state_at(
+                  hol, at("2026-02-28T12:00:00Z")) ==
+              ScheduleState::Closed);
+        CHECK(hft::schedule_state_at(
+                  hol, at("2026-12-28T12:00:00Z")) ==
+              ScheduleState::Open);
+        // Absolute news blackout wins over the holiday state.
+        CHECK(hft::schedule_state_at(
+                  hol, at("2026-12-24T12:30:00Z")) ==
+              ScheduleState::Blackout);
+        CHECK(std::string(hft::schedule_state_text(
+                  ScheduleState::Holiday)) == "HOLIDAY");
+
+        hft::ScheduleConfig dup{};
+        CHECK(hft::schedule_parse_holidays(
+            "2026-12-25;2026-12-25", dup));
+        CHECK(dup.holiday_count == 1);
+        hft::ScheduleConfig bad_date{};
+        CHECK(!hft::schedule_parse_holidays(
+            "2026-02-30", bad_date));
+        CHECK(!hft::schedule_parse_holidays("2026-13-01", bad_date));
+        CHECK(!hft::schedule_parse_holidays("13-01", bad_date));
+        CHECK(hft::schedule_parse_holidays("02-29", bad_date));
+        CHECK(bad_date.holiday_count == 1);
+
+        std::string many;
+        for (int i = 0; i < 65; ++i) {
+            if (!many.empty()) many += ';';
+            char item[16];
+            std::snprintf(item, sizeof(item), "2026-%02d-%02d",
+                          1 + i % 12, 1 + i / 12);
+            many += item;
+        }
+        hft::ScheduleConfig overflow{};
+        CHECK(!hft::schedule_parse_holidays(many, overflow));
+    }
+
+    // 65. S22 named profiles: config parsing, tab link validation, and the
+    // UI holiday text codec (encoded 0=annual / YYYYMMDD=one-off).
+    {
+        const char* path = "cfg_schedule_profiles_test.json";
+        std::FILE* f = std::fopen(path, "w");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs(
+                "{\"symbols\":\"EURUSD\","
+                "\"schedule_profiles\":\"asia,london\","
+                "\"schedule.asia.enabled\":1,"
+                "\"schedule.asia.start_utc\":\"02:00\","
+                "\"schedule.asia.end_utc\":\"10:00\","
+                "\"schedule.asia.days\":\"Mon-Fri\","
+                "\"schedule.asia.timezone\":\"Europe/London\","
+                "\"schedule.asia.holidays\":\"12-25;2026-12-31\","
+                "\"schedule.asia.close_all\":1,"
+                "\"schedule.london.enabled\":0,"
+                "\"schedule.london.start_utc\":\"08:00\","
+                "\"schedule.london.end_utc\":\"16:30\","
+                "\"schedule.london.timezone\":\"America/New_York\"}",
+                f);
+            std::fclose(f);
+        }
+        const AppConfig cfg = load_app_config(path);
+        CHECK(cfg.schedule_profiles_valid);
+        CHECK(cfg.schedule_profiles.size() == 2);
+        if (cfg.schedule_profiles.size() == 2) {
+            const hft::ScheduleProfileConfig& asia =
+                cfg.schedule_profiles[0];
+            CHECK(asia.name == "asia");
+            CHECK(asia.schedule.enabled);
+            CHECK(asia.schedule.valid);
+            CHECK(asia.schedule.start_min == 120);
+            CHECK(asia.schedule.end_min == 600);
+            CHECK(asia.schedule.zone == ScheduleZone::London);
+            CHECK(asia.schedule.close_all);
+            CHECK(asia.schedule.holiday_count == 2);
+            const hft::ScheduleProfileConfig& london =
+                cfg.schedule_profiles[1];
+            CHECK(london.name == "london");
+            CHECK(!london.schedule.enabled);
+            CHECK(london.schedule.zone == ScheduleZone::NewYork);
+            CHECK(london.schedule.start_min == 480);
+            CHECK(london.schedule.end_min == 990);
+        }
+
+        hft::InstancePreset preset{};
+        preset.instance = "EURUSD/A";
+        preset.strategy = "momentum";
+        preset.symbol = "EURUSD";
+        preset.group = "A";
+        preset.trade_venue = 2;
+        preset.fast_venue = 1;
+        preset.slow_venue = 2;
+        preset.point_px = 10000;
+        preset.lot = 100;
+        std::string err;
+        preset.scheduler = "asia";
+        CHECK(preset.validate(&err));
+        preset.scheduler = "global";
+        CHECK(preset.validate(&err));
+        preset.scheduler = "bad name";
+        CHECK(!preset.validate(&err));
+        preset.scheduler = "this_profile_name_is_way_too_long";
+        CHECK(!preset.validate(&err));
+        preset.scheduler = "1starts_with_digit";
+        CHECK(!preset.validate(&err));
+
+        std::int32_t encoded[hft::kUiScheduleHolidayCap]{};
+        std::uint32_t n = hft::ui_schedule_holiday_text_parse(
+            " 2026-12-25 ; 07-04;02-29 ", encoded,
+            hft::kUiScheduleHolidayCap);
+        CHECK(n == 3);
+        if (n == 3) {
+            CHECK(encoded[0] == 20261225);
+            CHECK(encoded[1] == 704);
+            CHECK(encoded[2] == 229);
+            hft::HolidayDay day{};
+            CHECK(hft::schedule_holiday_decode(encoded[0], day));
+            CHECK(day.year == 2026 && day.month == 12 && day.day == 25);
+            CHECK(hft::schedule_holiday_decode(encoded[1], day));
+            CHECK(day.year == 0 && day.month == 7 && day.day == 4);
+        }
+        CHECK(hft::ui_schedule_holiday_text_parse(
+                  "2026-12-25;2026-12-25", encoded,
+                  hft::kUiScheduleHolidayCap) == 1);
+        CHECK(hft::ui_schedule_holiday_text_parse(
+                  "", encoded, hft::kUiScheduleHolidayCap) == 0);
+        CHECK(hft::ui_schedule_holiday_text_parse(
+                  "2026-02-30", encoded,
+                  hft::kUiScheduleHolidayCap) ==
+              hft::kUiScheduleHolidayCap + 1);
+        CHECK(hft::ui_schedule_holiday_text_parse(
+                  "13-01", encoded,
+                  hft::kUiScheduleHolidayCap) ==
+              hft::kUiScheduleHolidayCap + 1);
+        const std::string formatted =
+            hft::ui_schedule_holiday_text_format(encoded, 3);
+        CHECK(formatted == "2026-12-25;07-04;02-29");
+        hft::HolidayDay leap{};
+        CHECK(hft::schedule_holiday_encode(
+                  hft::HolidayDay{0, 2, 29}) == 229);
+        CHECK(hft::schedule_holiday_decode(229, leap));
+        CHECK(!hft::schedule_holiday_decode(20260230, leap));
+        CHECK(!hft::schedule_holiday_decode(20261301, leap));
+        std::remove(path);
+    }
+
+#ifdef _WIN32
+    // 66. S22 additive mappings round-trip.
+    {
+        hft::UiSchedulePublisherV2 publisher("s22test");
+        CHECK(publisher.valid());
+        hft::UiScheduleBlobV2 blob{};
+        blob.ts_ns = 123;
+        blob.profile_count = 2;
+        std::snprintf(blob.profiles[0].name,
+                      sizeof(blob.profiles[0].name), "%s", "global");
+        blob.profiles[0].enabled = 1;
+        blob.profiles[0].state =
+            static_cast<std::int32_t>(hft::ScheduleState::Open);
+        blob.profiles[0].start_min = 480;
+        blob.profiles[0].holiday_count = 1;
+        blob.profiles[0].holidays[0] = 1225;
+        std::snprintf(blob.profiles[1].name,
+                      sizeof(blob.profiles[1].name), "%s", "asia");
+        publisher.publish(blob);
+        hft::UiScheduleReaderV2 reader("s22test");
+        CHECK(reader.valid());
+        hft::UiScheduleBlobV2 got{};
+        CHECK(reader.read_latest(got));
+        CHECK(got.ts_ns == 123);
+        CHECK(got.profile_count == 2);
+        CHECK(std::string(got.profiles[0].name) == "global");
+        CHECK(got.profiles[0].start_min == 480);
+        CHECK(got.profiles[0].holidays[0] == 1225);
+        CHECK(std::string(got.profiles[1].name) == "asia");
+
+        hft::UiScheduleEditReader edits("s22test");
+        CHECK(edits.valid());
+        hft::UiScheduleEditWriter writer("s22test");
+        CHECK(writer.valid());
+        hft::UiScheduleEditCmd cmd{};
+        cmd.kind = hft::UiScheduleEditApplyProfile;
+        cmd.enabled = 1;
+        cmd.start_min = 120;
+        cmd.end_min = 600;
+        cmd.days_mask = 0x1F;
+        cmd.zone = static_cast<std::int32_t>(
+            hft::ScheduleZone::London);
+        cmd.close_all = 1;
+        cmd.holiday_count = 1;
+        cmd.holidays[0] = 20261225;
+        std::snprintf(cmd.profile, sizeof(cmd.profile), "%s", "asia");
+        writer.push(cmd);
+        hft::UiScheduleEditCmd out{};
+        CHECK(edits.read_next(out));
+        CHECK(out.kind == hft::UiScheduleEditApplyProfile);
+        CHECK(out.start_min == 120 && out.end_min == 600);
+        CHECK(out.days_mask == 0x1F);
+        CHECK(out.zone == 2);
+        CHECK(out.close_all == 1);
+        CHECK(out.holidays[0] == 20261225);
+        CHECK(std::string(out.profile) == "asia");
+        CHECK(!edits.read_next(out));
+
+        // A restarted engine attaches after this command and must ignore it.
+        writer.push(cmd);
+        hft::UiScheduleEditReader restarted("s22test");
+        CHECK(restarted.valid());
+        CHECK(!restarted.read_next(out));
+
+        hft::UiScheduleEditCmd assign{};
+        assign.kind = hft::UiScheduleEditAssignInstance;
+        std::snprintf(assign.profile, sizeof(assign.profile), "%s",
+                      "global");
+        std::snprintf(assign.instance, sizeof(assign.instance), "%s",
+                      "XAUUSDs/A");
+        writer.push(assign);
+        CHECK(edits.read_next(out)); // second copy queued above
+        hft::UiScheduleEditCmd got_assign{};
+        CHECK(edits.read_next(got_assign));
+        CHECK(got_assign.kind == hft::UiScheduleEditAssignInstance);
+        CHECK(std::string(got_assign.instance) == "XAUUSDs/A");
+        CHECK(std::string(got_assign.profile) == "global");
+    }
+#endif
 
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");

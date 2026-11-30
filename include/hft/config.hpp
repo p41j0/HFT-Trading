@@ -11,6 +11,13 @@
 
 namespace hft {
 
+// S22: one named entry-gate profile. Processor tabs link to "global" or to a
+// declared profile through InstancePreset::scheduler.
+struct ScheduleProfileConfig {
+    std::string    name;
+    ScheduleConfig schedule;
+};
+
 struct AppConfig {
     // Runtime mode: "replay" (deterministic, offline) or "udp" (live feed).
     std::string mode = "replay";
@@ -242,6 +249,12 @@ struct AppConfig {
     // position once (WP7 Scheduler "Close All"). Default keeps exits running
     // on their own and only blocks new entries.
     bool          schedule_close_all = false;
+    // S22: named entry-gate profiles. schedule_profiles is a CSV of safe ids;
+    // each schedule.<id>.* key uses the same semantics as the global
+    // schedule_* keys. An empty or malformed list is fatal:
+    // a tab must never fall through to "entries always open".
+    std::vector<ScheduleProfileConfig> schedule_profiles;
+    bool          schedule_profiles_valid = true;
 
     // S7: periodic EA position reconciliation (Session Control). Every
     // `emergency_reconciler_sec` the engine asks the terminal for its open

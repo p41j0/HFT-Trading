@@ -933,6 +933,18 @@ int main(int argc, char** argv) {
         std::printf("       schedule_start_utc/end_utc: HH:MM (00:00-23:59)\n");
         std::printf("       schedule_days: Mon..Sun, 1-7, *, ranges, CSV\n");
         std::printf("       schedule_news_blackouts: START/END;... ISO UTC Z\n");
+        std::printf("       schedule_timezone: UTC|America/New_York|Europe/London\n");
+        std::printf("       schedule_holidays: YYYY-MM-DD / MM-DD CSV\n");
+        return 2;
+    }
+    if (!cfg.schedule_profiles_valid) {
+        std::printf("FATAL config: invalid schedule_profiles section in %s\n",
+                    cfg_path.c_str());
+        std::printf("       schedule_profiles: up to 7 named ids "
+                    "(letters/digits/_- , 1..15 chars)\n");
+        std::printf("       per id: schedule.<id>.enabled/start_utc/"
+                    "end_utc/days/timezone/holidays/news_blackouts/"
+                    "close_all\n");
         return 2;
     }
     if (cfg.emergency_reconciler_sec < 0.0 ||
@@ -2101,20 +2113,45 @@ int main(int argc, char** argv) {
                     cfg.min_hold_sec, cfg.random_close_from_sec,
                     cfg.random_close_to_sec, cfg.max_clock_offset_ms);
         if (cfg.schedule.enabled) {
-            std::printf("  schedule   : %s window=%02d:%02d-%02d:%02d UTC "
-                        "days=0x%02X news=%u close_all=%s\n",
+            std::printf("  schedule   : %s window=%02d:%02d-%02d:%02d %s "
+                        "days=0x%02X news=%u holidays=%u close_all=%s\n",
                         hft::schedule_state_text(hft::schedule_state_at(
                             cfg.schedule, hft::now_ns())),
                         cfg.schedule.start_min / 60,
                         cfg.schedule.start_min % 60,
                         cfg.schedule.end_min / 60,
                         cfg.schedule.end_min % 60,
+                        hft::schedule_zone_text(cfg.schedule.zone),
                         static_cast<unsigned>(cfg.schedule.days_mask),
                         static_cast<unsigned>(cfg.schedule.news_count),
+                        static_cast<unsigned>(cfg.schedule.holiday_count),
                         cfg.schedule_close_all ? "on" : "off");
         } else {
-            std::printf("  schedule   : off (entries only use the other gates)\n");
+            std::printf("  schedule   : off (entries only use the other "
+                        "gates)\n");
         }
+        for (const auto& profile : cfg.schedule_profiles) {
+            std::printf("  sched[%-5s]: %s window=%02d:%02d-%02d:%02d %s "
+                        "days=0x%02X news=%u holidays=%u close_all=%s\n",
+                        profile.name.c_str(),
+                        hft::schedule_state_text(hft::schedule_state_at(
+                            profile.schedule, hft::now_ns())),
+                        profile.schedule.start_min / 60,
+                        profile.schedule.start_min % 60,
+                        profile.schedule.end_min / 60,
+                        profile.schedule.end_min % 60,
+                        hft::schedule_zone_text(profile.schedule.zone),
+                        static_cast<unsigned>(profile.schedule.days_mask),
+                        static_cast<unsigned>(
+                            profile.schedule.news_count),
+                        static_cast<unsigned>(
+                            profile.schedule.holiday_count),
+                        profile.schedule.close_all ? "on" : "off");
+        }
+        if (!cfg.schedule_profiles.empty())
+            std::printf("  sched      : %zu named profile(s); a tab links "
+                        "via its preset scheduler field\n",
+                        cfg.schedule_profiles.size());
         std::printf("  emergency  : reconcile=%.1fs resume=%.1fs%s\n",
                     cfg.emergency_reconciler_sec,
                     cfg.emergency_resume_sec,
@@ -2913,6 +2950,16 @@ int main(int argc, char** argv) {
     std::unordered_map<IStrategy*, SymbolEngine*> engine_by_strat;
     for (auto& e : engines) engine_by_strat[e->strat.get()] = e.get();
 
+    // S22: a tab may link only to the built-in global gate or to a profile
+    // declared in this config. Unknown links are dropped, never opened.
+    const auto schedule_profile_declared =
+        [&](const std::string& name) -> bool {
+            if (name.empty() || name == "global") return true;
+            for (const auto& profile : cfg.schedule_profiles)
+                if (profile.name == name) return true;
+            return false;
+        };
+
     // S3: preset-only tabs are cloned processors. They are instantiated after
     // the config roster so a saved .preset can add a tab without editing the
     // repo config. Pair strategies are rejected by the builder: their book is
@@ -2922,6 +2969,12 @@ int main(int argc, char** argv) {
     for (const auto& item : loaded_presets) {
         const hft::InstancePreset& pp = item.preset;
         if (instance_registry.find(pp.instance) != nullptr) continue;
+        if (!schedule_profile_declared(pp.scheduler)) {
+            std::puts(("WARN  preset " + pp.instance +
+                       ": scheduler link '" + pp.scheduler +
+                       "' is not declared; tab ignored").c_str());
+            continue;
+        }
         if (!pp.can_rebuild_live()) {
             std::puts(("WARN  preset " + pp.instance +
                        ": pair strategy cannot be cloned as a tab").c_str());
@@ -3643,6 +3696,31 @@ int main(int argc, char** argv) {
     hft::UiInstancePublisherV3 ui_instance_publisher(ui_bridge_ns);
     hft::UiMetaPublisher ui_meta_publisher(ui_bridge_ns); // optional diagnostics
     hft::UiSchedulePublisher ui_schedule_publisher(ui_bridge_ns);
+    hft::UiSchedulePublisherV2 ui_schedule_v2_publisher(ui_bridge_ns);
+    hft::UiScheduleEditReader ui_schedule_edit_reader(ui_bridge_ns);
+    // S22: mutable live copies. The config examples are the startup truth;
+    // the Schedule workspace can override windows/holidays/links for this run.
+    hft::ScheduleConfig live_global_schedule = cfg.schedule;
+    live_global_schedule.close_all = cfg.schedule_close_all;
+    std::vector<hft::ScheduleProfileConfig> live_schedule_profiles =
+        cfg.schedule_profiles;
+    const auto schedule_for_instance =
+        [&](const hft::StrategyInstance* inst)
+            -> const hft::ScheduleConfig* {
+        if (inst == nullptr || inst->scheduler().empty() ||
+            inst->scheduler() == "global")
+            return &live_global_schedule;
+        for (const auto& profile : live_schedule_profiles)
+            if (profile.name == inst->scheduler())
+                return &profile.schedule;
+        return nullptr;
+    };
+    const auto schedule_link_of =
+        [](const hft::StrategyInstance* inst) -> std::string {
+        if (inst == nullptr) return "global";
+        const std::string& link = inst->scheduler();
+        return link.empty() ? std::string("global") : link;
+    };
     Nanos last_ui_publish = 0;
     const Nanos t_start_ns = now_ns();
 
@@ -3822,10 +3900,18 @@ int main(int argc, char** argv) {
             st.closes = eo->closes;
             st.realized_points = eo->keeper.realized_points();
             st.realized_currency = eo->keeper.realized_pnl();
-            st.schedule_state = static_cast<std::int32_t>(
-                hft::schedule_state_at(cfg.schedule, nowp));
-            st.schedule_next_ns = hft::schedule_next_change_ns(
-                cfg.schedule, nowp);
+            const hft::ScheduleConfig* linked =
+                schedule_for_instance(eo->instance);
+            if (linked != nullptr) {
+                st.schedule_state = static_cast<std::int32_t>(
+                    hft::schedule_state_at(*linked, nowp));
+                st.schedule_next_ns =
+                    hft::schedule_next_change_ns(*linked, nowp);
+            } else {
+                st.schedule_state = static_cast<std::int32_t>(
+                    hft::ScheduleState::Invalid);
+                st.schedule_next_ns = 0;
+            }
             if (mark > 0) {
                 st.floating_points = eo->keeper.unrealized_points(mark);
                 st.floating_currency = eo->keeper.unrealized_pnl(mark);
@@ -3842,7 +3928,10 @@ int main(int argc, char** argv) {
             rows.entries_enabled = s.entries_enabled;
             rows.entries_paused = entries_paused ? 1 : 0;
             rows.provider_ready = providers_ready ? 1 : 0;
-            rows.schedule_enabled = cfg.schedule.enabled ? 1 : 0;
+            bool any_schedule = live_global_schedule.enabled;
+            for (const auto& profile : live_schedule_profiles)
+                any_schedule = any_schedule || profile.schedule.enabled;
+            rows.schedule_enabled = any_schedule ? 1 : 0;
             rows.max_instances = cfg.max_instances;
             double session_ccy = 0.0;
             double session_pts = 0.0;
@@ -4020,60 +4109,126 @@ int main(int argc, char** argv) {
         ui_audit(hft::UiAudit_Reject, eng_name, line);
     };
 
-    // S20: schedule diagnostics (optional mapping) + transition audit.
-    // The schedule gates NEW entries only; exits are never blocked.
-    hft::ScheduleState last_schedule_state = hft::ScheduleState::Disabled;
+    // S20/S22: schedule diagnostics (additive mappings), transition audit and
+    // Close All queue. The gate blocks NEW entries only; exits always run.
+    std::vector<hft::ScheduleState> last_schedule_states(
+        1 + live_schedule_profiles.size(), hft::ScheduleState::Disabled);
     Nanos last_schedule_publish = 0;
-    bool schedule_close_pending = false;
+    std::vector<std::string> schedule_close_profiles;
     const auto schedule_publish = [&]() {
         const Nanos ns = now_ns();
         if (ns - last_schedule_publish < 1000000000LL) return;
         last_schedule_publish = ns;
-        const hft::ScheduleState st = hft::schedule_state_at(cfg.schedule, ns);
-        if (st != last_schedule_state) {
-            const hft::ScheduleState prev = last_schedule_state;
-            last_schedule_state = st;
-            if (prev != hft::ScheduleState::Disabled ||
-                st != hft::ScheduleState::Disabled) {
-                char nextbuf[24] = "-";
-                const Nanos nxt = hft::schedule_next_change_ns(cfg.schedule, ns);
-                if (nxt > 0) {
-                    const std::tm tm = hft::schedule_gmtime(
-                        static_cast<std::time_t>(nxt / 1000000000LL));
-                    std::snprintf(nextbuf, sizeof(nextbuf), "%02d:%02d UTC",
-                                  tm.tm_hour, tm.tm_min);
-                }
-                char text[128];
-                std::snprintf(text, sizeof(text),
-                              "schedule %s - entries %s (next %s)",
-                              hft::schedule_state_text(st),
-                              st == hft::ScheduleState::Open ? "OPEN"
-                                                             : "BLOCKED",
-                              nextbuf);
-                ui_audit(hft::UiAudit_System, "scheduler", text);
-                std::printf("SCHEDULE %s\n", text);
-                if (cfg.schedule.enabled && cfg.schedule_close_all &&
-                    (st == hft::ScheduleState::Closed ||
-                     st == hft::ScheduleState::Blackout) &&
-                    (prev == hft::ScheduleState::Open ||
-                     prev == hft::ScheduleState::Disabled ||
-                     prev == hft::ScheduleState::Invalid)) {
-                    schedule_close_pending = true;
-                    std::printf("SCHEDULE close all queued\n");
+
+        hft::UiScheduleBlobV2 blob2{};
+        blob2.ts_ns = static_cast<std::uint64_t>(ns);
+        std::size_t total = 1 + live_schedule_profiles.size();
+        if (total > hft::kUiScheduleMaxProfiles)
+            total = hft::kUiScheduleMaxProfiles;
+        for (std::size_t i = 0; i < total; ++i) {
+            const hft::ScheduleConfig& sc =
+                i == 0 ? live_global_schedule
+                       : live_schedule_profiles[i - 1].schedule;
+            const std::string label =
+                i == 0 ? std::string("global")
+                       : live_schedule_profiles[i - 1].name;
+            const hft::ScheduleState st =
+                hft::schedule_state_at(sc, ns);
+            if (st != last_schedule_states[i]) {
+                const hft::ScheduleState prev =
+                    last_schedule_states[i];
+                last_schedule_states[i] = st;
+                if (prev != hft::ScheduleState::Disabled ||
+                    st != hft::ScheduleState::Disabled) {
+                    char nextbuf[24] = "-";
+                    const Nanos nxt =
+                        hft::schedule_next_change_ns(sc, ns);
+                    if (nxt > 0) {
+                        const std::tm tm = hft::schedule_gmtime(
+                            static_cast<std::time_t>(
+                                nxt / 1000000000LL));
+                        std::snprintf(nextbuf, sizeof(nextbuf),
+                                      "%02d:%02d UTC", tm.tm_hour,
+                                      tm.tm_min);
+                    }
+                    char text[160];
+                    std::snprintf(
+                        text, sizeof(text),
+                        "schedule [%s] %s - entries %s (next %s)",
+                        label.c_str(),
+                        hft::schedule_state_text(st),
+                        st == hft::ScheduleState::Open ? "OPEN"
+                                                       : "BLOCKED",
+                        nextbuf);
+                    std::string audit_engine = "scheduler";
+                    if (i != 0) audit_engine += ":" + label;
+                    ui_audit(hft::UiAudit_System,
+                             audit_engine, text);
+                    std::printf("SCHEDULE %s\n", text);
+                    const bool enters_blocked =
+                        st == hft::ScheduleState::Closed ||
+                        st == hft::ScheduleState::Blackout ||
+                        st == hft::ScheduleState::Holiday;
+                    if (sc.enabled && sc.close_all && enters_blocked &&
+                        (prev == hft::ScheduleState::Open ||
+                         prev == hft::ScheduleState::Disabled ||
+                         prev == hft::ScheduleState::Invalid)) {
+                        schedule_close_profiles.push_back(label);
+                        std::printf(
+                            "SCHEDULE [%s] close all queued\n",
+                            label.c_str());
+                    }
                 }
             }
+
+            hft::UiScheduleProfileV2& row = blob2.profiles[i];
+            std::snprintf(row.name, sizeof(row.name), "%s",
+                          label.c_str());
+            row.enabled = sc.enabled ? 1 : 0;
+            row.zone = static_cast<std::int32_t>(sc.zone);
+            row.state = static_cast<std::int32_t>(st);
+            row.start_min = sc.start_min;
+            row.end_min = sc.end_min;
+            row.days_mask = sc.days_mask;
+            row.close_all = sc.close_all ? 1 : 0;
+            std::uint32_t holiday_count = sc.holiday_count;
+            if (holiday_count > hft::kUiScheduleHolidayCap)
+                holiday_count = hft::kUiScheduleHolidayCap;
+            row.holiday_count = holiday_count;
+            for (std::uint32_t h = 0; h < holiday_count; ++h)
+                row.holidays[h] =
+                    hft::schedule_holiday_encode(sc.holidays[h]);
+            row.next_change_ns =
+                static_cast<std::int64_t>(
+                    hft::schedule_next_change_ns(sc, ns));
+            std::int32_t linked = 0;
+            for (const auto& inst :
+                 instance_registry.entries()) {
+                const std::string& link = inst->scheduler();
+                if ((i == 0 && (link.empty() || link == "global")) ||
+                    (i != 0 && link == label))
+                    ++linked;
+            }
+            row.instance_count = linked;
         }
+        blob2.profile_count = static_cast<std::int32_t>(total);
+        blob2.instance_count = static_cast<std::int32_t>(
+            instance_registry.size());
+        ui_schedule_v2_publisher.publish(blob2);
+
         hft::UiScheduleBlob blob{};
-        blob.ts_ns = ns;
-        blob.enabled = cfg.schedule.enabled ? 1 : 0;
-        blob.state = static_cast<std::int32_t>(st);
-        blob.next_change_ns = hft::schedule_next_change_ns(cfg.schedule, ns);
-        blob.start_min = cfg.schedule.start_min;
-        blob.end_min = cfg.schedule.end_min;
-        blob.days_mask = cfg.schedule.days_mask;
-        blob.news_count = cfg.schedule.news_count;
+        blob.ts_ns = static_cast<std::uint64_t>(ns);
+        blob.enabled = live_global_schedule.enabled ? 1 : 0;
+        blob.state = static_cast<std::int32_t>(
+            hft::schedule_state_at(live_global_schedule, ns));
+        blob.next_change_ns = hft::schedule_next_change_ns(
+            live_global_schedule, ns);
+        blob.start_min = live_global_schedule.start_min;
+        blob.end_min = live_global_schedule.end_min;
+        blob.days_mask = live_global_schedule.days_mask;
+        blob.news_count = live_global_schedule.news_count;
         for (std::uint32_t i = 0; i < blob.news_count; ++i)
-            blob.news[i] = cfg.schedule.news[i];
+            blob.news[i] = live_global_schedule.news[i];
         ui_schedule_publisher.publish(blob);
     };
 
@@ -4500,10 +4655,148 @@ int main(int argc, char** argv) {
         recon_latch_until = now + hold_ns;
     };
 
+    // S22: live scheduler edits from the additive UI sidecar. Every command
+    // is validated fail-closed; a bad window leaves the previous live config
+    // untouched. Overrides are process-memory only, never repo config.
+    const auto drain_schedule_edits = [&]() {
+        hft::UiScheduleEditCmd cmd{};
+        while (ui_schedule_edit_reader.valid() &&
+               ui_schedule_edit_reader.read_next(cmd)) {
+            if (cmd.kind == hft::UiScheduleEditApplyProfile) {
+                const std::string name = cmd.profile;
+                const bool is_global =
+                    name.empty() || name == "global";
+                if (!is_global && !schedule_profile_declared(name)) {
+                    ui_audit(hft::UiAudit_System, "scheduler",
+                             "EDIT refused - undeclared profile '" +
+                                 name + "'");
+                    continue;
+                }
+                const bool window_ok =
+                    cmd.start_min >= 0 && cmd.start_min < 1440 &&
+                    cmd.end_min >= 0 && cmd.end_min < 1440;
+                const bool days_ok =
+                    cmd.days_mask != 0 &&
+                    (cmd.days_mask & ~hft::kScheduleAllDays) == 0;
+                const bool zone_ok =
+                    cmd.zone >= static_cast<int>(
+                                    hft::ScheduleZone::Utc) &&
+                    cmd.zone <= static_cast<int>(
+                                    hft::ScheduleZone::London);
+                const bool holidays_ok =
+                    cmd.holiday_count <= hft::kUiScheduleHolidayCap;
+                bool dates_ok = holidays_ok;
+                for (std::uint32_t h = 0;
+                     dates_ok && h < cmd.holiday_count; ++h) {
+                    hft::HolidayDay day{};
+                    if (!hft::schedule_holiday_decode(
+                            cmd.holidays[h], day))
+                        dates_ok = false;
+                }
+                if (!window_ok || !days_ok || !zone_ok || !dates_ok) {
+                    ui_audit(hft::UiAudit_System, "scheduler",
+                             "EDIT refused - invalid calendar fields");
+                    std::printf(
+                        "SCHEDULE [%s] edit refused: invalid fields\n",
+                        name.empty() ? "global" : name.c_str());
+                    continue;
+                }
+                hft::ScheduleConfig updated{};
+                updated.enabled = cmd.enabled != 0;
+                updated.valid = true;
+                updated.start_min = cmd.start_min;
+                updated.end_min = cmd.end_min;
+                updated.days_mask = cmd.days_mask;
+                updated.zone =
+                    static_cast<hft::ScheduleZone>(cmd.zone);
+                updated.close_all = cmd.close_all != 0;
+                updated.holiday_count = cmd.holiday_count;
+                for (std::uint32_t h = 0;
+                     h < cmd.holiday_count; ++h) {
+                    hft::HolidayDay day{};
+                    (void)hft::schedule_holiday_decode(
+                        cmd.holidays[h], day);
+                    updated.holidays[h] = day;
+                }
+                bool applied = is_global;
+                if (is_global) {
+                    live_global_schedule = updated;
+                } else {
+                    for (auto& profile : live_schedule_profiles) {
+                        if (profile.name != name) continue;
+                        profile.schedule = updated;
+                        applied = true;
+                        break;
+                    }
+                }
+                if (!applied) {
+                    ui_audit(hft::UiAudit_System, "scheduler",
+                             "EDIT refused - profile not found");
+                    continue;
+                }
+                char summary[192];
+                std::snprintf(
+                    summary, sizeof(summary),
+                    "LIVE %s zone=%s window=%02d:%02d-%02d:%02d "
+                    "days=0x%02x close_all=%s",
+                    updated.enabled ? "on" : "off",
+                    hft::schedule_zone_text(updated.zone),
+                    updated.start_min / 60, updated.start_min % 60,
+                    updated.end_min / 60, updated.end_min % 60,
+                    static_cast<unsigned>(updated.days_mask),
+                    updated.close_all ? "on" : "off");
+                std::printf("SCHEDULE [%s] %s\n",
+                            name.empty() ? "global" : name.c_str(),
+                            summary);
+                ui_audit(hft::UiAudit_System, "scheduler",
+                         std::string(name.empty() ? "global"
+                                                  : name.c_str()) +
+                             " " + summary);
+            } else if (cmd.kind ==
+                       hft::UiScheduleEditAssignInstance) {
+                const std::string target = cmd.instance;
+                const std::string link = cmd.profile;
+                const std::string normalized =
+                    link.empty() ? std::string("global") : link;
+                if (!schedule_profile_declared(normalized)) {
+                    ui_audit(hft::UiAudit_System, "scheduler",
+                             "LINK refused - undeclared profile");
+                    continue;
+                }
+                hft::StrategyInstance* inst =
+                    instance_registry.find(target);
+                if (inst == nullptr) {
+                    ui_audit(hft::UiAudit_System, "scheduler",
+                             "LINK refused - unknown tab '" +
+                                 target + "'");
+                    continue;
+                }
+                inst->preset_mut().scheduler = normalized;
+                inst->preset_mut().state =
+                    hft::instance_state_name(inst->state());
+                if (cfg.preset_autosave &&
+                    !inst->preset_path().empty()) {
+                    std::string save_error;
+                    if (!inst->preset().save_file(
+                            inst->preset_path(), &save_error))
+                        std::printf(
+                            "WARN preset %s not saved: %s\n",
+                            inst->preset_path().c_str(),
+                            save_error.c_str());
+                }
+                const std::string text =
+                    target + " -> " + normalized;
+                std::printf("SCHEDULE link %s\n", text.c_str());
+                ui_audit(hft::UiAudit_System, "scheduler", text);
+            }
+        }
+    };
+
     TickData tick;
     while (true) {
         ui_publish();
         schedule_publish();
+        drain_schedule_edits();
         if (trace) {
             static Nanos last_trace_summary_ns = 0;
             const Nanos tn = now_ns();
@@ -4513,11 +4806,21 @@ int main(int argc, char** argv) {
                 trace->flush_summary();
             }
         }
-        if (schedule_close_pending) {
-            schedule_close_pending = false;
-            for (const auto& e : engines)
-                if (!e->open_pos.empty())
-                    close_all_positions(e.get(), "schedule close all");
+        if (!schedule_close_profiles.empty()) {
+            const std::vector<std::string> targets =
+                std::move(schedule_close_profiles);
+            schedule_close_profiles.clear();
+            for (const std::string& profile : targets) {
+                const std::string reason =
+                    "schedule close all [" + profile + "]";
+                for (const auto& e : engines) {
+                    if (e->open_pos.empty()) continue;
+                    const std::string link =
+                        schedule_link_of(e->instance);
+                    if (link != profile) continue;
+                    close_all_positions(e.get(), reason.c_str());
+                }
+            }
         }
 
         // supervisor heartbeat (1 s cadence, atomic-ish rewrite)
@@ -5027,6 +5330,16 @@ int main(int argc, char** argv) {
                                 tab->stg_type.c_str());
                             ui_audit(hft::UiAudit_System, tab->name,
                                      "LOAD refused - strategy differs");
+                            break;
+                        }
+                        if (!schedule_profile_declared(loaded.scheduler)) {
+                            std::printf(
+                                "UI3   LOAD refused %s: scheduler link "
+                                "'%s' is not declared\n",
+                                tab->name.c_str(),
+                                loaded.scheduler.c_str());
+                            ui_audit(hft::UiAudit_System, tab->name,
+                                     "LOAD refused - unknown scheduler");
                             break;
                         }
                         std::string build_error;
@@ -6966,10 +7279,13 @@ int main(int argc, char** argv) {
                 // S7: after a broker/book mismatch, keep entries off for the
                 // resume window; exits and risk management continue.
                 if (now_ns() < eng->emergency_resume_ns) continue;
-                // S20: UTC working hours / news blackout gate for NEW entries.
-                // Exits above are never gated; a disabled schedule is open.
-                if (cfg.schedule.enabled &&
-                    !hft::schedule_entries_open(cfg.schedule, now_ns()))
+                // S20/S22: per-processor entry gate (global or named profile).
+                // Exits above are never gated. An unresolved link blocks.
+                const hft::ScheduleConfig* sched =
+                    schedule_for_instance(eng->instance);
+                if (sched == nullptr) continue;
+                if (sched->enabled &&
+                    !hft::schedule_entries_open(*sched, now_ns()))
                     continue;
                 // S7 Session Control: a latched points drawdown keeps NEW
                 // entries off until restart. Exits above already ran.

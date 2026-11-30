@@ -168,18 +168,19 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       metrics.hpp tick_writer.hpp config.hpp tls_socket.hpp
     src/                           implementations (one per component)
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
+    apps/ui/schedule_ui.cpp        S22 live scheduler editor (additive mapping)
+    src/ui/ui_schedule_v2.cpp      S22 profile diagnostics + edit ring shm
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
     connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (compile-verified)
     connectors/mt4/README.md       MQL4 DLL-import, protocol and non-live caveats
     connectors/ctrader/README.md   cTrader connector notes
     config/                        run configs + risk_limits.json
-    tests/test_core.cpp            core suite (39)
+    tests/test_core.cpp            core + S7/S10/S14/S20/S21/S22 behavior
     tests/test_provider_registry.cpp  S2 registry/Start gate suite
     tests/test_strategy_instance.cpp   S3 tab/preset/clone suite
     tests/test_connection_catalogue.cpp S1 MT5 server catalogue suite
     tests/test_connector_catalogue.cpp  S25 connector SDK/template suite
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
-    tests/test_core.cpp            core + S7/S10 reconciler/Smart Close behavior
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
 
@@ -218,13 +219,25 @@ attach and live fills are not tested).
 - Risk: `config/risk_limits.json` (daily loss, position cap, order rate,
   min order spacing, max spread) + `max_open_positions`, stale gate
   `stale_limit_sec`, readiness gate `startup_cooldown_sec`.
-- Entry hours (S20, UTC, off by default): `schedule_enabled`,
-  `schedule_start_utc`/`schedule_end_utc` (`HH:MM`), `schedule_days` and
-  `schedule_news_blackouts`. Gates **new entries only** (exits always run);
-  `schedule_close_all: true` additionally flattens every open position once
-  on entering `CLOSED`/`NEWS BLACKOUT` (WP7 Scheduler Close All);
-  an enabled malformed block is fatal exit `2`. The UI Schedule view is
-  read-only and the optional mapping is absent-safe.
+- Entry hours (S20/S22, off by default): `schedule_enabled`,
+  `schedule_start_utc`/`schedule_end_utc` (`HH:MM`), `schedule_days`,
+  `schedule_news_blackouts` (absolute UTC priority windows), optional
+  `schedule_timezone` (`UTC`, `America/New_York`, `Europe/London`; DST is
+  automatic) and `schedule_holidays` (`YYYY-MM-DD` one-off or `MM-DD` annual,
+  CSV). Working hours and date holidays use the selected wall clock; news
+  stays absolute UTC. A holiday yields `HOLIDAY` and blocks entries all day.
+  Gates **new entries only** (exits always run); `schedule_close_all: true`
+  additionally flattens every open position once on entering `CLOSED`,
+  `NEWS BLACKOUT` or `HOLIDAY` (WP7 Scheduler Close All). Named profiles:
+  `schedule_profiles: "asia,london"` plus
+  `schedule.<id>.enabled/start_utc/end_utc/days/timezone/holidays/
+  news_blackouts/close_all`; a tab links through its preset `scheduler` field
+  (`global` or a profile id), and unknown links are dropped/block, never
+  opened. Any enabled malformed block/profile is fatal exit `2`. The Schedule
+  workspace is observable per profile and can apply a live process-memory
+  window or re-link a processor through the additive
+  `hft_ui_schedule_edit_v1` ring; it never writes repo config (a link may
+  update that tab's existing preset when preset autosave is already on).
 - Emergency close reconciler (S7, `order_venue: "ea"` only):
   `emergency_reconciler_sec` (seconds, default `5`, `0` = off) asks the
   terminal for `POS`/`AUDITEND` and compares that list with the

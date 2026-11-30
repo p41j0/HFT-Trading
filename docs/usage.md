@@ -384,7 +384,8 @@ menjadi gate global lama (probe/recovery/exit tidak terpengaruh).
 
 Tiap tab memiliki counter `signals`, `orders`, `fills`, `closes`, P&L
 `realized_points`, `floating_points`, `realized_currency`, `floating_currency`,
-mark price, dan link scheduler `"global"` beserta state jadwal UTC. P&L tetap
+mark price, dan link scheduler (`global` atau profil bernama) beserta state
+jadwal zona terpilih. P&L tetap
 memakai integer exact `PositionKeeper` (bukan float akuntansi baru); snapshot
 tab hanya menyalin hasilnya secara konsisten untuk observability.
 
@@ -399,7 +400,8 @@ Preset flat JSON, tanpa kredensial:
 
 `max_instances` 1..32 dan menghitung base tab dari config + clone. Setiap file
 `state/presets/EURUSD_A.preset` memuat `schema`, `instance`, `strategy`, `symbol`,
-`group`, `scheduler`, `state`, venue fast/slow/legb/trade, daftar referensi,
+`group`, `scheduler` (`global` atau id profil), `state`, venue fast/slow/legb/trade,
+daftar referensi,
 `point_px`, gap/spread/lot, exit, TP/SL pair, window/confirm/band, dan
 `model_path` (ml_alpha). Nama file wajib cocok dengan `instance`; file yang
 tidak cocok, simbol yang tidak ada di `symbols`, duplikat instance, file > 64
@@ -515,20 +517,40 @@ menulis per sesi `<session>-<host>.messages.current.log` dan
 `.event.current.log` (append, rotasi di luar engine) dengan tag 554/925 selalu
 di-redaksi. `--check-config` mencetak baris `fix tls: ...` tanpa secret.
 
-Jadwal entry UTC (S20, default off): `schedule_enabled` (true/false atau 1/0),
-`schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
+Jadwal entry (S20/S22, default off; jam kerja wall-clock di zona jadwal): `schedule_enabled` (true/false atau
+1/0), `schedule_start_utc` / `schedule_end_utc` (`HH:MM`; start inklusif, end
 eksklusif), `schedule_days` (`Mon..Sun`, `1..7`, CSV, rentang `1-5`/`Mon-Fri`,
 `*`, kosong = Senin-Jumat), `schedule_news_blackouts`
-(`START/END;START/END`, ISO UTC `YYYY-MM-DDTHH:MM:SSZ`, maks 16). `start == end`
-berarti sepanjang hari pada hari yang diizinkan; window overnight milik hari
-start (Jumat 22:00-02:00 mencakup Sabtu 00:00-02:00). News blackout menimpa
-window open. Jadwal hanya menggate **entry baru** — exit, TP/SL dan watchdog
-tidak pernah digate. Dengan `schedule_close_all: true` (default `false`),
-engine juga menutup semua posisi sekali saat masuk `CLOSED`/`NEWS BLACKOUT`
-(WP7 Scheduler **Close All**). `schedule_enabled` dengan nilai tidak valid =
-fatal exit `2`; engine lama tanpa mapping schedule tampil
-`SCHEDULE MAPPING OFF` di UI. `--check-config` mencetak window/state efektif
-beserta `close_all=on|off`.
+(`START/END;START/END`, ISO UTC `YYYY-MM-DDTHH:MM:SSZ`, maks 16),
+`schedule_timezone` (`UTC` default, `America/New_York`, `Europe/London`;
+DST otomatis) dan `schedule_holidays` (`YYYY-MM-DD` sekali atau `MM-DD`
+setiap tahun, CSV, maks 64). Jam kerja dan tanggal holiday memakai wall-clock
+zona itu; news blackout tetap timestamp UTC absolut dan menang atas state
+lain. Hari holiday menghasilkan state `HOLIDAY` dan memblokir entry
+sepanjang hari lokal. `start == end` berarti sepanjang hari pada hari yang
+diizinkan; window overnight milik hari start (Jumat 22:00-02:00 mencakup
+Sabtu 00:00-02:00). Jadwal hanya menggate **entry baru** — exit, TP/SL dan
+watchdog tidak pernah digate.
+
+Profil bernama: `schedule_profiles: "asia,london"` (maks 8 termasuk `global`)
+lalu `schedule.<id>.enabled`, `.start_utc`, `.end_utc`, `.days`, `.timezone`,
+`.holidays`, `.news_blackouts`, `.close_all`. Tab link lewat field `scheduler`
+di preset: `global` (default) atau id profil. Link yang tidak dikenal dibuang
+saat startup dan memblokir entry, bukan membukanya. Dengan
+`schedule_close_all: true` (global) atau `schedule.<id>.close_all: true`,
+engine menutup semua posisi yang ter-link sekali saat masuk
+`CLOSED`/`NEWS BLACKOUT`/`HOLIDAY` (WP7 Scheduler **Close All**).
+`schedule_enabled`/profil dengan nilai tidak valid = fatal exit `2`.
+`--check-config` mencetak window, zona, holiday, state efektif, dan
+`close_all=on|off` per profil.
+
+UI **Workspace -> Schedule** menampilkan state/next-change per profil dan
+bisa mengubah window, zona, holiday, atau link prosesor secara live. Perubahan
+itu hanya di memori proses melalui mapping additif `hft_ui_schedule_edit_v1`
+(tidak menulis config repo; hanya preset yang sudah ada dan autosave aktif
+yang bisa ikut tersimpan). Mapping diagnostik lama tetap ada: engine lama
+tanpa `hft_ui_schedule_v2` tampil `SCHEDULE MAPPING OFF` dan UI tidak pernah
+mengasumsikan entry terbuka.
 
 ---
 

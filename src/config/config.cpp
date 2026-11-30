@@ -263,13 +263,15 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.max_margin = get_num(s, "max_margin", cfg.max_margin);
     const std::string sched_enabled =
         get_str(s, "schedule_enabled", "0");
-    cfg.schedule = schedule_from_strings(
+    cfg.schedule = schedule_from_strings_ex(
         sched_enabled == "1" || sched_enabled == "true" ||
             sched_enabled == "yes",
         get_str(s, "schedule_start_utc", ""),
         get_str(s, "schedule_end_utc", ""),
         get_str(s, "schedule_days", "Mon,Tue,Wed,Thu,Fri"),
-        get_str(s, "schedule_news_blackouts", ""));
+        get_str(s, "schedule_news_blackouts", ""),
+        get_str(s, "schedule_timezone", "UTC"),
+        get_str(s, "schedule_holidays", ""));
     if (cfg.schedule.enabled && !cfg.schedule.valid)
         std::printf("config: INVALID schedule settings in %s\n", path.c_str());
     const std::string sched_close =
@@ -277,6 +279,65 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.schedule_close_all =
         sched_close == "1" || sched_close == "true" ||
         sched_close == "yes" || sched_close == "on";
+    cfg.schedule.close_all = cfg.schedule_close_all;
+
+    // S22 named profiles: "schedule_profiles": "asia,london" plus
+    // "schedule.asia.start_utc", ".end_utc", ".days", ".enabled",
+    // ".timezone", ".holidays", ".news_blackouts", ".close_all".
+    cfg.schedule_profiles.clear();
+    cfg.schedule_profiles_valid = true;
+    const std::string profile_csv =
+        get_str(s, "schedule_profiles", "");
+    std::string_view profiles = schedule_trim(profile_csv);
+    while (!profiles.empty()) {
+        const std::size_t comma = profiles.find(',');
+        const std::string_view raw =
+            comma == std::string_view::npos
+                ? profiles
+                : profiles.substr(0, comma);
+        const std::string_view name = schedule_trim(raw);
+        const bool at_end = comma == std::string_view::npos;
+        if (!at_end) profiles.remove_prefix(comma + 1);
+        else profiles = {};
+        if (name.empty()) {
+            cfg.schedule_profiles_valid = false;
+            break;
+        }
+        if (!schedule_profile_name_valid(name) ||
+            cfg.schedule_profiles.size() >= kScheduleMaxProfiles - 1) {
+            cfg.schedule_profiles_valid = false;
+            break;
+        }
+        bool duplicate = false;
+        for (const auto& existing : cfg.schedule_profiles)
+            if (existing.name == name) duplicate = true;
+        if (duplicate) {
+            cfg.schedule_profiles_valid = false;
+            break;
+        }
+        const std::string prefix =
+            "schedule." + std::string(name) + ".";
+        ScheduleProfileConfig profile{};
+        profile.name = std::string(name);
+        profile.schedule = schedule_from_strings_ex(
+            get_bool(s, prefix + "enabled", false),
+            get_str(s, prefix + "start_utc", ""),
+            get_str(s, prefix + "end_utc", ""),
+            get_str(s, prefix + "days", "Mon,Tue,Wed,Thu,Fri"),
+            get_str(s, prefix + "news_blackouts", ""),
+            get_str(s, prefix + "timezone", "UTC"),
+            get_str(s, prefix + "holidays", ""));
+        profile.schedule.close_all =
+            get_bool(s, prefix + "close_all", false);
+        if (!profile.schedule.valid) {
+            cfg.schedule_profiles_valid = false;
+            break;
+        }
+        cfg.schedule_profiles.push_back(std::move(profile));
+    }
+    if (!cfg.schedule_profiles_valid)
+        std::printf("config: INVALID schedule_profiles in %s\n",
+                    path.c_str());
     cfg.emergency_reconciler_sec =
         get_num(s, "emergency_reconciler_sec", cfg.emergency_reconciler_sec);
     cfg.emergency_resume_sec =

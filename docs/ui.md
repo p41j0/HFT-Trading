@@ -180,8 +180,8 @@ older UI simply ignores the v3 mapping.
   `STOPPED` idle, always color AND text), tab, strategy, symbol, execution
   venue, signals, orders, fills/closes, realized and floating points, session
   currency P&L, mark. Hover the tab name for the full `.preset` path.
-- **Selected tab**: exact counters and P&L, `scheduler global`, schedule state,
-  and the next UTC schedule change.
+- **Selected tab**: exact counters and P&L, `scheduler global` or a named profile, schedule state,
+  and the next schedule change in that tab's zone.
 - **Lifecycle buttons** target the selected tab only: Start (from stopped),
   Pause (running), Resume (paused), Stop (running or paused). Exits and recovery
   keep running in every state.
@@ -226,17 +226,19 @@ there is still exactly one control path.
   symbol book. No passwords or secrets.
 - **Settings** — chart window/hold/reset, processor identity and a link back
   to Processors.
-- **Schedule** — read-only S20 view from the optional
-  `hft_ui_schedule_v1` mapping: engine-wide state (`OPEN` / `CLOSED` /
-  `NEWS BLACKOUT` / `DISABLED`), UTC working window, weekday mask, next
-  boundary with countdown, and every news blackout with
-  `UPCOMING`/`ACTIVE`/`PASSED`. If the mapping is absent it says
-  `SCHEDULE MAPPING OFF` and never assumes entries are open.
+- **Schedule** — S20/S22 view from the optional `hft_ui_schedule_v1` and
+  `hft_ui_schedule_v2` mappings: engine-wide state (`OPEN` / `CLOSED` /
+  `NEWS BLACKOUT` / `HOLIDAY` / `DISABLED`), per-profile window,
+  timezone, weekday mask, holiday dates, linked-tab count, and the next
+  boundary with countdown. The **live editor** can apply a process-memory
+  window/holiday override or assign a processor link; it never writes repo
+  config. If the mappings are absent it says `SCHEDULE MAPPING OFF` and never
+  assumes entries are open.
 
 If meta v1 is absent, the rail and workspace show an explanation and leave the
 commands in Processors. An observer UI is read-only here as everywhere.
 
-### Schedule semantics (S20, engine)
+### Schedule semantics (S20/S22, engine)
 
 Keys (disabled by default; an enabled malformed schedule exits `2`):
 
@@ -245,29 +247,50 @@ Keys (disabled by default; an enabled malformed schedule exits `2`):
 "schedule_start_utc": "07:00",
 "schedule_end_utc": "20:00",
 "schedule_days": "Mon,Tue,Wed,Thu,Fri",
+"schedule_timezone": "UTC",
 "schedule_news_blackouts": "2026-11-27T13:30:00Z/2026-11-27T14:30:00Z",
+"schedule_holidays": "12-25;2027-01-01",
 "schedule_close_all": false
 ```
 
-- Minutes are **UTC**; `start` inclusive, `end` exclusive.
+- `schedule_start_utc`/`end_utc` are **wall-clock minutes in
+  `schedule_timezone`** (`UTC` default, `America/New_York` or
+  `Europe/London`), with DST applied automatically. `start` inclusive,
+  `end` exclusive.
 - `schedule_days` accepts `Mon..Sun`, `1..7`, CSV, ranges (`1-5`, `Mon-Fri`),
   `*` (all days) and empty (Mon-Fri). Bit 0 = Monday.
 - Overnight windows belong to the **start day**: `Fri 22:00 -> 02:00`
   covers Saturday 00:00-02:00.
 - `start == end` means all day on the allowed days.
-- News blackouts are absolute UTC `START/END` windows separated by `;`,
-  max 16; they override an open working window.
-- `CLOSED`/`NEWS BLACKOUT` gate **new entries only**. Exits, TP/SL,
-  holding-time policies, reaper and watchdog keep running. A disabled
+- `schedule_holidays` accepts `YYYY-MM-DD` one-off dates and `MM-DD`
+  annual dates (`;`/`,`/space). A matched local date is `HOLIDAY` for the
+  whole day, regardless of the weekday mask.
+- News blackout windows stay absolute UTC `START/END` windows separated by `;`,
+  max 16; they override an open window and also override `HOLIDAY`.
+- `CLOSED`, `HOLIDAY` and `NEWS BLACKOUT` gate **new entries only**. Exits,
+  TP/SL, holding-time policies, reaper and watchdog keep running. A disabled
   schedule is always open.
 - `schedule_close_all`: `true` adds the WP7 **Close All** action: on entering
-  `CLOSED` or `NEWS BLACKOUT`, every open ticket is flattened once (reason
-  `schedule close all`). Default `false`; entries are still blocked either way.
+  `CLOSED`/`NEWS BLACKOUT`/`HOLIDAY`, every open ticket linked to that
+  profile is flattened once (reason `schedule close all [profile]`).
+  Default `false`; entries are still blocked either way.
+- Named profiles: `schedule_profiles: "asia,london"` (max 8 including the
+  built-in `global`) plus `schedule.asia.enabled`, `.start_utc`, `.end_utc`,
+  `.days`, `.timezone`, `.holidays`, `.news_blackouts`, `.close_all`. A
+  processor tab links through its preset `scheduler` field. Unknown links are
+  dropped/blocked fail-closed, never treated as open.
 - Transitions are printed (`SCHEDULE ...`) and sent once to the audit ring
-  with engine `scheduler`; diagnostics publish at 1 Hz on
-  `hft_ui_schedule_v1_<namespace>` (absent in older engines).
-- The UI displays this state but cannot edit it; change the config and
-  restart the engine. `--check-config` prints the effective window/state.
+  with engine `scheduler` / `scheduler:<profile>`; diagnostics publish at
+  1 Hz on `hft_ui_schedule_v1_<namespace>` (global gate) and
+  `hft_ui_schedule_v2_<namespace>` (profiles). Old engines simply lack v2.
+- The **live editor** writes validated commands to the additive
+  `hft_ui_schedule_edit_v1_<namespace>` ring owned by the engine. Overrides
+  live in engine process memory only; restarting restores the config files.
+  A link assignment persists only when that tab already has a preset file and
+  preset autosave is on. Observers cannot send commands.
+- `--check-config` prints the effective window/state, timezone, holiday count
+  and `close_all=on|off` per profile.
+
 
 ### Emergency reconciler (S7, engine, EA venues)
 
@@ -641,9 +664,11 @@ and similar ASCII are expected (the name is appended verbatim).
 - Workspace history is in-memory only (10 Hz, 2048 samples per engine, about
   205 s) and is lost on UI restart. Orders/Log derive from the 512-entry UI
   audit ring, not from a broker ticket archive.
-- The scheduler is config-file only: there is no UI editing path, no holiday
-  calendar and no automatic DST conversion (all times are UTC). News windows
-  are absolute timestamps, not recurring events.
+- Schedule: named profiles and holiday dates are config-file; the workspace can
+  edit the live window/timezone/holidays and per-tab link for the running engine
+  only (process memory, not persisted). UTC remains the default; New York and
+  London DST are automatic. News windows are absolute timestamps, not recurring
+  events.
 - Strategy Baseline edits the first symbol in the selected config only and is
   session-scoped (reloaded from the config at the next UI start). It cannot
   change symbols, venues, ports, risk limits or passwords; the engine keeps

@@ -99,6 +99,7 @@ add_library(hft_core
     src/ui/ui_bridge_v3.cpp
     src/ui/ui_meta.cpp
     src/ui/ui_schedule.cpp
+    src/ui/ui_schedule_v2.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
     src/ui/connection_profiles.cpp
@@ -127,7 +128,8 @@ if(WIN32)
     )
     target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends
         ${IMGUI_DIR}/misc/cpp)
-    add_executable(hft_ui WIN32 apps/ui/main_ui.cpp apps/ui/connections_ui.cpp)
+    add_executable(hft_ui WIN32 apps/ui/main_ui.cpp apps/ui/connections_ui.cpp
+        apps/ui/schedule_ui.cpp)
     target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/apps/ui)
     target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi iphlpapi)
