@@ -190,6 +190,66 @@ struct TerminalSnapshot {
     Nanos                       ts_ns    = 0;
 };
 
+// S7 live book: the report-driven book is compared with a complete terminal
+// AUDIT snapshot. Unlike the startup plan below, here the broker is truth and
+// every difference is a reason to flatten and pause, not to adopt.
+struct BookEntry {
+    std::uint64_t ticket = 0;
+    Lots          lots   = 0;
+    Side          side   = Side::Buy;
+    bool          has_side = false;
+    std::string   engine;
+};
+
+enum class BookIssueKind : std::uint8_t {
+    Missing = 0, // book ticket absent at the broker
+    Volume  = 1, // same ticket, different lots
+    Side    = 2, // same ticket, opposite direction
+    Unknown = 3  // broker ticket absent from the book
+};
+
+struct BookIssue {
+    BookIssueKind kind         = BookIssueKind::Missing;
+    std::uint64_t ticket       = 0;
+    std::string   engine;
+    Lots          expected_lots = 0;
+    Lots          actual_lots   = 0;
+    Side          expected_side = Side::Buy;
+    int           actual_type   = 0;
+};
+
+struct BookReconcileContext {
+    bool symbol_known = false;
+    bool orders_moving = false;
+    bool book_busy = false;
+};
+
+struct BookReconcileResult {
+    bool complete = false; // snapshot passed every safety gate
+    bool mismatch = false;
+    std::vector<BookIssue>      issues;  // every difference found
+    std::vector<std::uint64_t>  matched; // ticket on both sides
+    std::vector<std::uint64_t>  stale;   // book-only ticket
+    std::vector<TerminalTicket> unknown; // broker-only ticket
+};
+
+BookReconcileResult reconcile_book(const TerminalSnapshot& snapshot,
+                                  const BookReconcileContext& context,
+                                  const std::vector<BookEntry>& book);
+
+struct EmergencyResetPlan {
+    // active=false means the snapshot was not safe to act on.
+    bool active = false;
+    std::vector<BookEntry>      close_known;
+    std::vector<TerminalTicket> close_unknown;
+    std::vector<std::uint64_t>  stale_local;
+    Nanos resume_ns = 0;
+};
+
+EmergencyResetPlan plan_emergency_reset(const TerminalSnapshot& snapshot,
+                                        const std::vector<BookEntry>& book,
+                                        Nanos now, Nanos hold_ns);
+
 struct RecoveryPlan {
     std::vector<TerminalTicket> adopt;
     std::vector<TerminalTicket> close_unknown;

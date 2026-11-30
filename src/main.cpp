@@ -40,6 +40,7 @@
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/session_control.hpp"
+#include "hft/smart_close.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/strategy.hpp"
 #include "hft/volume.hpp"
@@ -4214,80 +4215,97 @@ int main(int argc, char** argv) {
     // ordinary entry and exit races never look like a discrepancy.
     const auto broker_book_mismatch =
         [&](const hft::TerminalSnapshot& snap, Nanos now) -> bool {
-        if (!snap.complete || snap.symbol.empty()) return false;
-        bool symbol_known = false;
+        hft::BookReconcileContext ctx{};
         for (const auto& e : engines)
-            if (e->symbol == snap.symbol) symbol_known = true;
-        if (!symbol_known) return false;
-        if (!algo_queue.empty() || !hedge_pairs.empty() ||
-            !resting_orders.empty())
-            return false;
+            if (e->symbol == snap.symbol) ctx.symbol_known = true;
+        ctx.orders_moving = !algo_queue.empty() || !hedge_pairs.empty() ||
+                            !resting_orders.empty();
 
-        std::map<std::uint64_t,
-                 std::pair<Lots, SymbolEngine*>> expected;
+        std::vector<hft::BookEntry> book;
         for (const auto& e : engines) {
             if (e->symbol != snap.symbol) continue;
             // A complete AUDIT snapshot is broker truth. A close marker that
             // is still unconfirmed is reconciled by emergency_flatten below
             // (stale ticket dropped, live ticket re-closed), not by hiding the
             // mismatch until the marker disappears.
-            if (e->keeper.busy(now)) return false;
-            for (const auto& op : e->open_pos)
-                expected.emplace(op.first, std::make_pair(op.second, e.get()));
+            if (e->keeper.busy(now)) {
+                ctx.book_busy = true;
+                break;
+            }
+            const bool has_side = e->keeper.open();
+            for (const auto& op : e->open_pos) {
+                hft::BookEntry entry{};
+                entry.ticket   = op.first;
+                entry.lots     = op.second;
+                entry.side     = has_side ? e->keeper.side() : Side::Buy;
+                entry.has_side = has_side;
+                entry.engine   = e->name;
+                book.push_back(std::move(entry));
+            }
         }
 
-        std::map<std::uint64_t, const hft::TerminalTicket*> actual;
-        for (const auto& tt : snap.tickets)
-            if (tt.ticket != 0)
-                actual[tt.ticket] = &tt;
-
-        bool mismatch = false;
-        for (const auto& [ticket, info] : expected) {
-            const auto ait = actual.find(ticket);
-            if (ait == actual.end()) {
+        const hft::BookReconcileResult result =
+            hft::reconcile_book(snap, ctx, book);
+        for (const auto& issue : result.issues) {
+            const char* engine = issue.engine.empty()
+                ? snap.symbol.c_str() : issue.engine.c_str();
+            switch (issue.kind) {
+            case hft::BookIssueKind::Missing:
                 std::printf("EMERGENCY missing ticket=%llu [%s] book=%s broker=0\n",
-                            static_cast<unsigned long long>(ticket),
-                            info.second->name.c_str(),
-                            lots_to_string(info.first).c_str());
-                mismatch = true;
-                continue;
-            }
-            const hft::TerminalTicket& tt = *ait->second;
-            if (tt.lots != info.first) {
+                            static_cast<unsigned long long>(issue.ticket),
+                            engine,
+                            lots_to_string(issue.expected_lots).c_str());
+                break;
+            case hft::BookIssueKind::Volume:
                 std::printf("EMERGENCY volume ticket=%llu [%s] book=%s broker=%s\n",
-                            static_cast<unsigned long long>(ticket),
-                            info.second->name.c_str(),
-                            lots_to_string(info.first).c_str(),
-                            lots_to_string(tt.lots).c_str());
-                mismatch = true;
-            }
-            const Side broker_side = tt.type == 0 ? Side::Buy : Side::Sell;
-            if (info.second->keeper.open() &&
-                info.second->keeper.side() != broker_side) {
+                            static_cast<unsigned long long>(issue.ticket),
+                            engine,
+                            lots_to_string(issue.expected_lots).c_str(),
+                            lots_to_string(issue.actual_lots).c_str());
+                break;
+            case hft::BookIssueKind::Side:
                 std::printf("EMERGENCY side ticket=%llu [%s] book=%d broker=%d\n",
-                            static_cast<unsigned long long>(ticket),
-                            info.second->name.c_str(),
-                            static_cast<int>(info.second->keeper.side()),
-                            static_cast<int>(broker_side));
-                mismatch = true;
-            }
-        }
-        for (const auto& [ticket, tt] : actual) {
-            if (expected.find(ticket) == expected.end()) {
+                            static_cast<unsigned long long>(issue.ticket),
+                            engine,
+                            static_cast<int>(issue.expected_side),
+                            issue.actual_type == 0
+                                ? static_cast<int>(Side::Buy)
+                                : static_cast<int>(Side::Sell));
+                break;
+            case hft::BookIssueKind::Unknown:
                 std::printf("EMERGENCY unknown ticket=%llu [%s] broker=%s\n",
-                            static_cast<unsigned long long>(ticket),
+                            static_cast<unsigned long long>(issue.ticket),
                             snap.symbol.c_str(),
-                            lots_to_string(tt->lots).c_str());
-                mismatch = true;
+                            lots_to_string(issue.actual_lots).c_str());
+                break;
             }
         }
-        return mismatch;
+        return result.mismatch;
     };
 
     const auto emergency_flatten =
         [&](const hft::TerminalSnapshot& snap, Nanos now) {
         const Nanos hold_ns = static_cast<Nanos>(
             cfg.emergency_resume_sec * 1e9);
+
+        std::vector<hft::BookEntry> book;
+        std::unordered_map<std::uint64_t, SymbolEngine*> owner_by_ticket;
+        for (const auto& e : engines) {
+            if (e->symbol != snap.symbol) continue;
+            for (const auto& op : e->open_pos) {
+                if (owner_by_ticket.count(op.first) == 0)
+                    owner_by_ticket[op.first] = e.get();
+                hft::BookEntry entry{};
+                entry.ticket = op.first;
+                entry.lots   = op.second;
+                entry.engine = e->name;
+                book.push_back(std::move(entry));
+            }
+        }
+        const hft::EmergencyResetPlan reset =
+            hft::plan_emergency_reset(snap, book, now, hold_ns);
+        if (!reset.active) return;
+
         std::printf("EMERGENCY %s: broker/book mismatch - close all + "
                     "pause entries %.0fs\n",
                     snap.symbol.c_str(), cfg.emergency_resume_sec);
@@ -4314,32 +4332,21 @@ int main(int argc, char** argv) {
             if (tt.ticket != 0 && tt.lots > 0)
                 broker_tickets[tt.ticket] = true;
 
-        for (const auto& tt : snap.tickets) {
-            if (tt.ticket == 0 || tt.lots <= 0) continue;
-            SymbolEngine* owner = nullptr;
-            for (const auto& e : engines) {
-                if (e->symbol != snap.symbol) continue;
-                for (const auto& op : e->open_pos) {
-                    if (op.first == tt.ticket) {
-                        owner = e.get();
-                        break;
-                    }
-                }
-                if (owner != nullptr) break;
-            }
-            if (owner != nullptr) {
-                if (close_one_ticket(owner, tt.ticket, tt.lots,
-                                     "emergency flatten")) {
-                    continue;
-                }
-                // Send failed: keep the ticket in the book and let the next
-                // exit pass retry after the pause.
-                owner->close_retry_ns = now + 1000000000LL;
-                std::printf("EMERGENCY close dispatch failed t=%llu [%s]\n",
-                            static_cast<unsigned long long>(tt.ticket),
-                            owner->name.c_str());
+        for (const auto& entry : reset.close_known) {
+            const auto oit = owner_by_ticket.find(entry.ticket);
+            if (oit == owner_by_ticket.end()) continue;
+            SymbolEngine* owner = oit->second;
+            if (close_one_ticket(owner, entry.ticket, entry.lots,
+                                 "emergency flatten"))
                 continue;
-            }
+            // Send failed: keep the ticket in the book and let the next
+            // exit pass retry after the pause.
+            owner->close_retry_ns = now + 1000000000LL;
+            std::printf("EMERGENCY close dispatch failed t=%llu [%s]\n",
+                        static_cast<unsigned long long>(entry.ticket),
+                        owner->name.c_str());
+        }
+        for (const auto& tt : reset.close_unknown) {
             OrderRequest co{};
             co.venue_id    = tt.venue_id != 0 ? tt.venue_id : cfg.slow_venue_id;
             co.side        = tt.type == 0 ? Side::Sell : Side::Buy;
@@ -4362,7 +4369,7 @@ int main(int argc, char** argv) {
 
         for (const auto& e : engines) {
             if (e->symbol != snap.symbol) continue;
-            e->emergency_resume_ns = now + hold_ns;
+            e->emergency_resume_ns = reset.resume_ns;
 
             // Drop book tickets the broker no longer reports (closed before
             // the snapshot or by an earlier close pass).
@@ -5827,56 +5834,60 @@ int main(int argc, char** argv) {
                     !eng->smart_close_fired &&
                     !eng->open_pos.empty() && eng->entry_edge_pts > 0) {
                     SymbolEngine* smart_twin = nullptr;
-                    std::int64_t  slip_pts = eng->entry_slip_pts;
-                    std::int64_t  edge_pts = eng->entry_edge_pts;
                     if (eng->stg_type == "twoleg") {
                         smart_twin = twin_engine(eng);
                         if (smart_twin == nullptr ||
                             !smart_twin->pair_locked ||
                             smart_twin->open_pos.empty())
                             smart_twin = nullptr;
-                        else {
-                            slip_pts += smart_twin->entry_slip_pts;
-                            if (smart_twin->entry_edge_pts > edge_pts)
-                                edge_pts = smart_twin->entry_edge_pts;
-                        }
                     }
-                    if (smart_twin != nullptr ||
-                        eng->stg_type != "twoleg") {
-                        const double trigger =
-                            cfg.smart_close_slippage_pct * 0.01 *
-                            static_cast<double>(edge_pts);
-                        if (static_cast<double>(slip_pts) >= trigger) {
-                            eng->exit_slip_pts =
-                                cfg.smart_close_adjust_tpsl ? slip_pts : 0;
-                            eng->smart_close_fired = true;
-                            if (smart_twin != nullptr) {
-                                smart_twin->exit_slip_pts =
-                                    eng->exit_slip_pts;
-                                smart_twin->smart_close_fired = true;
-                                std::printf(
-                                    "SMART close [%s+%s] slip=%lldpt "
-                                    "edge=%lldpt (%.0f%%) - pair flat\n",
-                                    eng->name.c_str(),
-                                    smart_twin->name.c_str(),
-                                    static_cast<long long>(slip_pts),
-                                    static_cast<long long>(edge_pts),
-                                    cfg.smart_close_slippage_pct);
-                                close_all_positions(smart_twin,
-                                                    "smart close");
-                            } else {
-                                std::printf(
-                                    "SMART close [%s] slip=%lldpt "
-                                    "edge=%lldpt (%.0f%%)\n",
-                                    eng->name.c_str(),
-                                    static_cast<long long>(slip_pts),
-                                    static_cast<long long>(edge_pts),
-                                    cfg.smart_close_slippage_pct);
-                            }
-                            ui_audit(hft::UiAudit_Close, eng->name,
-                                     "SMART CLOSE - entry slippage ate the edge");
-                            close_all_positions(eng, "smart close");
+
+                    hft::SmartCloseInput sc_in{};
+                    sc_in.enabled        = cfg.smart_close_enabled;
+                    sc_in.hidden         = eng->stg_type == "hidden";
+                    sc_in.fired          = eng->smart_close_fired;
+                    sc_in.has_position   = !eng->open_pos.empty();
+                    sc_in.twoleg         = eng->stg_type == "twoleg";
+                    sc_in.pair_ready     = smart_twin != nullptr;
+                    sc_in.slippage_pct   = cfg.smart_close_slippage_pct;
+                    sc_in.edge_pts       = eng->entry_edge_pts;
+                    sc_in.slip_pts       = eng->entry_slip_pts;
+                    if (smart_twin != nullptr) {
+                        sc_in.twin_edge_pts = smart_twin->entry_edge_pts;
+                        sc_in.twin_slip_pts = smart_twin->entry_slip_pts;
+                    }
+
+                    const hft::SmartCloseDecision sc =
+                        hft::decide_smart_close(sc_in,
+                            cfg.smart_close_adjust_tpsl);
+                    if (sc.fire) {
+                        eng->exit_slip_pts = sc.exit_slip_pts;
+                        eng->smart_close_fired = true;
+                        if (smart_twin != nullptr) {
+                            smart_twin->exit_slip_pts = sc.exit_slip_pts;
+                            smart_twin->smart_close_fired = true;
+                            std::printf(
+                                "SMART close [%s+%s] slip=%lldpt "
+                                "edge=%lldpt (%.0f%%) - pair flat\n",
+                                eng->name.c_str(),
+                                smart_twin->name.c_str(),
+                                static_cast<long long>(sc.slip_pts),
+                                static_cast<long long>(sc.edge_pts),
+                                cfg.smart_close_slippage_pct);
+                            close_all_positions(smart_twin,
+                                                "smart close");
+                        } else {
+                            std::printf(
+                                "SMART close [%s] slip=%lldpt "
+                                "edge=%lldpt (%.0f%%)\n",
+                                eng->name.c_str(),
+                                static_cast<long long>(sc.slip_pts),
+                                static_cast<long long>(sc.edge_pts),
+                                cfg.smart_close_slippage_pct);
                         }
+                        ui_audit(hft::UiAudit_Close, eng->name,
+                                 "SMART CLOSE - entry slippage ate the edge");
+                        close_all_positions(eng, "smart close");
                     }
                 }
                 if (eng->open_pos.empty()) {
@@ -6697,11 +6708,13 @@ int main(int argc, char** argv) {
                     }
                     const std::int64_t gap_pts = static_cast<std::int64_t>(
                         std::llround(eng->strat->dev_metric()));
+                    const std::int64_t exit_slip_pts =
+                        cfg.smart_close_adjust_tpsl
+                            ? eng->exit_slip_pts
+                            : 0;
                     const std::int64_t target =
-                        eng->combined_target +
-                        (cfg.smart_close_adjust_tpsl
-                             ? eng->exit_slip_pts
-                             : 0);
+                        hft::smart_close_target_pts(
+                            eng->combined_target, exit_slip_pts);
                     exit_now = eng->pair_armed &&
                                gap_pts >= target;
                 } else if (eng->exit_mode == "at_mean") {
@@ -6711,14 +6724,14 @@ int main(int argc, char** argv) {
                 } else {
                     pts = pside == Side::Buy ? (px - pent) / point_px
                                              : (pent - px) / point_px;
-                    std::int64_t eff_tp = tp_pts;
-                    std::int64_t eff_sl = sl_pts;
-                    if (cfg.smart_close_adjust_tpsl &&
-                        eng->exit_slip_pts > 0) {
-                        eff_tp -= eng->exit_slip_pts;
-                        if (eff_tp < 1) eff_tp = 1;
-                        eff_sl += eng->exit_slip_pts;
-                    }
+                    const std::int64_t exit_slip_pts =
+                        cfg.smart_close_adjust_tpsl
+                            ? eng->exit_slip_pts
+                            : 0;
+                    const std::int64_t eff_tp =
+                        hft::smart_close_tp_pts(tp_pts, exit_slip_pts);
+                    const std::int64_t eff_sl =
+                        hft::smart_close_sl_pts(sl_pts, exit_slip_pts);
                     exit_now = pts >= eff_tp || pts <= -eff_sl;
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {

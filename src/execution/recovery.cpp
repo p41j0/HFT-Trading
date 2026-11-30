@@ -303,6 +303,120 @@ std::size_t OrderJournal::lines() const {
     return n;
 }
 
+BookReconcileResult reconcile_book(
+    const TerminalSnapshot& snapshot,
+    const BookReconcileContext& context,
+    const std::vector<BookEntry>& book) {
+    BookReconcileResult result{};
+    if (!snapshot.complete || snapshot.symbol.empty() ||
+        !context.symbol_known || context.orders_moving ||
+        context.book_busy)
+        return result;
+    result.complete = true;
+
+    std::map<std::uint64_t, const BookEntry*> expected;
+    for (const auto& entry : book) {
+        if (entry.ticket == 0) continue;
+        if (expected.count(entry.ticket) == 0)
+            expected.emplace(entry.ticket, &entry);
+    }
+    std::map<std::uint64_t, const TerminalTicket*> actual;
+    for (const auto& ticket : snapshot.tickets) {
+        if (ticket.ticket == 0) continue;
+        actual[ticket.ticket] = &ticket;
+    }
+
+    for (const auto& [ticket, entry] : expected) {
+        const auto it = actual.find(ticket);
+        if (it == actual.end()) {
+            BookIssue issue{};
+            issue.kind          = BookIssueKind::Missing;
+            issue.ticket        = ticket;
+            issue.engine        = entry->engine;
+            issue.expected_lots = entry->lots;
+            issue.expected_side = entry->side;
+            result.issues.push_back(std::move(issue));
+            result.stale.push_back(ticket);
+            continue;
+        }
+        result.matched.push_back(ticket);
+        const TerminalTicket& broker = *it->second;
+        if (broker.lots != entry->lots) {
+            BookIssue issue{};
+            issue.kind          = BookIssueKind::Volume;
+            issue.ticket        = ticket;
+            issue.engine        = entry->engine;
+            issue.expected_lots = entry->lots;
+            issue.actual_lots   = broker.lots;
+            issue.expected_side = entry->side;
+            issue.actual_type   = broker.type;
+            result.issues.push_back(std::move(issue));
+        }
+        const Side broker_side =
+            broker.type == 0 ? Side::Buy : Side::Sell;
+        if (entry->has_side && entry->side != broker_side) {
+            BookIssue issue{};
+            issue.kind          = BookIssueKind::Side;
+            issue.ticket        = ticket;
+            issue.engine        = entry->engine;
+            issue.expected_lots = entry->lots;
+            issue.actual_lots   = broker.lots;
+            issue.expected_side = entry->side;
+            issue.actual_type   = broker.type;
+            result.issues.push_back(std::move(issue));
+        }
+    }
+    for (const auto& [ticket, broker] : actual) {
+        (void)ticket;
+        if (expected.count(broker->ticket) != 0) continue;
+        BookIssue issue{};
+        issue.kind        = BookIssueKind::Unknown;
+        issue.ticket      = broker->ticket;
+        issue.actual_lots = broker->lots;
+        issue.actual_type = broker->type;
+        result.issues.push_back(std::move(issue));
+        result.unknown.push_back(*broker);
+    }
+    result.mismatch = !result.issues.empty();
+    return result;
+}
+
+EmergencyResetPlan plan_emergency_reset(
+    const TerminalSnapshot& snapshot,
+    const std::vector<BookEntry>& book,
+    Nanos now, Nanos hold_ns) {
+    EmergencyResetPlan plan{};
+    BookReconcileContext context{};
+    context.symbol_known = true;
+    const BookReconcileResult compare =
+        reconcile_book(snapshot, context, book);
+    if (!compare.complete || !compare.mismatch)
+        return plan;
+    plan.active = true;
+    plan.stale_local = compare.stale;
+
+    std::map<std::uint64_t, const TerminalTicket*> actual;
+    for (const auto& ticket : snapshot.tickets)
+        if (ticket.ticket != 0) actual[ticket.ticket] = &ticket;
+
+    std::map<std::uint64_t, bool> close_seen;
+    for (const auto& entry : book) {
+        if (entry.ticket == 0 || close_seen.count(entry.ticket) != 0)
+            continue;
+        const auto it = actual.find(entry.ticket);
+        if (it == actual.end() || it->second->lots <= 0) continue;
+        close_seen[entry.ticket] = true;
+        BookEntry close = entry;
+        close.lots = it->second->lots; // broker truth
+        plan.close_known.push_back(std::move(close));
+    }
+    for (const auto& ticket : compare.unknown)
+        if (ticket.lots > 0)
+            plan.close_unknown.push_back(ticket);
+    plan.resume_ns = now + (hold_ns > 0 ? hold_ns : 0);
+    return plan;
+}
+
 RecoveryPlan build_recovery_plan(
     const std::map<std::uint64_t, JournalRecord>& journal_open,
     const TerminalSnapshot& terminal,

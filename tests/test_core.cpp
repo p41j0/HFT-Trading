@@ -20,9 +20,11 @@
 #include "hft/fix_log.hpp"
 #include "hft/market_data.hpp"
 #include "hft/position.hpp"
+#include "hft/recovery.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/session_control.hpp"
+#include "hft/smart_close.hpp"
 #include "hft/strategy.hpp"
 #include "hft/volume.hpp"
 #include "hft/trace.hpp"
@@ -3283,6 +3285,275 @@ int main() {
             CHECK(!probe.ready());
             CHECK(probe.failures() == 1);
         }
+    }
+
+    // 60. S7 emergency reconciler: only a complete AUDIT snapshot is broker
+    // truth; missing/volume/side/unknown differences produce a flatten plan.
+    {
+        TerminalSnapshot clean{};
+        clean.symbol   = "XAUUSDs";
+        clean.complete = true;
+        TerminalTicket t101{};
+        t101.ticket   = 101;
+        t101.type     = 0;
+        t101.lots     = 10;
+        t101.price    = 200000000;
+        t101.venue_id = 2;
+        TerminalTicket t102{};
+        t102.ticket   = 102;
+        t102.type     = 1;
+        t102.lots     = 20;
+        t102.price    = 200010000;
+        t102.venue_id = 3;
+        clean.tickets.push_back(t101);
+        clean.tickets.push_back(t102);
+
+        std::vector<BookEntry> book;
+        BookEntry e101{};
+        e101.ticket   = 101;
+        e101.lots     = 10;
+        e101.side     = Side::Buy;
+        e101.has_side = true;
+        e101.engine   = "eng-a";
+        book.push_back(e101);
+        BookEntry e102{};
+        e102.ticket   = 102;
+        e102.lots     = 20;
+        e102.side     = Side::Sell;
+        e102.has_side = true;
+        e102.engine   = "eng-b";
+        book.push_back(e102);
+
+        BookReconcileContext ok{};
+        ok.symbol_known = true;
+        BookReconcileResult r = reconcile_book(clean, ok, book);
+        CHECK(r.complete);
+        CHECK(!r.mismatch);
+        CHECK(r.issues.empty());
+        CHECK(r.matched.size() == 2);
+        CHECK(r.stale.empty());
+        CHECK(r.unknown.empty());
+
+        TerminalSnapshot partial = clean;
+        partial.complete = false;
+        r = reconcile_book(partial, ok, book);
+        CHECK(!r.complete);
+        CHECK(!r.mismatch);
+        CHECK(r.issues.empty());
+        EmergencyResetPlan no_plan =
+            plan_emergency_reset(partial, book, 100, 60);
+        CHECK(!no_plan.active);
+        CHECK(no_plan.close_known.empty());
+        CHECK(no_plan.resume_ns == 0);
+
+        BookReconcileContext unknown_symbol{};
+        r = reconcile_book(clean, unknown_symbol, book);
+        CHECK(!r.complete);
+        CHECK(!r.mismatch);
+
+        BookReconcileContext moving = ok;
+        moving.orders_moving = true;
+        r = reconcile_book(clean, moving, book);
+        CHECK(!r.complete);
+        CHECK(!r.mismatch);
+
+        BookReconcileContext busy = ok;
+        busy.book_busy = true;
+        r = reconcile_book(clean, busy, book);
+        CHECK(!r.complete);
+        CHECK(!r.mismatch);
+
+        TerminalSnapshot missing = clean;
+        missing.tickets.clear();
+        missing.tickets.push_back(t101);
+        r = reconcile_book(missing, ok, book);
+        CHECK(r.mismatch);
+        CHECK(r.issues.size() == 1);
+        if (!r.issues.empty()) {
+            CHECK(r.issues[0].kind == BookIssueKind::Missing);
+            CHECK(r.issues[0].ticket == 102);
+            CHECK(r.issues[0].engine == "eng-b");
+            CHECK(r.issues[0].expected_lots == 20);
+            CHECK(r.issues[0].actual_lots == 0);
+        }
+        CHECK(r.stale.size() == 1);
+        if (!r.stale.empty()) CHECK(r.stale[0] == 102);
+
+        EmergencyResetPlan reset =
+            plan_emergency_reset(missing, book, 100, 60);
+        CHECK(reset.active);
+        CHECK(reset.close_known.size() == 1);
+        if (!reset.close_known.empty())
+            CHECK(reset.close_known[0].ticket == 101);
+        CHECK(reset.close_unknown.empty());
+        CHECK(reset.stale_local.size() == 1);
+        if (!reset.stale_local.empty())
+            CHECK(reset.stale_local[0] == 102);
+        CHECK(reset.resume_ns == 160);
+
+        TerminalSnapshot volume = clean;
+        volume.tickets[1].lots = 15;
+        r = reconcile_book(volume, ok, book);
+        CHECK(r.mismatch);
+        CHECK(r.issues.size() == 1);
+        if (!r.issues.empty()) {
+            CHECK(r.issues[0].kind == BookIssueKind::Volume);
+            CHECK(r.issues[0].ticket == 102);
+            CHECK(r.issues[0].expected_lots == 20);
+            CHECK(r.issues[0].actual_lots == 15);
+        }
+        reset = plan_emergency_reset(volume, book, 100, 60);
+        CHECK(reset.active);
+        CHECK(reset.close_known.size() == 2);
+        Lots close_lots = 0;
+        for (const auto& entry : reset.close_known)
+            if (entry.ticket == 102) close_lots = entry.lots;
+        CHECK(close_lots == 15);
+
+        TerminalSnapshot side = clean;
+        side.tickets[1].type = 0;
+        r = reconcile_book(side, ok, book);
+        CHECK(r.mismatch);
+        CHECK(r.issues.size() == 1);
+        if (!r.issues.empty()) {
+            CHECK(r.issues[0].kind == BookIssueKind::Side);
+            CHECK(r.issues[0].ticket == 102);
+            CHECK(r.issues[0].expected_side == Side::Sell);
+            CHECK(r.issues[0].actual_type == 0);
+        }
+        std::vector<BookEntry> no_side_book;
+        BookEntry no_side = e102;
+        no_side.has_side = false;
+        no_side_book.push_back(e101);
+        no_side_book.push_back(no_side);
+        r = reconcile_book(side, ok, no_side_book);
+        CHECK(r.complete);
+        CHECK(!r.mismatch);
+
+        TerminalSnapshot extra = clean;
+        TerminalTicket t103{};
+        t103.ticket   = 103;
+        t103.type     = 1;
+        t103.lots     = 5;
+        t103.price    = 200020000;
+        t103.venue_id = 3;
+        extra.tickets.push_back(t103);
+        r = reconcile_book(extra, ok, book);
+        CHECK(r.mismatch);
+        CHECK(r.issues.size() == 1);
+        if (!r.issues.empty()) {
+            CHECK(r.issues[0].kind == BookIssueKind::Unknown);
+            CHECK(r.issues[0].ticket == 103);
+            CHECK(r.issues[0].engine.empty());
+            CHECK(r.issues[0].actual_lots == 5);
+        }
+        CHECK(r.unknown.size() == 1);
+        reset = plan_emergency_reset(extra, book, 100, 60);
+        CHECK(reset.active);
+        CHECK(reset.close_known.size() == 2);
+        CHECK(reset.close_unknown.size() == 1);
+        if (!reset.close_unknown.empty())
+            CHECK(reset.close_unknown[0].ticket == 103);
+        CHECK(reset.stale_local.empty());
+
+        std::vector<BookEntry> duplicate = book;
+        BookEntry e102_again = e102;
+        e102_again.lots = 99;
+        duplicate.push_back(e102_again);
+        r = reconcile_book(clean, ok, duplicate);
+        CHECK(!r.mismatch);
+
+        TerminalSnapshot zero_ticket = clean;
+        TerminalTicket t0{};
+        t0.ticket = 0;
+        t0.lots   = 1;
+        zero_ticket.tickets.push_back(t0);
+        r = reconcile_book(zero_ticket, ok, book);
+        CHECK(!r.mismatch);
+
+        TerminalSnapshot no_symbol = clean;
+        no_symbol.symbol.clear();
+        r = reconcile_book(no_symbol, ok, book);
+        CHECK(!r.complete);
+        CHECK(!r.mismatch);
+    }
+
+    // 61. S10 Smart Close: the 80% boundary, pair aggregation, and the
+    // TP/SL shift that makes the fill, not the signal, the exit reference.
+    {
+        SmartCloseInput base{};
+        base.enabled      = true;
+        base.has_position = true;
+        base.slippage_pct = 80.0;
+        base.edge_pts     = 100;
+        base.slip_pts     = 79;
+
+        SmartCloseDecision d = decide_smart_close(base, true);
+        CHECK(!d.fire);
+        base.slip_pts = 80;
+        d = decide_smart_close(base, true);
+        CHECK(d.fire);
+        CHECK(d.edge_pts == 100);
+        CHECK(d.slip_pts == 80);
+        CHECK(d.exit_slip_pts == 80);
+
+        d = decide_smart_close(base, false);
+        CHECK(d.fire);
+        CHECK(d.exit_slip_pts == 0);
+
+        SmartCloseInput gate = base;
+        gate.enabled = false;
+        CHECK(!decide_smart_close(gate, true).fire);
+        gate = base;
+        gate.hidden = true;
+        CHECK(!decide_smart_close(gate, true).fire);
+        gate = base;
+        gate.fired = true;
+        CHECK(!decide_smart_close(gate, true).fire);
+        gate = base;
+        gate.has_position = false;
+        CHECK(!decide_smart_close(gate, true).fire);
+        gate = base;
+        gate.edge_pts = 0;
+        gate.slip_pts = 1000;
+        CHECK(!decide_smart_close(gate, true).fire);
+
+        SmartCloseInput pair = base;
+        pair.twoleg        = true;
+        pair.pair_ready    = false;
+        pair.slip_pts      = 30;
+        pair.twin_slip_pts = 1000;
+        CHECK(!decide_smart_close(pair, true).fire);
+
+        pair.pair_ready    = true;
+        pair.edge_pts      = 100;
+        pair.slip_pts      = 40;
+        pair.twin_edge_pts = 120;
+        pair.twin_slip_pts = 55;
+        CHECK(!decide_smart_close(pair, true).fire);
+
+        pair.twin_slip_pts = 60;
+        d = decide_smart_close(pair, true);
+        CHECK(d.fire);
+        CHECK(d.edge_pts == 120);
+        CHECK(d.slip_pts == 100);
+        CHECK(d.exit_slip_pts == 100);
+
+        pair.twin_edge_pts = 50;
+        d = decide_smart_close(pair, true);
+        CHECK(d.fire);
+        CHECK(d.edge_pts == 100);
+
+        CHECK(smart_close_tp_pts(100, 25) == 75);
+        CHECK(smart_close_sl_pts(100, 25) == 125);
+        CHECK(smart_close_target_pts(50, 20) == 70);
+        CHECK(smart_close_tp_pts(10, 25) == 1);
+        CHECK(smart_close_tp_pts(100, 0) == 100);
+        CHECK(smart_close_sl_pts(100, 0) == 100);
+        CHECK(smart_close_target_pts(50, 0) == 50);
+        CHECK(smart_close_tp_pts(100, -5) == 100);
+        CHECK(smart_close_sl_pts(100, -5) == 100);
+        CHECK(smart_close_target_pts(50, -5) == 50);
     }
 
     if (failures == 0) {

@@ -179,6 +179,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     tests/test_connection_catalogue.cpp S1 MT5 server catalogue suite
     tests/test_connector_catalogue.cpp  S25 connector SDK/template suite
     tests/test_roadmap.cpp         recovery suite (reaper/journal/reconcile)
+    tests/test_core.cpp            core + S7/S10 reconciler/Smart Close behavior
     tools/                         screenshot, tick reader, scanner, supervisor, ML trainer
     third_party/                   imgui, mbedtls (vendored)
 
