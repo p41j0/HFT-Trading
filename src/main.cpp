@@ -71,6 +71,7 @@
 #include "hft/ui_bridge_v3.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
+#include "hft/ui_trades.hpp"
 #include "hft/connections.hpp"
 #include "hft/connection_profiles.hpp"
 
@@ -147,6 +148,7 @@ struct SymbolEngine {
     std::uint64_t pair_id        = 0;     // R-01: journaled hedge pair id
     Px            last_trade_px   = 0;     // latest close-side px on trade venue
     Nanos         entry_filled_ns = 0;     // close_after_sec timing anchor
+    double        entry_latency_ms = 0.0;  // UI-P1 trade journal: entry fill ms
     Nanos         close_allowed_ns = 0;    // MinOrderTime + randomized closure
     Nanos         close_retry_ns   = 0;    // broker rejected a close; pause retry
     Nanos         emergency_resume_ns = 0; // S7: no entries until broker book matches
@@ -3635,6 +3637,21 @@ int main(int argc, char** argv) {
     struct CloseOrderRef {
         SymbolEngine* eng = nullptr;
         std::uint64_t ticket = 0;
+        Px            entry_px = 0;
+        Px            requested_px = 0;
+        Side          entry_side = Side::Buy;
+        Side          close_side = Side::Buy;
+        Lots          qty = 0;
+        Nanos         entry_ns = 0;
+        Nanos         sent_ns = 0;
+        double        entry_latency_ms = 0.0;
+        std::int64_t  entry_slip_pts = 0;
+        std::int64_t  exit_slip_target_pts = 0;
+        std::int64_t  edge_pts = 0;
+        double        gap_pts = 0.0;
+        std::uint32_t venue = 0;
+        char          reason[kUiTradeReasonLen] = {};
+        char          symbol[kUiTradeSymbolLen] = {};
     };
     std::unordered_map<std::uint64_t, CloseOrderRef> close_orders;
     std::unordered_map<std::uint64_t, std::uint32_t> ticket_venue;
@@ -3698,6 +3715,8 @@ int main(int argc, char** argv) {
     hft::UiSchedulePublisher ui_schedule_publisher(ui_bridge_ns);
     hft::UiSchedulePublisherV2 ui_schedule_v2_publisher(ui_bridge_ns);
     hft::UiScheduleEditReader ui_schedule_edit_reader(ui_bridge_ns);
+    // UI-P1: confirmed-close journal for the Orders/Trades workspace.
+    hft::UiTradePublisher ui_trade_publisher(ui_bridge_ns);
     // S22: mutable live copies. The config examples are the startup truth;
     // the Schedule workspace can override windows/holidays/links for this run.
     hft::ScheduleConfig live_global_schedule = cfg.schedule;
@@ -4363,7 +4382,28 @@ int main(int argc, char** argv) {
                 eng->keeper.register_order(id, /*is_exit=*/true, o.side,
                                            o.qty, px);
                 eng->closing_tickets.push_back(ticket);
-                close_orders[id] = {eng, ticket};
+                CloseOrderRef cref{};
+                cref.eng = eng;
+                cref.ticket = ticket;
+                cref.entry_px = eng->keeper.avg_entry();
+                cref.requested_px = px;
+                cref.entry_side = pside;
+                cref.close_side = o.side;
+                cref.qty = o.qty;
+                cref.entry_ns = eng->entry_filled_ns;
+                cref.sent_ns = now_ns();
+                cref.entry_latency_ms = eng->entry_latency_ms;
+                cref.entry_slip_pts = eng->entry_slip_pts;
+                cref.exit_slip_target_pts = eng->exit_slip_pts;
+                cref.edge_pts = eng->entry_edge_pts;
+                cref.gap_pts = eng->strat != nullptr
+                                   ? eng->strat->dev_metric()
+                                   : 0.0;
+                cref.venue = o.venue_id;
+                std::snprintf(cref.reason, sizeof(cref.reason), "%s", reason);
+                std::snprintf(cref.symbol, sizeof(cref.symbol), "%s",
+                              eng->symbol.c_str());
+                close_orders[id] = cref;
                 eng->closes++;
                 metrics_snap.sym_closes[eng->slot].fetch_add(
                     1, std::memory_order_relaxed);
@@ -4407,7 +4447,26 @@ int main(int argc, char** argv) {
         eng->keeper.register_order(id, /*is_exit=*/true, o.side, o.qty,
                                    eng->last_trade_px);
         eng->closing_tickets.push_back(ticket);
-        close_orders[id] = {eng, ticket};
+        CloseOrderRef cref{};
+        cref.eng = eng;
+        cref.ticket = ticket;
+        cref.entry_px = eng->keeper.avg_entry();
+        cref.requested_px = eng->last_trade_px;
+        cref.entry_side = eng->keeper.side();
+        cref.close_side = o.side;
+        cref.qty = o.qty;
+        cref.entry_ns = eng->entry_filled_ns;
+        cref.sent_ns = now_ns();
+        cref.entry_latency_ms = eng->entry_latency_ms;
+        cref.entry_slip_pts = eng->entry_slip_pts;
+        cref.exit_slip_target_pts = eng->exit_slip_pts;
+        cref.edge_pts = eng->entry_edge_pts;
+        cref.gap_pts = eng->strat != nullptr ? eng->strat->dev_metric() : 0.0;
+        cref.venue = o.venue_id;
+        std::snprintf(cref.reason, sizeof(cref.reason), "%s", reason);
+        std::snprintf(cref.symbol, sizeof(cref.symbol), "%s",
+                      eng->symbol.c_str());
+        close_orders[id] = cref;
         eng->closes++;
         metrics_snap.sym_closes[eng->slot].fetch_add(1, std::memory_order_relaxed);
         std::printf("REVERT sent [%s] %s pos=%llu id=%llu (%s)\n",
@@ -4417,7 +4476,59 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // S7 Session Control: compare the report-driven book with the terminal's
+    const auto publish_trade_row =
+        [&](SymbolEngine* eng, const CloseOrderRef& ref,
+            const ExecutionReport& rep, double realized_delta) {
+        if (eng == nullptr || !ui_trade_publisher.valid() ||
+            rep.avg_price <= 0)
+            return;
+        hft::UiTradeRow row{};
+        const Nanos close_ns = rep.done_ns > 0 ? rep.done_ns : now_ns();
+        row.close_ns = static_cast<std::uint64_t>(close_ns);
+        row.open_ns = static_cast<std::uint64_t>(
+            ref.entry_ns > 0 ? ref.entry_ns : 0);
+        row.entry_px = ref.entry_px;
+        row.exit_px = rep.avg_price;
+        row.requested_px = ref.requested_px;
+        row.lots = ref.qty > 0 ? ref.qty : rep.filled_qty;
+        row.side = static_cast<std::int32_t>(ref.entry_side);
+        row.venue = static_cast<std::int32_t>(ref.venue);
+        row.pnl_currency = realized_delta;
+        row.entry_slip_pts = static_cast<double>(ref.entry_slip_pts);
+        if (ref.requested_px > 0 && point_px > 0) {
+            const double adverse =
+                ref.close_side == Side::Buy
+                    ? static_cast<double>(rep.avg_price - ref.requested_px)
+                    : static_cast<double>(ref.requested_px - rep.avg_price);
+            row.exit_slip_pts =
+                adverse > 0.0
+                    ? adverse / static_cast<double>(point_px)
+                    : 0.0;
+        }
+        if (ref.entry_px > 0 && point_px > 0) {
+            const double diff =
+                ref.entry_side == Side::Buy
+                    ? static_cast<double>(rep.avg_price - ref.entry_px)
+                    : static_cast<double>(ref.entry_px - rep.avg_price);
+            row.pnl_points = diff / static_cast<double>(point_px);
+        }
+        row.exec_entry_ms = ref.entry_latency_ms;
+        row.exec_exit_ms =
+            rep.latency_ns > 0
+                ? static_cast<double>(rep.latency_ns) / 1e6
+                : 0.0;
+        if (row.open_ns > 0 && row.close_ns >= row.open_ns) {
+            row.hold_ms =
+                static_cast<double>(row.close_ns - row.open_ns) / 1e6;
+        }
+        row.gap_pts = ref.gap_pts;
+        std::snprintf(row.engine, sizeof(row.engine), "%s",
+                      eng->name.c_str());
+        std::snprintf(row.symbol, sizeof(row.symbol), "%s", ref.symbol);
+        std::snprintf(row.reason, sizeof(row.reason), "%s", ref.reason);
+        ui_trade_publisher.publish(row);
+    };
+
     // own open tickets. This only runs when no order/close/pair is moving, so
     // ordinary entry and exit races never look like a discrepancy.
     const auto broker_book_mismatch =
@@ -4622,6 +4733,7 @@ int main(int argc, char** argv) {
             e->pair_locked  = false;
             e->close_allowed_ns = 0;
             e->entry_filled_ns  = 0;
+            e->entry_latency_ms = 0.0;
             e->entry_slip_pts   = 0;
             e->entry_edge_pts   = 0;
             e->exit_slip_pts    = 0;
@@ -6069,7 +6181,20 @@ int main(int argc, char** argv) {
                                     it->second -= done;
                                 }
                             }
+                            const auto close_it =
+                                close_orders.find(rep->client_order_id);
+                            const bool has_close_ref =
+                                close_it != close_orders.end();
+                            const CloseOrderRef fill_ref =
+                                has_close_ref ? close_it->second
+                                              : CloseOrderRef{};
                             close_orders.erase(rep->client_order_id);
+                            if (has_close_ref &&
+                                std::strcmp(rep->status, "FILLED") == 0)
+                                publish_trade_row(
+                                    eng, fill_ref, *rep,
+                                    eng->keeper.realized_pnl() -
+                                        pre_realized);
                             const bool flat = it == op.end();
                             if (flat) {
                                 cl.erase(cit);
@@ -6193,6 +6318,11 @@ int main(int argc, char** argv) {
                         }
                         const Nanos filled_at = now_ns();
                         eng->entry_filled_ns = filled_at;
+                        eng->entry_latency_ms =
+                            rep->latency_ns > 0
+                                ? static_cast<double>(rep->latency_ns) /
+                                      1e6
+                                : 0.0;
                         // Phase 0: MinOrderTime + Randomized Closure deadline.
                         const std::int64_t hold_ms =
                             hft::sample_hold_delay_ms(eng->hold_policy, eng->rng);

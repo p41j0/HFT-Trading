@@ -100,6 +100,7 @@ add_library(hft_core
     src/ui/ui_meta.cpp
     src/ui/ui_schedule.cpp
     src/ui/ui_schedule_v2.cpp
+    src/ui/ui_trades.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
     src/ui/connection_profiles.cpp

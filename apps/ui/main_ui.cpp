@@ -23,12 +23,14 @@
 #include "hft/ui_bridge_v3.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
+#include "hft/ui_trades.hpp"
 
 #include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 #include "connections_ui.hpp"
 #include "schedule_ui.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -772,6 +774,8 @@ struct WsPoint {
     std::uint64_t ts_ns = 0;
     std::int64_t  fast_px = 0;
     std::int64_t  slow_px = 0;
+    std::int64_t  fast_ask_px = 0;
+    std::int64_t  slow_ask_px = 0;
     std::int32_t  gap_x100 = 0;
     std::int32_t  fast_spread_pts = 0;
     std::int32_t  slow_spread_pts = 0;
@@ -783,6 +787,10 @@ struct WsHistory {
     WsPoint      p[kWsSamples]{};
     std::size_t  head = 0;  // next write slot
     std::size_t  count = 0;
+    // Peaks observed while the UI was sampling this engine. Reset with the
+    // ring, not by the engine, so a short spike stays readable.
+    std::int32_t fast_tps_max_x10 = 0;
+    std::int32_t slow_tps_max_x10 = 0;
 
     const WsPoint& at(std::size_t k) const {
         return p[(head + kWsSamples - count + k) % kWsSamples];
@@ -797,6 +805,8 @@ struct WsHistory {
         count = 0;
         name[0] = '\0';
         symbol[0] = '\0';
+        fast_tps_max_x10 = 0;
+        slow_tps_max_x10 = 0;
     }
 };
 
@@ -841,11 +851,15 @@ struct BacktestRun {
 };
 
 WsHistory g_ws_hist[hft::kUiMetaMaxEngines];
+hft::UiTradesBlob g_trades_blob;
+bool      g_trades_seen = false;
 WsState   g_ws;
 UiOptions g_opts;
 BacktestRun g_bt;
 bool      g_bt_follow = true;
 int       g_ws_pending_view = -1;
+std::string g_ws_trace_status;
+std::string g_ws_orders_status;
 std::string g_prefs_status;
 hft::ui::ConnectionsPrefs g_conn_prefs;
 
@@ -1243,15 +1257,67 @@ void ws_sample(const hft::UiMetaBlob& m, bool meta_fresh) {
         v.ts_ns = m.ts_ns;
         v.fast_px = e.fast.bid_px;
         v.slow_px = e.slow.bid_px;
+        v.fast_ask_px = e.fast.ask_px;
+        v.slow_ask_px = e.slow.ask_px;
         v.gap_x100 = e.gap_x100;
         v.fast_spread_pts = e.fast.spread_pts;
         v.slow_spread_pts = e.slow.spread_pts;
         h.push(v);
+        if (e.fast.tps_x10 > h.fast_tps_max_x10)
+            h.fast_tps_max_x10 = e.fast.tps_x10;
+        if (e.slow.tps_x10 > h.slow_tps_max_x10)
+            h.slow_tps_max_x10 = e.slow.tps_x10;
     }
 }
 
 void ws_reset_all() {
     for (auto& h : g_ws_hist) h.reset();
+    g_ws_trace_status.clear();
+}
+
+std::string ws_safe_tag(const char* text) {
+    std::string out;
+    if (text == nullptr) return out;
+    for (const char* p = text; *p != '\0' && out.size() < 24; ++p) {
+        const char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_')
+            out.push_back(c);
+        else
+            out.push_back('_');
+    }
+    return out.empty() ? std::string("engine") : out;
+}
+
+std::string ws_save_trace(const WsHistory& h) {
+    if (h.count == 0) return "trace not saved: no samples yet";
+    const std::string dir = ui_state_dir() + "\\traces";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return "trace not saved: cannot create " + dir;
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char stamp[32];
+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                  st.wSecond);
+    const std::string path =
+        dir + "\\trace_" + ws_safe_tag(h.name) + "_" + stamp + ".csv";
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return "trace not saved: cannot open " + path;
+    out << "utc,ts_ns,symbol,fast_bid_px,fast_ask_px,slow_bid_px,"
+           "slow_ask_px,gap_x100,fast_spread_pts,slow_spread_pts\n";
+    for (std::size_t k = 0; k < h.count; ++k) {
+        const WsPoint& v = h.at(k);
+        char utc[40];
+        format_utc(v.ts_ns, utc, sizeof(utc));
+        out << utc << ',' << v.ts_ns << ",\"" << h.symbol << "\","
+            << v.fast_px << ',' << v.fast_ask_px << ',' << v.slow_px << ','
+            << v.slow_ask_px << ',' << v.gap_x100 << ','
+            << v.fast_spread_pts << ',' << v.slow_spread_pts << '\n';
+    }
+    if (!out) return "trace not saved: write failed " + path;
+    return "saved " + std::to_string(h.count) + " samples -> " + path;
 }
 
 const char* proc_kind_text(int kind) {
@@ -1340,9 +1406,72 @@ void format_utc_short(std::uint64_t ns, char* out, std::size_t out_len) {
                   tmv.tm_sec);
 }
 
-bool draw_ws_overview(const hft::UiEngineMeta& e, std::uint64_t now_ns,
+// UI-P1 Datafeed Analyse: the average is computed over the samples that are
+// still inside the selected chart window. The engine does not publish an EMA,
+// so this stays an observation of what the bridge actually delivered.
+struct WsFeedAgg {
+    double        spread_avg = 0.0;
+    std::uint32_t samples = 0;
+    std::int32_t  tps_max_x10 = 0;
+};
+
+WsFeedAgg ws_feed_agg(const WsHistory& h, int span_sec, bool fast) {
+    WsFeedAgg out{};
+    out.tps_max_x10 = fast ? h.fast_tps_max_x10 : h.slow_tps_max_x10;
+    if (h.count == 0) return out;
+    const std::uint64_t span_ns =
+        static_cast<std::uint64_t>(span_sec > 0 ? span_sec : 60) *
+        1000000000ULL;
+    const std::uint64_t last_ns = h.at(h.count - 1).ts_ns;
+    const std::uint64_t cutoff = last_ns > span_ns ? last_ns - span_ns : 0;
+    std::int64_t sum = 0;
+    std::uint32_t n = 0;
+    for (std::size_t k = 0; k < h.count; ++k) {
+        const WsPoint& v = h.at(k);
+        if (v.ts_ns < cutoff) continue;
+        const std::int64_t bid = fast ? v.fast_px : v.slow_px;
+        const std::int64_t ask = fast ? v.fast_ask_px : v.slow_ask_px;
+        if (bid <= 0 || ask <= 0 || ask < bid) continue;
+        const std::int32_t spr =
+            fast ? v.fast_spread_pts : v.slow_spread_pts;
+        if (spr < 0) continue;
+        sum += spr;
+        ++n;
+    }
+    if (n > 0) {
+        out.spread_avg =
+            static_cast<double>(sum) / static_cast<double>(n);
+        out.samples = n;
+    }
+    return out;
+}
+
+bool draw_ws_overview(const hft::UiEngineMeta& e, const WsHistory& h,
+                      const hft::UiInstanceBlobV3* tabs, bool tabs_ok,
+                      std::uint64_t now_ns,
                       std::int64_t point_px, std::int32_t stale_ms) {
     bool open_processors = false;
+    const WsFeedAgg fa = ws_feed_agg(h, g_ws.span_sec, true);
+    const WsFeedAgg sa = ws_feed_agg(h, g_ws.span_sec, false);
+    const int fast_state = feed_state_code(e.fast, now_ns, stale_ms);
+    const int slow_state = feed_state_code(e.slow, now_ns, stale_ms);
+    const ImU32 fast_col = fast_state == 2 ? kColInfo : feed_state_color(fast_state);
+    const ImU32 slow_col = slow_state == 2 ? kColWarnFg : feed_state_color(slow_state);
+
+    if (tabs_ok && tabs != nullptr) {
+        char acct[256];
+        std::snprintf(acct, sizeof(acct),
+                      "ACCOUNT  equity est. $%.2f   balance (start) $%.2f   "
+                      "session %+.2f $ / %+.2f pt",
+                      tabs->account_equity,
+                      tabs->account_equity - tabs->session_profit_currency,
+                      tabs->session_profit_currency,
+                      tabs->session_profit_points);
+        ImGui::TextDisabled("%s", acct);
+    } else {
+        ImGui::TextDisabled("ACCOUNT  v3 off - equity and session P&L "
+                            "unavailable");
+    }
 
     if (ImGui::BeginTable("ws_kpi", 4,
                           ImGuiTableFlags_Borders |
@@ -1383,57 +1512,112 @@ bool draw_ws_overview(const hft::UiEngineMeta& e, std::uint64_t now_ns,
     ImGui::TextDisabled("order spacing remaining %d ms", e.spacing_remain_ms);
 
     ImGui::Spacing();
-    section_label("FEED COMPARATOR - FAST VS SLOW");
+    section_label("DATAFEED ANALYSE - PER PROVIDER");
     if (ImGui::BeginTable("ws_cmp", 3,
                           ImGuiTableFlags_Borders |
                               ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("metric", ImGuiTableColumnFlags_WidthFixed,
-                                110.0f);
-        ImGui::TableSetupColumn("fast", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("slow", ImGuiTableColumnFlags_WidthStretch);
+                                150.0f);
+        ImGui::TableSetupColumn("fast / leg a",
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("slow / leg b",
+                                ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
-        const auto cmp = [&](const char* label, const std::string& fast,
-                             const std::string& slow) {
+        const auto rowv = [&](const char* label, const std::string& fast,
+                              const std::string& slow, ImU32 fcol,
+                              ImU32 scol) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", label);
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(fast.c_str());
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(fcol), "%s",
+                               fast.c_str());
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(slow.c_str());
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(scol), "%s",
+                               slow.c_str());
         };
-        cmp("source", e.fast.source, e.slow.source);
-        cmp("connected", e.fast.connected ? "yes" : "no",
-            e.slow.connected ? "yes" : "no");
-        cmp("subscribed", e.fast.subscribed ? "yes" : "no",
-            e.slow.subscribed ? "yes" : "no");
-        cmp("bid", fmt_px(e.fast.bid_px, e.fast.price_digits),
-            fmt_px(e.slow.bid_px, e.slow.price_digits));
-        cmp("ask", fmt_px(e.fast.ask_px, e.fast.price_digits),
-            fmt_px(e.slow.ask_px, e.slow.price_digits));
-        cmp("spread", std::to_string(e.fast.spread_pts) + " pt",
-            std::to_string(e.slow.spread_pts) + " pt");
-        cmp("last tick", fmt_age_ms(feed_age_ms(e.fast, now_ns)),
-            fmt_age_ms(feed_age_ms(e.slow, now_ns)));
-        cmp("tps", fmt_tps(e.fast.tps_x10), fmt_tps(e.slow.tps_x10));
+        const std::string yes_no_fast =
+            e.fast.connected ? "LOGON" : "DOWN";
+        const std::string yes_no_slow =
+            e.slow.connected ? "LOGON" : "DOWN";
+        rowv("source", e.fast.source, e.slow.source, fast_col, slow_col);
+        rowv("logon", yes_no_fast, yes_no_slow,
+             e.fast.connected ? kColPositive : kColNegative,
+             e.slow.connected ? kColPositive : kColNegative);
+        rowv("subscribed", e.fast.subscribed ? "SUBSCRIBED" : "NOT SUB",
+             e.slow.subscribed ? "SUBSCRIBED" : "NOT SUB",
+             e.fast.subscribed ? kColPositive : kColWarnFg,
+             e.slow.subscribed ? kColPositive : kColWarnFg);
+        rowv("bid", fmt_px(e.fast.bid_px, e.fast.price_digits),
+             fmt_px(e.slow.bid_px, e.slow.price_digits), fast_col, slow_col);
+        rowv("ask", fmt_px(e.fast.ask_px, e.fast.price_digits),
+             fmt_px(e.slow.ask_px, e.slow.price_digits), fast_col, slow_col);
 
-        const int fc = feed_state_code(e.fast, now_ns, stale_ms);
-        const int sc = feed_state_code(e.slow, now_ns, stale_ms);
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::TextDisabled("state");
-        ImGui::TableNextColumn();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
-                               feed_state_color(fc)),
-                           "%s", feed_state_text(fc));
-        ImGui::TableNextColumn();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
-                               feed_state_color(sc)),
-                           "%s", feed_state_text(sc));
+        char fspread[64];
+        char sspread[64];
+        char favg[32];
+        char savg[32];
+        if (fa.samples > 0)
+            std::snprintf(favg, sizeof(favg), "%.1f", fa.spread_avg);
+        else
+            std::snprintf(favg, sizeof(favg), "%s", "-");
+        if (sa.samples > 0)
+            std::snprintf(savg, sizeof(savg), "%.1f", sa.spread_avg);
+        else
+            std::snprintf(savg, sizeof(savg), "%s", "-");
+        std::snprintf(fspread, sizeof(fspread), "%d / %s pt",
+                      e.fast.spread_pts, favg);
+        std::snprintf(sspread, sizeof(sspread), "%d / %s pt",
+                      e.slow.spread_pts, savg);
+        rowv("spread now / avg", fspread, sspread, fast_col, slow_col);
+
+        char fage[48];
+        char sage[48];
+        const std::int64_t fast_age = feed_age_ms(e.fast, now_ns);
+        const std::int64_t slow_age = feed_age_ms(e.slow, now_ns);
+        std::snprintf(fage, sizeof(fage), "%s",
+                      fast_age < 0 ? "never"
+                                   : fmt_age_ms(fast_age).c_str());
+        std::snprintf(sage, sizeof(sage), "%s",
+                      slow_age < 0 ? "never"
+                                   : fmt_age_ms(slow_age).c_str());
+        rowv("last tick age", fage, sage, fast_col, slow_col);
+
+        char ftps[48];
+        char stps[48];
+        std::snprintf(ftps, sizeof(ftps), "%s / %s",
+                      fast_age >= 0 && fast_age <= 1000
+                          ? fmt_tps(e.fast.tps_x10).c_str()
+                          : "-",
+                      fmt_tps(fa.tps_max_x10).c_str());
+        std::snprintf(stps, sizeof(stps), "%s / %s",
+                      slow_age >= 0 && slow_age <= 1000
+                          ? fmt_tps(e.slow.tps_x10).c_str()
+                          : "-",
+                      fmt_tps(sa.tps_max_x10).c_str());
+        rowv("tps now / max", ftps, stps, fast_col, slow_col);
+
+        const std::string lot_fast =
+            e.kind == 2 ? fmt_lots(e.net_lots) : std::string("-");
+        const std::string lot_slow =
+            e.kind == 1 || e.kind == 2 || e.kind == 3
+                ? fmt_lots(e.net_lots)
+                : std::string("-");
+        rowv("net lot (engine)", lot_fast, lot_slow, fast_col, slow_col);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Bridge v2 reports the engine net book; "
+                              "per-provider gross lots are not published.");
+
+        rowv("feed state", feed_state_text(fast_state),
+             feed_state_text(slow_state), feed_state_color(fast_state),
+             feed_state_color(slow_state));
         ImGui::EndTable();
     }
+    ImGui::TextDisabled("avg window %d s  |  %u fast / %u slow samples  |  "
+                        "tps max = UI-observed peak",
+                        g_ws.span_sec, fa.samples, sa.samples);
 
     if (point_px > 0 && e.fast.bid_px > 0 && e.slow.bid_px > 0) {
         const double fast_mid =
@@ -1508,6 +1692,53 @@ std::size_t ws_first_visible(const WsHistory& h, int span_sec) {
     for (std::size_t k = 0; k < h.count; ++k)
         if (h.at(k).ts_ns >= start) return k;
     return h.count - 1;
+}
+
+// Entry/exit markers come from the UI audit tail, not from a new engine
+// layout. Only lifecycle kinds are drawn; fills do not add a separate line.
+void ws_draw_markers(ImDrawList* dl, const WsHistory& h,
+                     const hft::UiEngineMeta& e, std::size_t first,
+                     float lx, float rx, float ty, float by) {
+    if (dl == nullptr || h.count < 2 || first >= h.count) return;
+    const std::uint64_t t0 = h.at(first).ts_ns;
+    const std::uint64_t t1 = h.at(h.count - 1).ts_ns;
+    if (t1 <= t0 || rx <= lx) return;
+
+    const auto xof = [&](std::uint64_t ts) {
+        const double u =
+            static_cast<double>(ts - t0) / static_cast<double>(t1 - t0);
+        return lx + static_cast<float>(u) * (rx - lx);
+    };
+    float last_label_x = -100000.0f;
+    int labels = 0;
+    for (int n = static_cast<int>(g_audit_tail_len) - 1;
+         n >= 0 && labels < 12; --n) {
+        const auto& ev = g_audit_tail[n];
+        if (std::strcmp(ev.engine, e.name) != 0) continue;
+        if (ev.ts_ns < t0 || ev.ts_ns > t1) continue;
+        ImU32 col = kColMutedFg;
+        const char* tag = nullptr;
+        switch (ev.kind) {
+            case hft::UiAudit_Open: col = kColInfo; tag = "E"; break;
+            case hft::UiAudit_Pair: col = kColInfo; tag = "P"; break;
+            case hft::UiAudit_Close: col = kColWarnFg; tag = "X"; break;
+            case hft::UiAudit_Revert: col = kColNegative; tag = "R"; break;
+            default: break;
+        }
+        if (tag == nullptr) continue;
+        const float x = xof(ev.ts_ns);
+        if (x < lx || x > rx) continue;
+        const ImU32 line_col = (col & 0x00FFFFFFu) | (120u << 24);
+        dl->AddLine(ImVec2(x, ty), ImVec2(x, by), line_col, 1.0f);
+        dl->AddTriangleFilled(ImVec2(x, by),
+                              ImVec2(x - 4.0f, by - 6.0f),
+                              ImVec2(x + 4.0f, by - 6.0f), col);
+        if (x - last_label_x > 16.0f) {
+            dl->AddText(ImVec2(x + 2.0f, ty + 2.0f), col, tag);
+            last_label_x = x;
+        }
+        ++labels;
+    }
 }
 
 void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
@@ -1608,6 +1839,7 @@ void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
     };
     series(true);
     series(false);
+    ws_draw_markers(dl, h, e, first, lx, rx, ty, by);
 
     char top[64];
     char bot[64];
@@ -1627,7 +1859,9 @@ void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
     ImGui::Dummy(ImVec2(width, height));
 }
 
-void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
+void ws_gap_chart(const WsHistory& h, const hft::UiEngineMeta& e,
+                  double min_level_open, double min_level_close,
+                  int span_sec, float width, float height,
                   bool hold) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1655,6 +1889,10 @@ void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
         const double a = std::fabs(g);
         mx = a > mx ? a : mx;
     }
+    const double open_level = std::fabs(min_level_open);
+    const double close_level = std::fabs(min_level_close);
+    if (open_level > mx) mx = open_level;
+    if (close_level > mx) mx = close_level;
     if (mx < 0.01) mx = 0.01;
     mx *= 1.15;
     const double t0 = static_cast<double>(h.at(first).ts_ns);
@@ -1678,7 +1916,25 @@ void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
         const float gy = ty + (by - ty) * static_cast<float>(g) / 3.0f;
         dl->AddLine(ImVec2(lx, gy), ImVec2(rx, gy), grid);
     }
-    dl->AddLine(ImVec2(lx, mid_y), ImVec2(rx, mid_y), kColBorder);
+    dl->AddLine(ImVec2(lx, mid_y), ImVec2(rx, mid_y), kColBorder, 1.0f);
+
+    const auto dashed_level = [&](double value, ImU32 col, const char* label) {
+        if (value <= 0.0 || value > mx * 1.0001) return;
+        const float y = yof(value);
+        for (float x = lx; x + 5.0f < rx; x += 9.0f)
+            dl->AddLine(ImVec2(x, y), ImVec2(x + 5.0f, y), col,
+                        1.25f);
+        dl->AddText(ImVec2(lx + 4.0f, (std::max)(ty, y - 16.0f)), col, label);
+    };
+    dashed_level(open_level, kColInfo, "MIN OPEN +");
+    dashed_level(close_level, kColWarnFg, "CLOSE TARGET +");
+    if (open_level > 0.0)
+        dashed_level(-open_level, IM_COL32(0x38, 0xBD, 0xF8, 110),
+                     "MIN OPEN -");
+    dl->AddText(ImVec2(lx + 4.0f, mid_y - 18.0f), kColMutedFg,
+                "BUY EDGE +");
+    dl->AddText(ImVec2(lx + 4.0f, mid_y + 4.0f), kColMutedFg,
+                "SELL EDGE -");
 
     bool have = false;
     ImVec2 prev{};
@@ -1689,6 +1945,7 @@ void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
         prev = cur;
         have = true;
     }
+    ws_draw_markers(dl, h, e, first, lx, rx, ty, by);
     char top[32];
     char bot[32];
     std::snprintf(top, sizeof(top), "%+.2f", mx);
@@ -1706,7 +1963,93 @@ void ws_gap_chart(const WsHistory& h, int span_sec, float width, float height,
     ImGui::Dummy(ImVec2(width, height));
 }
 
-void draw_ws_orders(const hft::UiEngineMeta& e) {
+struct WsTradeStat {
+    double        p50 = 0.0;
+    double        p95 = 0.0;
+    double        avg = 0.0;
+    std::uint32_t n = 0;
+};
+
+template <std::size_t N>
+WsTradeStat ws_trade_stat(std::array<double, N>& values, std::uint32_t n) {
+    WsTradeStat out{};
+    out.n = n;
+    if (n == 0) return out;
+    double sum = 0.0;
+    for (std::uint32_t i = 0; i < n; ++i) sum += values[i];
+    out.avg = sum / static_cast<double>(n);
+    std::sort(values.begin(), values.begin() + n);
+    const auto pick = [&](double pct) {
+        const double rank = std::ceil(pct * static_cast<double>(n));
+        std::size_t idx = rank > 0.0
+                              ? static_cast<std::size_t>(rank) - 1
+                              : 0;
+        if (idx >= static_cast<std::size_t>(n))
+            idx = static_cast<std::size_t>(n) - 1;
+        return values[idx];
+    };
+    out.p50 = pick(0.50);
+    out.p95 = pick(0.95);
+    return out;
+}
+
+std::string ws_save_orders_csv(const hft::UiTradesBlob& blob,
+                              const char* engine) {
+    if (blob.count == 0)
+        return "CSV not saved: no confirmed trades yet";
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char stamp[32];
+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                  st.wSecond);
+    const std::string path =
+        ui_state_dir() + "\\orders_" + ws_safe_tag(engine) + "_" +
+        stamp + ".csv";
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return "CSV not saved: cannot open " + path;
+    out << "close_utc,open_utc,engine,symbol,side,lots,entry_px,exit_px,"
+           "requested_px,pnl_points,pnl_currency,entry_slip_pts,"
+           "exit_slip_pts,execution_ms,execution2_ms,hold_ms,gap_pts,"
+           "reason\n";
+    std::uint32_t written = 0;
+    for (int i = static_cast<int>(blob.count) - 1; i >= 0; --i) {
+        const hft::UiTradeRow& r = blob.rows[i];
+        if (std::strcmp(r.engine, engine) != 0) continue;
+        const char* side = r.side == 0 ? "BUY" : "SELL";
+        if (g_ws.filter[0] != '\0' &&
+            !contains_ci(r.symbol, g_ws.filter) &&
+            !contains_ci(r.reason, g_ws.filter) &&
+            !contains_ci(side, g_ws.filter))
+            continue;
+        char close_utc[40];
+        char open_utc[40];
+        format_utc(r.close_ns, close_utc, sizeof(close_utc));
+        if (r.open_ns > 0)
+            format_utc(r.open_ns, open_utc, sizeof(open_utc));
+        else
+            std::snprintf(open_utc, sizeof(open_utc), "-");
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "%s,%s,\"%s\",\"%s\",%s,%s,%s,%s,%s,%.2f,%.2f,%.2f,%.2f,"
+            "%.3f,%.3f,%.3f,%.2f,\"%s\"\n",
+            close_utc, open_utc, r.engine, r.symbol, side,
+            hft::lots_to_string(static_cast<hft::Lots>(r.lots)).c_str(),
+            hft::px_to_string(static_cast<hft::Px>(r.entry_px)).c_str(),
+            hft::px_to_string(static_cast<hft::Px>(r.exit_px)).c_str(),
+            hft::px_to_string(static_cast<hft::Px>(r.requested_px)).c_str(),
+            r.pnl_points, r.pnl_currency, r.entry_slip_pts,
+            r.exit_slip_pts, r.exec_entry_ms, r.exec_exit_ms,
+            r.hold_ms, r.gap_pts, r.reason);
+        out << buf;
+        ++written;
+    }
+    if (!out) return "CSV not saved: write failed " + path;
+    return "saved " + std::to_string(written) + " trades -> " + path;
+}
+
+void draw_ws_orders_audit(const hft::UiEngineMeta& e) {
     ImGui::TextDisabled("Audit-derived order lifecycle for %s", e.name);
     ImGui::SameLine();
     ImGui::TextDisabled("- broker ticket ids are in the text");
@@ -1756,6 +2099,194 @@ void draw_ws_orders(const hft::UiEngineMeta& e) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextDisabled("No lifecycle events for this processor.");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void draw_ws_orders(const hft::UiEngineMeta& e,
+                    const hft::UiTradesBlob& blob, bool journal_ok) {
+    if (!journal_ok) {
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+            "Trade journal v1 is absent - relaunch hft_mvp with this build "
+            "for fill prices, slippage and execution percentiles.");
+        ImGui::Spacing();
+        draw_ws_orders_audit(e);
+        return;
+    }
+
+    std::array<double, hft::kUiTradesRing> exec_in{};
+    std::array<double, hft::kUiTradesRing> exec_out{};
+    std::array<double, hft::kUiTradesRing> hold{};
+    std::uint32_t n_in = 0;
+    std::uint32_t n_out = 0;
+    std::uint32_t n_hold = 0;
+    std::uint32_t shown = 0;
+    std::uint32_t wins = 0;
+
+    for (int i = static_cast<int>(blob.count) - 1; i >= 0; --i) {
+        const hft::UiTradeRow& r = blob.rows[i];
+        if (std::strcmp(r.engine, e.name) != 0) continue;
+        const char* side = r.side == 0 ? "BUY" : "SELL";
+        if (g_ws.filter[0] != '\0' &&
+            !contains_ci(r.symbol, g_ws.filter) &&
+            !contains_ci(r.reason, g_ws.filter) &&
+            !contains_ci(side, g_ws.filter))
+            continue;
+        ++shown;
+        if (r.pnl_currency > 0.0) ++wins;
+        if (r.exec_entry_ms > 0.0 && n_in < hft::kUiTradesRing)
+            exec_in[n_in++] = r.exec_entry_ms;
+        if (r.exec_exit_ms > 0.0 && n_out < hft::kUiTradesRing)
+            exec_out[n_out++] = r.exec_exit_ms;
+        if (r.hold_ms > 0.0 && n_hold < hft::kUiTradesRing)
+            hold[n_hold++] = r.hold_ms;
+    }
+
+    const WsTradeStat si = ws_trade_stat(exec_in, n_in);
+    const WsTradeStat so = ws_trade_stat(exec_out, n_out);
+    const WsTradeStat sh = ws_trade_stat(hold, n_hold);
+
+    ImGui::SetNextItemWidth(220.0f);
+    ImGui::InputTextWithHint("##ws_order_filter", "filter side / reason",
+                            g_ws.filter, IM_ARRAYSIZE(g_ws.filter));
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(70, 24))) g_ws.filter[0] = '\0';
+    ImGui::SameLine(0.0f, 18.0f);
+    if (ImGui::Button("EXPORT CSV", ImVec2(110, 24)))
+        g_ws_orders_status = ws_save_orders_csv(blob, e.name);
+    if (!g_ws_orders_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", g_ws_orders_status.c_str());
+    }
+
+    char summary[320];
+    std::snprintf(
+        summary, sizeof(summary),
+        "%u confirmed closes   WIN %.1f%%   EXEC P50/P95 %.1f / %.1f ms"
+        "   EXEC2 P50/P95 %.1f / %.1f ms   HOLD P50/P95 %s / %s",
+        shown,
+        shown > 0 ? 100.0 * static_cast<double>(wins) /
+                        static_cast<double>(shown)
+                  : 0.0,
+        si.p50, si.p95, so.p50, so.p95,
+        fmt_age_ms(static_cast<std::int64_t>(sh.p50)).c_str(),
+        fmt_age_ms(static_cast<std::int64_t>(sh.p95)).c_str());
+    ImGui::TextDisabled("%s", summary);
+
+    if (ImGui::BeginTable("ws_trades", 12,
+                          ImGuiTableFlags_Borders |
+                              ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY |
+                              ImGuiTableFlags_ScrollX |
+                              ImGuiTableFlags_Resizable |
+                              ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("close utc",
+                                ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("side", ImGuiTableColumnFlags_WidthFixed,
+                                46.0f);
+        ImGui::TableSetupColumn("lots", ImGuiTableColumnFlags_WidthFixed,
+                                62.0f);
+        ImGui::TableSetupColumn("entry", ImGuiTableColumnFlags_WidthFixed,
+                                84.0f);
+        ImGui::TableSetupColumn("exit", ImGuiTableColumnFlags_WidthFixed,
+                                84.0f);
+        ImGui::TableSetupColumn("slip e/x", ImGuiTableColumnFlags_WidthFixed,
+                                86.0f);
+        ImGui::TableSetupColumn("exec / exec2",
+                                ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableSetupColumn("hold", ImGuiTableColumnFlags_WidthFixed,
+                                68.0f);
+        ImGui::TableSetupColumn("pnl pt",
+                                ImGuiTableColumnFlags_WidthFixed, 76.0f);
+        ImGui::TableSetupColumn("pnl $",
+                                ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("gap", ImGuiTableColumnFlags_WidthFixed,
+                                62.0f);
+        ImGui::TableSetupColumn("reason",
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        const auto pcol = [](double v) {
+            return v > 0.0049 ? kColPositive
+                              : (v < -0.0049 ? kColNegative : kColMutedFg);
+        };
+        const int digits =
+            e.slow.price_digits > 0
+                ? e.slow.price_digits
+                : (e.fast.price_digits > 0 ? e.fast.price_digits : 5);
+        if (shown == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("No confirmed closes yet - the journal "
+                                "appears on the first broker FILLED exit.");
+        }
+        for (int i = static_cast<int>(blob.count) - 1;
+             i >= 0; --i) {
+            const hft::UiTradeRow& r = blob.rows[i];
+            if (std::strcmp(r.engine, e.name) != 0) continue;
+            const char* side = r.side == 0 ? "BUY" : "SELL";
+            if (g_ws.filter[0] != '\0' &&
+                !contains_ci(r.symbol, g_ws.filter) &&
+                !contains_ci(r.reason, g_ws.filter) &&
+                !contains_ci(side, g_ws.filter))
+                continue;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            char ts[16];
+            format_utc_short(r.close_ns, ts, sizeof(ts));
+            ImGui::TextDisabled("%s", ts);
+            if (ImGui::IsItemHovered()) {
+                char full[64];
+                format_utc(r.close_ns, full, sizeof(full));
+                ImGui::SetTooltip("%s", full);
+            }
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(
+                    r.side == 0 ? kColInfo : kColWarnFg),
+                "%s", side);
+            if (g_font_mono != nullptr) ImGui::PushFont(g_font_mono);
+            ImGui::TableNextColumn();
+            right_text("%s",
+                       hft::lots_to_string(
+                           static_cast<hft::Lots>(r.lots)).c_str());
+            ImGui::TableNextColumn();
+            right_text("%s",
+                       fmt_px(r.entry_px, digits).c_str());
+            ImGui::TableNextColumn();
+            right_text("%s",
+                       fmt_px(r.exit_px, digits).c_str());
+            ImGui::TableNextColumn();
+            right_text("%.1f / %.1f", r.entry_slip_pts,
+                       r.exit_slip_pts);
+            ImGui::TableNextColumn();
+            right_text("%.1f / %.1f", r.exec_entry_ms,
+                       r.exec_exit_ms);
+            ImGui::TableNextColumn();
+            right_text("%s",
+                       fmt_age_ms(static_cast<std::int64_t>(
+                                      r.hold_ms))
+                           .c_str());
+            if (g_font_mono != nullptr) ImGui::PopFont();
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(pcol(
+                    r.pnl_points)),
+                "%+.2f", r.pnl_points);
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(pcol(
+                    r.pnl_currency)),
+                "%+.2f", r.pnl_currency);
+            if (g_font_mono != nullptr) ImGui::PushFont(g_font_mono);
+            ImGui::TableNextColumn();
+            right_text("%+.2f", r.gap_pts);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.reason[0] ? r.reason : "-");
+            if (g_font_mono != nullptr) ImGui::PopFont();
         }
         ImGui::EndTable();
     }
@@ -1955,6 +2486,179 @@ void draw_ws_debug(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
         } else {
             row("symbol book", "not present in snapshot");
         }
+        ImGui::EndTable();
+    }
+
+    // UI-P1: one-row gate matrix, derived from meta v1. It is a snapshot of
+    // THIS frame (or of the paused frame); nothing here feeds back to trading.
+    struct DebugTickView {
+        std::uint64_t ts_ns = 0;
+        double fast_bid = 0.0, fast_ask = 0.0;
+        double slow_bid = 0.0, slow_ask = 0.0;
+        double gap_buy = 0.0, gap_sell = 0.0;
+        double shift = 0.0, strategy_gap = 0.0, threshold = 0.0;
+        std::int64_t fast_age_ms = -1, slow_age_ms = -1;
+        std::int32_t fast_spread = 0, slow_spread = 0;
+        double fast_tps = 0.0, slow_tps = 0.0;
+        bool feeds_fresh = false, entries_enabled = false;
+        bool entries_paused = false, guards_ok = false;
+        bool gap_ok = false, pass = false;
+    };
+    static DebugTickView dbg{};
+    static bool dbg_pause = false;
+    static std::string dbg_export_status;
+
+    if (!dbg_pause && meta_fresh && m.point_px > 0) {
+        const double point = static_cast<double>(m.point_px) / 1e8;
+        dbg.ts_ns = m.ts_ns;
+        dbg.fast_bid = static_cast<double>(e.fast.bid_px) / 1e8;
+        dbg.fast_ask = static_cast<double>(e.fast.ask_px) / 1e8;
+        dbg.slow_bid = static_cast<double>(e.slow.bid_px) / 1e8;
+        dbg.slow_ask = static_cast<double>(e.slow.ask_px) / 1e8;
+        dbg.gap_buy = (e.fast.bid_px - e.slow.ask_px) / point;
+        dbg.gap_sell = (e.slow.bid_px - e.fast.ask_px) / point;
+        const std::int64_t fast_mid = (e.fast.bid_px + e.fast.ask_px) / 2;
+        const std::int64_t slow_mid = (e.slow.bid_px + e.slow.ask_px) / 2;
+        dbg.shift = static_cast<double>(fast_mid - slow_mid) / point;
+        dbg.strategy_gap = static_cast<double>(e.gap_x100) / 100.0;
+        dbg.threshold = e.kind == 1
+                            ? static_cast<double>(s.one_leg.min_gap_pts)
+                            : 0.0;
+        dbg.fast_age_ms = feed_age_ms(e.fast, ui_now);
+        dbg.slow_age_ms = feed_age_ms(e.slow, ui_now);
+        dbg.fast_spread = e.fast.spread_pts;
+        dbg.slow_spread = e.slow.spread_pts;
+        dbg.fast_tps = static_cast<double>(e.fast.tps_x10) / 10.0;
+        dbg.slow_tps = static_cast<double>(e.slow.tps_x10) / 10.0;
+        dbg.feeds_fresh =
+            feed_state_code(e.fast, ui_now, m.stale_ms) == 2 &&
+            feed_state_code(e.slow, ui_now, m.stale_ms) == 2;
+        dbg.entries_enabled =
+            m.entries_enabled != 0 && !m.entries_paused;
+        dbg.entries_paused =
+            m.entries_paused != 0 || e.entries_paused != 0 ||
+            e.stopped != 0;
+        dbg.guards_ok = e.exec_blocked == 0 && e.slip_blocked == 0;
+        dbg.gap_ok = e.kind == 1
+                        ? (dbg.gap_buy >= dbg.threshold ||
+                           dbg.gap_sell >= dbg.threshold)
+                        : true;
+        dbg.pass = dbg.feeds_fresh && dbg.entries_enabled &&
+                   !dbg.entries_paused && dbg.guards_ok && dbg.gap_ok;
+    }
+
+    ImGui::Spacing();
+    section_label("PER-TICK GATE MATRIX");
+    ImGui::Checkbox("Pause matrix", &dbg_pause);
+    ImGui::SameLine(0.0f, 18.0f);
+    if (ImGui::Button("EXPORT CSV", ImVec2(110, 24))) {
+        SYSTEMTIME st{};
+        GetSystemTime(&st);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                      st.wYear, st.wMonth, st.wDay, st.wHour,
+                      st.wMinute, st.wSecond);
+        const std::string path =
+            ui_state_dir() + "\\debug_" + ws_safe_tag(e.name) + "_" +
+            stamp + ".csv";
+        std::ofstream out(path, std::ios::trunc);
+        if (!out) {
+            dbg_export_status = "export failed: " + path;
+        } else {
+            out << "utc,engine,symbol,fast_bid,fast_ask,slow_bid,"
+                   "slow_ask,gap_buy_pts,gap_sell_pts,shift_pts,"
+                   "strategy_gap_pts,threshold_pts,fast_spread_pts,"
+                   "slow_spread_pts,fast_tps,slow_tps,fast_age_ms,"
+                   "slow_age_ms,feeds_fresh,entries_enabled,"
+                   "entries_paused,guards_ok,gap_ok,pass\n";
+            char utc[40];
+            format_utc(dbg.ts_ns, utc, sizeof(utc));
+            out << utc << ",\"" << e.name << "\",\"" << e.symbol << "\","
+                << dbg.fast_bid << ',' << dbg.fast_ask
+                << ',' << dbg.slow_bid << ',' << dbg.slow_ask
+                << ',' << dbg.gap_buy << ',' << dbg.gap_sell
+                << ',' << dbg.shift << ',' << dbg.strategy_gap
+                << ',' << dbg.threshold << ',' << dbg.fast_spread
+                << ',' << dbg.slow_spread << ',' << dbg.fast_tps
+                << ',' << dbg.slow_tps << ',' << dbg.fast_age_ms
+                << ',' << dbg.slow_age_ms << ','
+                << (dbg.feeds_fresh ? 1 : 0) << ','
+                << (dbg.entries_enabled ? 1 : 0) << ','
+                << (dbg.entries_paused ? 1 : 0) << ','
+                << (dbg.guards_ok ? 1 : 0) << ','
+                << (dbg.gap_ok ? 1 : 0) << ','
+                << (dbg.pass ? 1 : 0) << '\n';
+            dbg_export_status =
+                out ? "saved -> " + path : "write failed: " + path;
+        }
+    }
+    if (!dbg_export_status.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", dbg_export_status.c_str());
+    }
+
+    if (dbg.ts_ns == 0) {
+        ImGui::TextDisabled("No meta sample yet - relaunch hft_mvp with "
+                            "meta v1 to populate this matrix.");
+    } else if (ImGui::BeginTable("ws_debug_gates", 3,
+                                 ImGuiTableFlags_Borders |
+                                     ImGuiTableFlags_RowBg |
+                                     ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("gate", ImGuiTableColumnFlags_WidthFixed,
+                                170.0f);
+        ImGui::TableSetupColumn("value",
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("state", ImGuiTableColumnFlags_WidthFixed,
+                                76.0f);
+        ImGui::TableHeadersRow();
+        char value[128];
+        char ts[16];
+        format_utc_short(dbg.ts_ns, ts, sizeof(ts));
+        const auto gate = [&](const char* name, const std::string& val,
+                              bool ok) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", name);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(val.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ok ? kColPositive
+                                                  : kColNegative),
+                "%s", ok ? "PASS" : "BLOCK");
+        };
+        gate("sample utc", ts, true);
+        std::snprintf(value, sizeof(value), "%.5f / %.5f", dbg.fast_bid,
+                      dbg.fast_ask);
+        gate("fast bid / ask", value, dbg.feeds_fresh);
+        std::snprintf(value, sizeof(value), "%.5f / %.5f", dbg.slow_bid,
+                      dbg.slow_ask);
+        gate("slow bid / ask", value, dbg.feeds_fresh);
+        std::snprintf(value, sizeof(value), "%+.2f pt", dbg.shift);
+        gate("mid shift fast-slow", value, dbg.feeds_fresh);
+        std::snprintf(value, sizeof(value), "%+.2f / %+.2f pt",
+                      dbg.gap_buy, dbg.gap_sell);
+        gate("gap buy / sell", value, dbg.gap_ok);
+        std::snprintf(value, sizeof(value), "%.2f pt", dbg.threshold);
+        gate("min open threshold", value, true);
+        std::snprintf(value, sizeof(value), "%.2f pt", dbg.strategy_gap);
+        gate("strategy dev metric", value, true);
+        std::snprintf(value, sizeof(value), "%d / %d pt   %.1f / %.1f tps",
+                      dbg.fast_spread, dbg.slow_spread, dbg.fast_tps,
+                      dbg.slow_tps);
+        gate("spread / tps", value, dbg.feeds_fresh);
+        std::snprintf(value, sizeof(value), "%lld / %lld ms",
+                      static_cast<long long>(dbg.fast_age_ms),
+                      static_cast<long long>(dbg.slow_age_ms));
+        gate("tick age", value, dbg.feeds_fresh);
+        gate("entries enabled", dbg.entries_enabled ? "yes" : "no",
+             dbg.entries_enabled);
+        gate("entries / engine hold", dbg.entries_paused ? "held" : "no",
+             !dbg.entries_paused);
+        gate("execution / slippage guards",
+             dbg.guards_ok ? "SAFE" : "PAUSED - RESTART REQUIRED",
+             dbg.guards_ok);
+        gate("gap gate", dbg.gap_ok ? "met" : "not met", dbg.gap_ok);
         ImGui::EndTable();
     }
 }
@@ -2430,7 +3134,8 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                                ws_view_flags(WsView_Overview))) {
             g_ws.view = g_opts.ws_view = WsView_Overview;
             open_processors |=
-                draw_ws_overview(e, ui_now, m.point_px, m.stale_ms);
+                draw_ws_overview(e, g_ws_hist[sel], &tabs, tabs_ok, ui_now,
+                                 m.point_px, m.stale_ms);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Chart", nullptr,
@@ -2445,17 +3150,32 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
             ImGui::Checkbox("Hold", &g_ws.hold);
             ImGui::SameLine();
             if (ImGui::Button("Reset", ImVec2(80, 24))) ws_reset_all();
+            ImGui::SameLine(0.0f, 18.0f);
+            if (ImGui::Button("SAVE TRACE", ImVec2(110, 24)))
+                g_ws_trace_status = ws_save_trace(g_ws_hist[sel]);
+            if (!g_ws_trace_status.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", g_ws_trace_status.c_str());
+            }
             const WsHistory& h = g_ws_hist[sel];
             ImGui::TextDisabled("samples %zu  |  %.1f s window  |  "
-                                "fast/slow bid fixed-point",
+                                "fast/slow bid fixed-point  |  "
+                                "markers E entry / X exit / P pair / R revert",
                                 h.count, static_cast<double>(g_ws.span_sec));
             section_label("PRICE - FAST VS SLOW BID");
             ws_price_chart(h, e, g_ws.span_sec,
                            ImGui::GetContentRegionAvail().x, 300.0f,
                            g_ws.hold);
             section_label("GAP - FAST MINUS SLOW");
-            ws_gap_chart(h, g_ws.span_sec, ImGui::GetContentRegionAvail().x,
-                         210.0f, g_ws.hold);
+            double min_gap_level = 0.0;
+            double close_level = 0.0;
+            if (e.kind == 1)
+                min_gap_level = s.one_leg.min_gap_pts;
+            else if (e.kind == 2)
+                close_level = s.two_leg.combined_target;
+            ws_gap_chart(h, e, min_gap_level, close_level, g_ws.span_sec,
+                         ImGui::GetContentRegionAvail().x, 210.0f,
+                         g_ws.hold);
             ImGui::TextDisabled("Gap history is sampled from meta v1; "
                                 "it stops when the UI holds.");
             ImGui::EndTabItem();
@@ -2463,7 +3183,7 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
         if (ImGui::BeginTabItem("Orders", nullptr,
                                 ws_view_flags(WsView_Orders))) {
             g_ws.view = g_opts.ws_view = WsView_Orders;
-            draw_ws_orders(e);
+            draw_ws_orders(e, g_trades_blob, g_trades_seen);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Log", nullptr,
@@ -2611,6 +3331,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     // panel simply reports "v3 off" and every v2 control keeps working.
     BridgeLink<hft::UiInstanceReaderV3> tab_reader(ui_bridge_ns);
     BridgeLink<hft::UiInstanceControlsV3> tab_controls(ui_bridge_ns);
+    BridgeLink<hft::UiTradeReader> trade_reader(ui_bridge_ns);
     hft::UiSnapshot snap{};
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
@@ -2727,6 +3448,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ui_controls.ensure(ui_now);
         tab_reader.ensure(ui_now);
         if (!observer) tab_controls.ensure(ui_now);
+        trade_reader.ensure(ui_now);
         can_control = ui_mutex != nullptr && !observer && ui_controls.valid();
 
         // read engine state (read-only, seqlock-safe, ~100 ms fresh)
@@ -2775,6 +3497,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             tab_seen && tab_blob.ts_ns > 0 &&
             ui_now >= static_cast<hft::Nanos>(tab_blob.ts_ns) &&
             ui_now - static_cast<hft::Nanos>(tab_blob.ts_ns) < 2000000000LL;
+
+        // UI-P1: confirmed-close journal (additive mapping).
+        hft::UiTradesBlob trades_new{};
+        if (trade_reader.valid() &&
+            trade_reader->read_latest(trades_new)) {
+            g_trades_blob = trades_new;
+            g_trades_seen = true;
+        }
 
         // S22: poll the isolated backtest process/log at frame cadence.
         bt_poll();

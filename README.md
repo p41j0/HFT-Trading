@@ -21,14 +21,16 @@ Live-verified on demo accounts (2026-11-21..23):
   Backtester / Workspace / Options), UI-P0 identity (DEMO/LIVE/REPLAY + account,
   second window `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER),
   per-engine Protection panel (execution/slippage guards), engine audit trail
-  with filters/CSV, UI-P1/P2 per-processor workspace (rail, FAST-vs-SLOW
-  comparator, 10 Hz price/gap chart, audit-derived orders/log, raw debug,
-  read-only UTC Schedule), persistent layout presets/options outside the repo,
-  and an isolated `hft_backtest` runner (separate process, captured output; no
-  second `hft_mvp`). Commands remain one path in Processors: START/STOP,
-  Pause/Resume entries, and press-and-hold FLATTEN engine/PAIR/ALL. S17 Copier,
-  S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-encrypted
-  connection profiles are stored OUTSIDE the repo. Connections also carries
+  with filters/CSV, UI-P1/P2 per-processor workspace (rail, per-provider
+  Datafeed Analyse with average spread and TPS peak, 10 Hz price/gap chart
+  with levels/markers/Save Trace, fill-level Orders journal with
+  slippage/Execution/Execution2/P50/P95/CSV, audit log, paused tick-gate matrix
+  with CSV export, read-only UTC Schedule), persistent layout presets/options
+  outside the repo, and an isolated `hft_backtest` runner (separate process,
+  captured output; no second `hft_mvp`). Commands remain one path in Processors:
+  START/STOP, Pause/Resume entries, and press-and-hold FLATTEN engine/PAIR/ALL.
+  S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-
+  encrypted connection profiles are stored OUTSIDE the repo. Connections also carries
   **Catalogue (S1)**: analyze MT5 `servers.dat` / INI exports, filter and
   latency-sort credential-free routing rows, prefill MT5/cTrade forms with an
   unsaved-edit guard, and run explicit offline readiness checks. Live Trades
@@ -161,6 +163,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
       trading_schedule.hpp          UTC working hours + news blackout gate
       ui_bridge.hpp                shared-memory snapshot/audit/command rings
       ui_schedule.hpp              optional S20 schedule diagnostics mapping
+      ui_trades.hpp                optional UI-P1 confirmed-close journal
       connections.hpp              legacy single DPAPI profile store
       connection_profiles.hpp      named MT5/cTrade DPAPI profiles (outside repo)
       connection_catalogue.hpp    S1 credential-free MT5 server catalogue
@@ -170,6 +173,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     apps/ui/main_ui.cpp            hft_ui desktop app (ImGui Win32/DX11)
     apps/ui/schedule_ui.cpp        S22 live scheduler editor (additive mapping)
     src/ui/ui_schedule_v2.cpp      S22 profile diagnostics + edit ring shm
+    src/ui/ui_trades.cpp           UI-P1 confirmed-close journal shm
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
     connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (compile-verified)
     connectors/mt4/README.md       MQL4 DLL-import, protocol and non-live caveats
@@ -335,6 +339,13 @@ attach and live fills are not tested).
   (stopped + flat + history-free only), Clone (new tab starts stopped) and an
   armed Flatten. Frozen `hft_ui_bridge_v2` and `hft_ui_meta_v1` stay untouched
   so either side can run an older build.
+- Confirmed-close journal (UI-P1): the engine also publishes the additive
+  `hft_ui_trades_v1` ring (newest 256 FILLED closes) with fixed-point
+  entry/exit/requested prices, entry and exit adverse slippage, Execution and
+  Execution2 fill latency, hold time, realized points/currency and close
+  reason. The workspace Orders tab derives P50/P95 and exports the filtered
+  rows as CSV; an older engine without the mapping falls back to the audit ring
+  and labels the journal as off. Frozen v2/meta v1 layouts are not changed.
 - Multi provider (S16, OneLegMulti): `fast_venues` is a CSV of extra FAST
   reference venue ids in addition to the primary `fast_venue_id`;
   `signal_venues` adds reference-only SIGNAL providers that refresh the same

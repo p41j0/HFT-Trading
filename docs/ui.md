@@ -2,7 +2,8 @@
 
 Dear ImGui (docking branch) + Win32/DX11, C++20. CMake target `hft_ui`
 (`apps/ui/main_ui.cpp`), links `hft_core` (UiBridge reader + connections store
-+ UiMeta/UiSchedule readers) and `imgui` (vendored under `third_party/imgui`).
++ UiMeta/UiSchedule/UiTrade readers) and `imgui` (vendored under
+`third_party/imgui`).
 Windows-only; Linux runs headless without a bridge.
 
 The UI is an operator workstation for a trading engine that keeps running
@@ -209,21 +210,35 @@ there is still exactly one control path.
   net lots, realized P&L, open positions and signals. Click it to select;
   selection is shared with Processors.
 - **Overview** — KPI strip (net, realized, open, signals, orders, fills,
-  closes, gap), a FAST vs SLOW comparator (source, connected, subscribed,
-  bid, ask, spread, last-tick age, TPS, feed state, slow-minus-fast mid in
-  points), guard state, and the latest seven audit lines for that engine.
+  closes, gap), account strip (estimated equity, session P&L and the
+  start/balance reference derived from `hft_ui_bridge_v3`), **DATAFEED
+  ANALYSE** per provider (colour per feed, source, LOGON/DOWN, SUBSCRIBED,
+  bid, ask, spread now/average over the selected sample window, last-tick age,
+  TPS now/UI-observed peak, engine net lot), guard state, and the latest
+  seven audit lines for that engine. Averages/peaks are UI observations; the
+  account strip says `v3 off` instead of inventing values.
 - **Chart** — fixed-point price panel (fast and slow bid) and gap panel
-  (fast minus slow, points), 30/60/120 s window. Sampling is 10 Hz into a
-  fixed 2048-sample ring per engine, in memory only; **Hold** freezes
-  sampling, **Reset** clears it. Nothing here changes engine behaviour.
-- **Orders** — audit-derived order lifecycle for the selected engine (newest
-  250 in the UI ring). Broker ticket ids are text, not columns; this is not a
-  replacement for the terminal history.
+  (fast minus slow, points) with the strategy MIN OPEN threshold and the
+  TwoLeg combined CLOSE target as dashed levels, plus entry/exit/pair/revert
+  markers (`E` / `X` / `P` / `R`) from the UI audit ring. 30/60/120 s window,
+  **Hold**, **Reset** and **SAVE TRACE** (a 10 Hz UI CSV under
+  `%LOCALAPPDATA%\hft-platform\traces`; the engine S20 trace is separate).
+- **Orders** — confirmed closes from the additive `hft_ui_trades_v1`
+  mapping: time, side, lots, entry/exit/requested price, entry/exit adverse
+  slippage, Execution/Execution2 ms (entry/close fill), hold, P&L points and
+  account currency, gap and reason. Header shows sample count, win rate and
+  P50/P95 for Execution, Execution2 and hold; filter and **EXPORT CSV** write
+  under `%LOCALAPPDATA%\hft-platform`. Older engines fall back to the
+  audit-derived lifecycle (newest 250) and say so instead of showing zeros.
 - **Log** — engine and global system events, newest 300, with an
   **All engines** switch and the shared text filter.
-- **Debug** — raw bridge values: namespace/role, snapshot/meta age, build,
+- **Debug** — raw bridge values (namespace/role, snapshot/meta age, build,
   PID, mode/env/account, point, engine counters and guards, both feed records,
-  symbol book. No passwords or secrets.
+  symbol book) and a paused **PER-TICK GATE MATRIX** with fast/slow bid-ask,
+  mid shift, buy/sell gap, strategy threshold, spread, TPS, tick age,
+  entries-enabled/paused, execution/slippage guards and final PASS/BLOCK.
+  **EXPORT CSV** writes the captured tick, not a synthetic one. No passwords
+  or secrets.
 - **Settings** — chart window/hold/reset, processor identity and a link back
   to Processors.
 - **Schedule** — S20/S22 view from the optional `hft_ui_schedule_v1` and
@@ -568,19 +583,37 @@ weekday mask and up to 16 absolute news windows. Same seqlock discipline as
 meta v1. Absence means **schedule diagnostics unavailable**, never "entries
 open"; the engine still enforces its own gate.
 
+### v1 trade journal (`include/hft/ui_trades.hpp`) — optional
+
+An additive mapping, `hft_ui_trades_v1_<namespace>`, carries the
+confirmed closes behind the workspace **Orders** table. One fixed-size row per
+broker `FILLED` close holds the engine/symbol, entry side, exact
+fixed-point entry/exit/requested prices and lots, adverse entry and exit
+slippage in points, Execution and Execution2 (entry fill / close fill) in ms,
+hold time, realized points and account currency, strategy gap and a short close
+reason. The ring holds the newest 256 rows and a lifetime total.
+
+The writer only appends after `PositionKeeper::on_report` accepted a FILLED
+close; a rejected close is never journaled. The reader uses the same seqlock
+retry as meta v1. Absence means the engine is older: Orders shows the
+audit-derived lifecycle and explicitly says the structured journal is off. It
+never fabricates P50/P95 or slippage.
+
 ### Namespacing (`HFT_UI_BRIDGE`)
 
 Both engine and UI read `HFT_UI_BRIDGE` at startup. A non-empty value suffixes
-all three mappings `hft_ui_bridge_v2`, `hft_ui_meta_v1`, `hft_ui_schedule_v1`
-and the single-controller mutex:
+all mappings `hft_ui_bridge_v2`, `hft_ui_meta_v1`, `hft_ui_schedule_v1`,
+`hft_ui_schedule_v2`, `hft_ui_trades_v1` and the single-controller mutex:
 
 ```
 HFT_UI_BRIDGE=replay1
 hft_mvp.exe config\backtest_replay.json   -> hft_ui_bridge_v2_replay1
                                           -> hft_ui_meta_v1_replay1
                                           -> hft_ui_schedule_v1_replay1
+                                          -> hft_ui_trades_v1_replay1
 hft_ui.exe                                -> hft_ui_bridge_v2_replay1
                                           + hft_ui_schedule_v1_replay1
+                                          + hft_ui_trades_v1_replay1
                                           + mutex hft_ui_control_v1_replay1
 ```
 
@@ -593,7 +626,7 @@ and similar ASCII are expected (the name is appended verbatim).
 
 1. The engine runs in its own process. The UI is a pure observer: it reads two
    shared-memory seqlocks (`UiSnapshot`, `UiMetaBlob`), the optional schedule
-   seqlock (`UiScheduleBlob`) and an audit ring. No
+   and trade-journal seqlocks and an audit ring. No
    locks are shared; the engine never blocks on the UI and a UI crash has zero
    trading impact. Control is one-way through the bounded command ring.
 2. The UI render loop is capped at ~60 fps (vsync + frame gate). It samples
@@ -629,8 +662,17 @@ and similar ASCII are expected (the name is appended verbatim).
   ```
   The default (live) UI/engine remain untouched; both windows show `REPLAY`.
 - Workspace: select each engine in the rail; Overview must match that engine's
-  meta counters, Chart must collect samples within ~1 s and Hold must stop the
-  sample count increasing. No flatten button exists in Workspace.
+  meta counters, Datafeed Analyse must show the same source/bid/ask/spread/TPS
+  as meta v1 (average/peak are UI-observed), Chart must collect samples within
+  ~1 s and Hold must stop the sample count increasing, Save Trace must write a
+  CSV under `%LOCALAPPDATA%\hft-platform\traces`, and Debug must show a gate
+  matrix whose PASS/BLOCK follows the visible entries/guard/feed fields. No
+  flatten button exists in Workspace.
+- Orders/Trades: run one entry->close cycle offline (stub venue or replay);
+  Orders must show one row with entry/exit, Execution/Execution2, hold and
+  P&L; EXPORT CSV must match the row. An older engine without
+  `hft_ui_trades_v1` must show the audit fallback and the journal-off sentence,
+  never zeroed percentiles.
 - Schedule: enable a short window in an isolated namespace; the engine prints
   `SCHEDULE ...`, the UI Schedule tab shows the same state, next boundary and
   news windows. `--check-config` reports the effective window. An old engine
@@ -662,8 +704,12 @@ and similar ASCII are expected (the name is appended verbatim).
 - Positions, orders and P&L shown are the engine's book; the broker book is
   ground truth via the EA `AUDIT`/`POS` lines in the engine log.
 - Workspace history is in-memory only (10 Hz, 2048 samples per engine, about
-  205 s) and is lost on UI restart. Orders/Log derive from the 512-entry UI
-  audit ring, not from a broker ticket archive.
+  205 s) and is lost on UI restart. **SAVE TRACE** writes that UI ring to
+  `%LOCALAPPDATA%\hft-platform\traces`; it is not the engine S20 `.ticks` trace.
+- The Orders table reads the engine's additive `hft_ui_trades_v1` ring (newest
+  256 confirmed closes). Before this mapping exists it falls back to the
+  512-entry UI audit ring and says so; neither is a broker ticket archive, and
+  P&L fields are display copies of the engine's exact integers.
 - Schedule: named profiles and holiday dates are config-file; the workspace can
   edit the live window/timezone/holidays and per-tab link for the running engine
   only (process memory, not persisted). UTC remains the default; New York and

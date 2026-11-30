@@ -25,6 +25,7 @@
 #include "hft/recovery.hpp"
 #include "hft/strategy_instance.hpp"
 #include "hft/ui_schedule.hpp"
+#include "hft/ui_trades.hpp"
 #include "hft/risk.hpp"
 #include "hft/scheduler.hpp"
 #include "hft/session_control.hpp"
@@ -4067,6 +4068,64 @@ int main() {
         CHECK(got_assign.kind == hft::UiScheduleEditAssignInstance);
         CHECK(std::string(got_assign.instance) == "XAUUSDs/A");
         CHECK(std::string(got_assign.profile) == "global");
+    }
+
+    {
+        hft::UiTradePublisher publisher("uip1-trades");
+        CHECK(publisher.valid());
+        hft::UiTradeRow row{};
+        row.close_ns = 1700000000000000000ULL;
+        row.open_ns = 1699999999000000000ULL;
+        row.entry_px = 351570000000LL;
+        row.exit_px = 351590000000LL;
+        row.requested_px = 351585000000LL;
+        row.lots = 200;
+        row.side = 0;
+        row.venue = 2;
+        row.pnl_points = 2.0;
+        row.pnl_currency = 4.2;
+        row.entry_slip_pts = 3.0;
+        row.exit_slip_pts = 0.5;
+        row.exec_entry_ms = 18.25;
+        row.exec_exit_ms = 21.5;
+        row.hold_ms = 1200.0;
+        row.gap_pts = 26.0;
+        std::snprintf(row.engine, sizeof(row.engine), "%s", "XAUUSDs/A");
+        std::snprintf(row.symbol, sizeof(row.symbol), "%s", "XAUUSDs");
+        std::snprintf(row.reason, sizeof(row.reason), "%s", "tp");
+        publisher.publish(row);
+
+        hft::UiTradeReader reader("uip1-trades");
+        CHECK(reader.valid());
+        hft::UiTradesBlob blob{};
+        CHECK(reader.read_latest(blob));
+        CHECK(blob.count == 1);
+        CHECK(blob.total == 1);
+        CHECK(blob.rows[0].close_ns == row.close_ns);
+        CHECK(blob.rows[0].open_ns == row.open_ns);
+        CHECK(blob.rows[0].entry_px == row.entry_px);
+        CHECK(blob.rows[0].exit_px == row.exit_px);
+        CHECK(blob.rows[0].requested_px == row.requested_px);
+        CHECK(blob.rows[0].lots == 200);
+        CHECK(blob.rows[0].side == 0);
+        CHECK(blob.rows[0].exec_entry_ms == 18.25);
+        CHECK(blob.rows[0].exec_exit_ms == 21.5);
+        CHECK(std::string(blob.rows[0].engine) == "XAUUSDs/A");
+        CHECK(std::string(blob.rows[0].reason) == "tp");
+
+        // The ring keeps the newest 256 rows and reports the lifetime total.
+        for (int i = 0; i < 300; ++i) {
+            hft::UiTradeRow fill{};
+            fill.close_ns = static_cast<std::uint64_t>(i + 1);
+            std::snprintf(fill.engine, sizeof(fill.engine), "%s",
+                          "XAUUSDs/A");
+            publisher.publish(fill);
+        }
+        CHECK(reader.read_latest(blob));
+        CHECK(blob.total == 301);
+        CHECK(blob.count == hft::kUiTradesRing);
+        CHECK(blob.rows[0].close_ns == 45);
+        CHECK(blob.rows[hft::kUiTradesRing - 1].close_ns == 300);
     }
 #endif
 
