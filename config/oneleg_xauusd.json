@@ -59,5 +59,6 @@
   "exit_mode": "tpsl",
   "XAUUSDs.engines": "momentum",
   "XAUUSDs.contract_size": 100,
+  "XAUUSDs.venue_contract_sizes": "2:100",
   "XAUUSDs.max_spread_points": 150
 }

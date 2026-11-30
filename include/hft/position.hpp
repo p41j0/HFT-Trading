@@ -68,6 +68,13 @@ public:
     Px     point_px() const noexcept { return point_px_; }
     double realized_points() const noexcept { return realized_points_; }
 
+    // S14: contract size is a venue property. The engine sets it once at
+    // startup, before any order or fill, when the executor venue is resolved.
+    void   set_contract_size(double contract_size) noexcept {
+        contract_ = contract_size;
+    }
+    double contract_size() const noexcept { return contract_; }
+
     // Floating price-point P&L at `mark`, signed like unrealized_pnl() and
     // normalized to the size the position cycle was opened with. A half-closed
     // cycle therefore keeps half of the remaining price move, so realized and

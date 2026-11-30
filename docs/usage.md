@@ -101,7 +101,7 @@ Contoh config siap pakai:
 `microrev` (fade microprice vs mid — butuh depth), `vwaprev` (fade VWAP).
 
 Kunci penting: `point`, `lot`, `min_gap_points`, `max_spread_points`,
-`contract_size`, `engines`/`engine_venues` (TwoLeg), `exit_mode`,
+`contract_size`, `venue_contract_sizes`, `engines`/`engine_venues` (TwoLeg), `exit_mode`,
 `tp_points`/`sl_points`, `combined_target_points`, `leg_tp_points`/
 `leg_sl_points`, `pair_confirm_ms`, `pair_tp_money`/`pair_sl_money`,
 `hedge_mirror`.
@@ -481,6 +481,17 @@ confirmation) agar pair yang sama harus bertahan di atas threshold sebelum
 entry. `--check-config` mencetak baris `multileg: ... venues=... confirm=...`.
 `pair_tp_money`/`pair_sl_money` juga berlaku pada S14; basket money exit dihitung
 dari P&L gabungan kedua kaki yang benar-benar terisi.
+
+Ekonomi per-venue (S14): `<SYM>.contract_size` adalah default satuan per 1.00
+lot. `<SYM>.venue_contract_sizes` (mis. `"2:100,3:100,4:100,5:100"`) menimpa
+nilai itu per broker; peta global `venue_contract_sizes` berlaku sebagai
+fallback. Tiap engine memakai kontrak venuenya sendiri untuk P&L, sizing volume,
+margin, dan notional. `point` adalah unit strategi, bukan point broker:
+XAUUSD 3 digit tetap `point: 0.01`, jadi USD per strategy-point/lot tetap
+`contract * point` dan point broker 0.001 hanya 1/10 dari itu. Jangan
+menggelembungkan `contract_size` agar point broker terlihat sama; itu ikut
+menggelembungkan P&L yang dilaporkan. Saat SPEC, engine mencetak `ECON` berisi
+USD/strategy-point dan USD/broker-point.
 
 OneLegHidden (S15, 2 slow + 1 fast): `<SYM>.engines` tepat `hidden,hidden`;
 `engine_venues` tepat dua slow broker; venue FAST referensi ditentukan

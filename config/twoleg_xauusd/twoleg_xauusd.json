@@ -36,5 +36,6 @@
   "XAUUSDs.engine_venues": "2,3",
   "XAUUSDs.max_spread_points": 150,
   "XAUUSDs.contract_size": 100,
+  "XAUUSDs.venue_contract_sizes": "2:100,3:100",
   "XAUUSDs.hedge_mirror": 1
 }

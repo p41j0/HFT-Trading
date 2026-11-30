@@ -16,6 +16,7 @@
 #endif
 
 #include "hft/config.hpp"
+#include "hft/economics.hpp"
 #include "hft/provider_registry.hpp"
 #include "hft/strategy_instance.hpp"
 #include "hft/ea_executor.hpp"
@@ -99,6 +100,7 @@ struct SymbolEngine {
     hft::StrategyInstance* instance = nullptr;
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
+    double        contract_size = 100000.0;      // S14: broker units per 1.00 lot
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
     hft::ExecutionPolicy exec_policy;            // S11: magic/comment/fill/ttl
     // S12: last broker contract spec reported by this engine's MT5 EA. The
@@ -170,8 +172,9 @@ struct SymbolEngine {
     SlippageGuard  slip_guard;             // own-trades excess-slip pause
     HoldPolicy     hold_policy;            // MinOrderTime + random close delay
     std::mt19937_64 rng{0xC0FFEEULL};       // per-engine jitter stream
-    SymbolEngine(const RiskLimits& limits, double contract_size)
-        : keeper(contract_size), risk(limits) {}
+    SymbolEngine(const RiskLimits& limits, double contract_size_now)
+        : contract_size(contract_size_now), keeper(contract_size_now),
+          risk(limits) {}
 };
 
 // S15 OneLegHidden: per-symbol two-slow + fast trigger plan. Both slow venues
@@ -2043,6 +2046,21 @@ int main(int argc, char** argv) {
             std::printf("  multileg   : %s venues=%s confirm=%.0fms\n",
                         nm.c_str(), legs.c_str(),
                         static_cast<double>(multi_confirm_ns[nm]) / 1e6);
+            const std::string contracts_src = lookup_str(
+                cfg.raw, nm + ".venue_contract_sizes",
+                lookup_str(cfg.raw, "venue_contract_sizes", ""));
+            if (!contracts_src.empty())
+                std::printf("  contracts  : %s venues=%s strategy_point=%.8f\n",
+                            nm.c_str(), contracts_src.c_str(), cfg.point);
+        }
+        for (const auto& nm : symbol_names) {
+            if (multi_specs.count(nm) != 0) continue;
+            const std::string contracts_src = lookup_str(
+                cfg.raw, nm + ".venue_contract_sizes",
+                lookup_str(cfg.raw, "venue_contract_sizes", ""));
+            if (!contracts_src.empty())
+                std::printf("  contracts  : %s venues=%s strategy_point=%.8f\n",
+                            nm.c_str(), contracts_src.c_str(), cfg.point);
         }
         for (const auto& [nm, hp] : hidden_plans) {
             std::printf("  hidden     : %s fast=%u primary=%u hedge=%u "
@@ -2303,10 +2321,36 @@ int main(int argc, char** argv) {
     StrategyScheduler scheduler;
     hft::StrategyInstanceRegistry instance_registry;
     std::size_t slot_i = 0;
+    std::map<std::uint32_t, double> global_venue_contracts;
+    {
+        std::string econ_error;
+        if (!hft::parse_venue_contract_sizes(
+                lookup_str(cfg.raw, "venue_contract_sizes", ""),
+                &global_venue_contracts, &econ_error)) {
+            std::printf("FATAL config: venue_contract_sizes: %s\n",
+                        econ_error.c_str());
+            return 2;
+        }
+    }
     for (std::size_t i = 0; i < symbol_names.size(); ++i) {
         const std::string& nm = symbol_names[i];
         const std::string engines_list =
             lookup_str(cfg.raw, nm + ".engines", cfg.strategy);
+        std::map<std::uint32_t, double> venue_contracts =
+            global_venue_contracts;
+        {
+            std::string econ_error;
+            std::map<std::uint32_t, double> symbol_contracts;
+            if (!hft::parse_venue_contract_sizes(
+                    lookup_str(cfg.raw, nm + ".venue_contract_sizes", ""),
+                    &symbol_contracts, &econ_error)) {
+                std::printf("FATAL config: %s.venue_contract_sizes: %s\n",
+                            nm.c_str(), econ_error.c_str());
+                return 2;
+            }
+            for (const auto& [venue, contract] : symbol_contracts)
+                venue_contracts[venue] = contract;
+        }
         std::printf("DEBUG: symbol=%s engines_list='%s' default='%s' cfg.mode='%s'\n",
                     nm.c_str(), engines_list.c_str(), cfg.strategy.c_str(),
                     cfg.mode.c_str());
@@ -2320,7 +2364,7 @@ int main(int argc, char** argv) {
             Lots lot_i = static_cast<Lots>(std::llround(
                 lookup_num(cfg.raw, pf + "lot", cfg.lot) * LOT_SCALE));
             // Contract size per symbol for exact P&L (EURUSD 100000, crypto 1
-            // unit per lot); default keeps the EURUSD behaviour.
+            // unit per lot); `venue_contract_sizes` overrides it per broker.
             double contract_i =
                 lookup_num(cfg.raw, pf + "contract_size", 100000.0);
 
@@ -2336,6 +2380,14 @@ int main(int argc, char** argv) {
                     ? static_cast<std::uint32_t>(std::strtoul(
                           venue_list[group_idx].c_str(), nullptr, 10))
                     : cfg.slow_venue_id;
+            if (!std::isfinite(contract_i) || contract_i <= 0.0 ||
+                contract_i > 1.0e12) {
+                std::printf("FATAL config: %s contract_size must be "
+                            "> 0 and <= 1e12\n", nm.c_str());
+                return 2;
+            }
+            contract_i = hft::venue_contract_size(
+                venue_contracts, venue_i, contract_i);
             const std::string group_name(
                 1, static_cast<char>('A' + group_idx));
             const std::string instance_name = nm + "/" + group_name;
@@ -4528,11 +4580,28 @@ int main(int argc, char** argv) {
                     cfg.point * static_cast<double>(PX_SCALE)));
                 if (cfg_point != broker_spec.point) {
                     std::printf(
-                        "WARN  [%s] config point=%s broker point=%s — "
-                        "gap/SL units keep the config value\n",
+                        "WARN  [%s] strategy point=%s broker point=%s — "
+                        "gap/SL keep the strategy unit (broker points per "
+                        "strategy point=%.2f)\n",
                         e->name.c_str(), px_to_string(cfg_point).c_str(),
-                        px_to_string(broker_spec.point).c_str());
+                        px_to_string(broker_spec.point).c_str(),
+                        broker_spec.point > 0
+                            ? static_cast<double>(cfg_point) /
+                                  static_cast<double>(broker_spec.point)
+                            : 0.0);
                 }
+                const double broker_point =
+                    static_cast<double>(broker_spec.point) /
+                    static_cast<double>(PX_SCALE);
+                std::printf(
+                    "ECON  [%s] venue=%u contract=%.2f "
+                    "usd/strategy-point/lot=%.4f usd/broker-point/lot=%.4f\n",
+                    e->name.c_str(),
+                    static_cast<unsigned>(e->trade_venue),
+                    e->contract_size,
+                    hft::usd_per_point_per_lot(e->contract_size, cfg.point),
+                    hft::usd_per_point_per_lot(e->contract_size,
+                                               broker_point));
             }
         }
 
@@ -6840,8 +6909,7 @@ int main(int argc, char** argv) {
                 for (const auto& e2 : engines)
                     equity_now += e2->keeper.realized_pnl() +
                                   e2->keeper.unrealized_pnl(e2->last_trade_px);
-                const double contract_now = lookup_num(
-                    cfg.raw, eng->symbol + ".contract_size", 100000.0);
+                const double contract_now = eng->contract_size;
                 hft::VolumeSpec vspec{};
                 vspec.fixed_lots      = cfg.lot;
                 vspec.risk_pct        = cfg.volume_risk_pct;
@@ -6957,16 +7025,14 @@ int main(int argc, char** argv) {
                     double used = 0.0;
                     for (const auto& e2 : engines) {
                         if (e2->open_pos.empty()) continue;
-                        const double c2 = lookup_num(cfg.raw,
-                            e2->symbol + ".contract_size", 100000.0);
+                        const double c2 = e2->contract_size;
                         const Lots nl = e2->keeper.net_lots() < 0
                                             ? -e2->keeper.net_lots()
                                             : e2->keeper.net_lots();
                         used += hft::MarginModel::required(
                             nl, c2, e2->keeper.avg_entry(), cfg.account_leverage);
                     }
-                    const double c2 = lookup_num(cfg.raw,
-                        eng->symbol + ".contract_size", 100000.0);
+                    const double c2 = eng->contract_size;
                     const double need = used + hft::MarginModel::required(
                         sig->qty, c2, sig->reference_price, cfg.account_leverage);
                     if (need > cfg.max_margin) {
@@ -6981,8 +7047,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (cfg.max_notional > 0) {
-                    const double contract = lookup_num(cfg.raw,
-                        eng->symbol + ".contract_size", 100000.0);
+                    const double contract = eng->contract_size;
                     const double notional = hft::CreditLimit::notional(
                         sig->qty, contract, sig->reference_price);
                     if (!hft::CreditLimit::allow(notional, cfg.max_notional)) {
@@ -7257,9 +7322,7 @@ int main(int argc, char** argv) {
                         double used = 0.0;
                         for (const auto& e2 : engines) {
                             if (e2->open_pos.empty()) continue;
-                            const double c2 = lookup_num(
-                                cfg.raw, e2->symbol + ".contract_size",
-                                100000.0);
+                            const double c2 = e2->contract_size;
                             const Lots nl = e2->keeper.net_lots() < 0
                                                 ? -e2->keeper.net_lots()
                                                 : e2->keeper.net_lots();
@@ -7267,16 +7330,15 @@ int main(int argc, char** argv) {
                                 nl, c2, e2->keeper.avg_entry(),
                                 cfg.account_leverage);
                         }
-                        const double c2 = lookup_num(
-                            cfg.raw, eng->symbol + ".contract_size",
-                            100000.0);
                         const double need =
                             used +
                             hft::MarginModel::required(
-                                sig->qty, c2, sig->reference_price,
+                                sig->qty, eng->contract_size,
+                                sig->reference_price,
                                 cfg.account_leverage) +
                             hft::MarginModel::required(
-                                msig.qty, c2, msig.reference_price,
+                                msig.qty, twin->contract_size,
+                                msig.reference_price,
                                 cfg.account_leverage);
                         if (need > cfg.max_margin) {
                             std::printf(
@@ -7294,9 +7356,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (cfg.max_notional > 0.0) {
-                        const double c2 = lookup_num(
-                            cfg.raw, eng->symbol + ".contract_size",
-                            100000.0);
+                        const double c2 = twin->contract_size;
                         const double mirror_notional =
                             hft::CreditLimit::notional(
                                 msig.qty, c2, msig.reference_price);

@@ -343,6 +343,20 @@ attach and live fills are not tested).
   threshold for that time. Example:
   `"XAUUSDs.multileg_venues":"2,3,4", "XAUUSDs.engine_venues":"2,3,4",
   "XAUUSDs.engines":"twoleg,twoleg,twoleg"`.
+- Per-venue contract size (S14): `<SYM>.contract_size` is the symbol default
+  (units per 1.00 lot). `<SYM>.venue_contract_sizes` overrides it per broker,
+  e.g. `"2:100,3:100,4:100,5:100"`; a global `venue_contract_sizes` map can be
+  used below the per-symbol key. Each engine uses its own venue contract for
+  P&L, volume sizing, margin and notional. The strategy `point` is NOT the
+  broker point and is never derived from broker digits: 3-digit XAUUSD keeps
+  `point: 0.01`, so USD per strategy point/lot stays `contract * point` and the
+  broker's 0.001 point is simply 1/10 of it. Do not inflate the contract size
+  to make broker points look equal; that would also inflate reported P&L.
+  On SPEC the engine prints `ECON` with both USD/strategy-point and
+  USD/broker-point. A four-terminal example (two MT5, two MT4; the 3-digit
+  Exness account is hosted by the Octa MT4 process) is
+  `config/multileg_xauusd_live/multileg_xauusd_live.json` (its
+  `risk_limits.json` raises `max_open_positions` to 10).
 - OneLegHidden (S15): `"XAUUSDs.engines":"hidden,hidden"` with exactly two
   slow venues (`engine_venues`) and a third FAST reference venue
   (`hidden_fast_venue`, default `fast_venue_id`). The FAST quote versus the

@@ -5,6 +5,7 @@
 // (Px @ 1e-8, micro-lots @ 1e-2 lot).
 #include "hft/ctrader_session.hpp"
 #include "hft/config.hpp"
+#include "hft/economics.hpp"
 #include "hft/ea_executor.hpp"
 #include "hft/execution.hpp"
 #include "hft/execution_policy.hpp"
@@ -3554,6 +3555,83 @@ int main() {
         CHECK(smart_close_tp_pts(100, -5) == 100);
         CHECK(smart_close_sl_pts(100, -5) == 100);
         CHECK(smart_close_target_pts(50, -5) == 50);
+    }
+
+    // 62. S14 per-venue economics: contract size is a venue property; a
+    // 3-digit XAUUSD broker point must not redefine the strategy point.
+    {
+        std::map<std::uint32_t, double> sizes;
+        std::string error;
+        CHECK(parse_venue_contract_sizes("2:100,3:100,4:100,5:100",
+                                         &sizes, &error));
+        CHECK(sizes.size() == 4);
+        CHECK(sizes[2] == 100.0);
+        CHECK(sizes[4] == 100.0);
+        CHECK(sizes[5] == 100.0);
+        CHECK(error.empty());
+        CHECK(venue_contract_size(sizes, 4, 100000.0) == 100.0);
+        CHECK(venue_contract_size(sizes, 9, 100000.0) == 100000.0);
+
+        CHECK(parse_venue_contract_sizes(" 2 : 100 , 4:1000 ",
+                                         &sizes, &error));
+        CHECK(sizes.size() == 2);
+        CHECK(sizes[4] == 1000.0);
+
+        CHECK(parse_venue_contract_sizes("", &sizes, &error));
+        CHECK(sizes.empty());
+
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("2:100,2:200", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("0:100", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("2:0", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("2:-100", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("2", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("2:100:3", &sizes, &error));
+        CHECK(!error.empty());
+        error.clear();
+        CHECK(!parse_venue_contract_sizes("4294967296:100",
+                                          &sizes, &error));
+        CHECK(!error.empty());
+
+        VenueEconomics other{2, 100.0, 0.01, 0.01};
+        VenueEconomics exness{4, 100.0, 0.01, 0.001};
+        CHECK(std::fabs(other.usd_per_strategy_point() - 1.0) < 1e-9);
+        CHECK(std::fabs(exness.usd_per_strategy_point() - 1.0) < 1e-9);
+        CHECK(std::fabs(exness.usd_per_broker_point() - 0.1) < 1e-9);
+        CHECK(std::fabs(
+                  exness.broker_points_per_strategy_point() - 10.0) < 1e-9);
+        CHECK(std::fabs(
+                  usd_pnl_per_lots(100.0, 1.0, 0.01) - 1.0) < 1e-9);
+        CHECK(std::fabs(
+                  usd_per_point_per_lot(100.0, 0.01) - 1.0) < 1e-9);
+
+        PositionKeeper venue_keeper(100.0);
+        CHECK(venue_keeper.contract_size() == 100.0);
+        venue_keeper.set_contract_size(10.0);
+        CHECK(venue_keeper.contract_size() == 10.0);
+        venue_keeper.register_order(1, false, Side::Buy, 100,
+                                     static_cast<Px>(10000000000LL));
+        ExecutionReport rep{};
+        rep.client_order_id = 1;
+        std::strcpy(rep.status, "FILLED");
+        rep.filled_qty  = 100; // 1.00 lot
+        rep.avg_price   = static_cast<Px>(10000000000LL); // 100.00
+        rep.done_ns     = 1;
+        rep.cumulative  = false;
+        venue_keeper.on_report(rep);
+        CHECK(std::fabs(venue_keeper.unrealized_pnl(
+                            static_cast<Px>(10001000000LL)) -
+                        0.1) < 1e-9);
     }
 
     if (failures == 0) {
