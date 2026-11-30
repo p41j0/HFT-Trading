@@ -950,7 +950,18 @@ menghentikan hanya proses anak itu; menutup UI juga menghentikannya.
 Model eksekusi: entry diisi pada tick venue leg pertama setelah
 `backtest_latency_ms` (default 150 ms) di sisi BBO + `backtest_slippage_points`
 (default 2); exit memakai mark BBO venue → bid−slip (buy) / ask+slip (sell).
-Komisi `backtest_fee_per_lot` per sisi. Bila leg kedua belum fill dalam
+Komisi `backtest_fee_per_lot` per sisi. Model ini bisa dioverride per venue
+(S21) lewat `backtest.venue<ID>.<kunci>`: `latency_ms` (open dan close
+sekaligus), `open_latency_ms`, `close_latency_ms`, `slippage_points`,
+`max_slippage_points`, `zero_slip_pct`, `fee_per_lot`, `commission_per_lot`.
+Venue tanpa override mewarisi nilai global; override hanya mengganti kunci
+yang disebut, `max_slippage_points` mengikuti slip hasil override bila
+tidak diisi, dan venue di luar daftar memakai `for_venue()` fallback. Draw slip
+memakai xorshift deterministik dari `backtest_seed`, jadi dua replay identik
+menghasilkan hash report yang sama. Exit dijadwalkan per leg menurut
+`close_latency_ms` venue-nya dan baru diisi saat tick venue tersebut tiba
+(leg yang belum due ditahan). `backtest_summary.json` memuat `providers[]`
+berisi model efektif tiap venue. Bila leg kedua belum fill dalam
 `backtest_orphan_timeout_ms` (default 5000, 0 = off), leg yang sudah terbuka
 di-revert dengan reason `orphan`. Batas: satu-leg hanya momentum/meanrev
 (`ml_alpha` dan family lain ditolak); tidak ada S12 SPEC/volume-grid,

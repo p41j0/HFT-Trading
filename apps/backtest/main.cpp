@@ -22,6 +22,7 @@
 // Outputs:
 //   state/reports/backtest_trades.csv   per-leg round trip, one row per close
 //   state/reports/backtest_summary.json aggregate + per-symbol + sources
+#include "hft/backtest_model.hpp"
 #include "hft/config.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
@@ -195,6 +196,9 @@ struct Leg {
     Side pending_side = Side::Buy;
     Lots pending_lots = 0;
     Px pending_ref = 0;
+
+    Nanos exit_due = 0;      // S21: provider close latency, 0 = no exit due
+    std::string exit_reason;
 };
 
 struct Runner {
@@ -254,9 +258,8 @@ struct SymCtx {
 
 struct Sim {
     std::uint64_t next_order = 0;
-    std::int64_t slippage_points = 0;
-    double fee_per_lot = 0.0;
-    Nanos latency_ns = 0;
+    BacktestModels models{};
+    std::uint64_t slip_rng = 1;
     Nanos orphan_timeout_ns = 0;
     RiskLimits limits{};
     std::FILE* csv = nullptr;
@@ -267,8 +270,11 @@ static_assert(std::is_move_constructible_v<Leg>, "Leg must move");
 static_assert(std::is_move_constructible_v<Runner>, "Runner must move");
 static_assert(std::is_move_constructible_v<SymCtx>, "SymCtx must move");
 
-Px slip_px(const SymCtx& sym, const Sim& sim) {
-    return static_cast<Px>(sim.slippage_points) * sym.point_px;
+Px slip_px(const SymCtx& sym, Sim& sim, std::uint32_t venue_id) {
+    const BacktestVenueModel& model = sim.models.for_venue(venue_id);
+    const std::int64_t points =
+        backtest_draw_slippage(model, sim.slip_rng);
+    return static_cast<Px>(points) * sym.point_px;
 }
 
 const TickData* quote_for(const SymCtx& sym, std::uint32_t venue) {
@@ -891,7 +897,8 @@ std::optional<ClosedTrade> close_leg(SymCtx& sym, const Runner& run, Leg& leg,
     if (!leg.open) return std::nullopt;
     const TickData* quote = quote_for(sym, leg.venue);
     if (quote == nullptr) return std::nullopt;
-    const Px exit_px = exit_fill_for(leg.side, *quote, slip_px(sym, sim));
+    const Px exit_px = exit_fill_for(
+        leg.side, *quote, slip_px(sym, sim, leg.venue));
     if (exit_px <= 0) return std::nullopt;
 
     const double realized_before = leg.keeper.realized_pnl();
@@ -910,8 +917,9 @@ std::optional<ClosedTrade> close_leg(SymCtx& sym, const Runner& run, Leg& leg,
 
     ClosedTrade trade{};
     trade.pnl = leg.keeper.realized_pnl() - realized_before;
-    trade.fees = sim.fee_per_lot *
-                  (2.0 * static_cast<double>(leg.lots) / 100.0);
+    trade.fees =
+        sim.models.for_venue(leg.venue).round_trip_cost_per_lot() *
+        (static_cast<double>(leg.lots) / 100.0);
     trade.net = trade.pnl - trade.fees;
     trade.points = points_for(leg.side, leg.entry_px, exit_px,
                               sym.point_px);
@@ -946,25 +954,62 @@ std::optional<ClosedTrade> close_leg(SymCtx& sym, const Runner& run, Leg& leg,
     leg.lots = 0;
     leg.entry_px = 0;
     leg.entry_ts = 0;
+    leg.exit_due = 0;
+    leg.exit_reason.clear();
     return trade;
 }
 
 bool try_close_open_legs(SymCtx& sym, Runner& run, Nanos exit_ts,
                          const char* reason, Sim& sim) {
-    for (const Leg& leg : run.legs) {
-        if (!leg.open) continue;
-        const TickData* quote = quote_for(sym, leg.venue);
-        if (quote == nullptr) return false;
-        if (exit_fill_for(leg.side, *quote, slip_px(sym, sim)) <= 0)
-            return false;
-    }
     double group_net = 0.0;
+    bool deferred = false;
     for (Leg& leg : run.legs) {
         if (!leg.open) continue;
-        const auto trade = close_leg(sym, run, leg, exit_ts, reason, sim);
+        if (leg.exit_due == 0) {
+            const BacktestVenueModel& model =
+                sim.models.for_venue(leg.venue);
+            const Nanos latency =
+                reason != nullptr && std::strcmp(reason, "orphan") == 0
+                    ? 0
+                    : model.close_latency_ns();
+            leg.exit_due = exit_ts + latency;
+            leg.exit_reason = reason != nullptr ? reason : "exit";
+        }
+        if (leg.exit_due > exit_ts) {
+            deferred = true;
+            continue;
+        }
+        const std::string why = leg.exit_reason;
+        const auto trade = close_leg(sym, run, leg, exit_ts,
+                                     why.c_str(), sim);
         if (trade) group_net += trade->net;
+        else deferred = true;
     }
     sim.ledger.close_group(group_net);
+    finish_pair_if_flat(sym, run);
+    return !deferred;
+}
+
+bool fill_due_exit(SymCtx& sym, Runner& run, Leg& leg,
+                   const TickData& tick, Sim& sim) {
+    if (!leg.open || leg.exit_due == 0 ||
+        tick.venue_id != leg.venue ||
+        tick.receive_ts_ns < leg.exit_due)
+        return false;
+    const std::string why = leg.exit_reason.empty()
+        ? std::string("exit") : leg.exit_reason;
+    const auto trade = close_leg(sym, run, leg, tick.receive_ts_ns,
+                                 why.c_str(), sim);
+    if (!trade) return false;
+    sim.ledger.close_group(trade->net);
+    if (run.mode == ModeKind::Hidden && why == "hidden_release") {
+        run.hidden_released = true;
+        run.release_due = 0;
+        if (run.hidden_strat != nullptr) run.hidden_strat->release_hedge();
+        std::printf(
+            "HIDDEN release [%s] hedge closed; primary stays as tpsl\n",
+            sym.symbol.c_str());
+    }
     finish_pair_if_flat(sym, run);
     return true;
 }
@@ -1008,7 +1053,8 @@ void fill_pending(SymCtx& sym, Runner& run, Leg& leg,
     if (tick.bid <= 0 || tick.ask <= 0 || tick.ask < tick.bid) return;
 
     const Px fill_px =
-        entry_fill_for(leg.pending_side, tick, slip_px(sym, sim));
+        entry_fill_for(leg.pending_side, tick,
+                       slip_px(sym, sim, leg.venue));
     if (fill_px <= 0) return;
 
     const auto order_id = ++sim.next_order;
@@ -1073,7 +1119,8 @@ void accept_signal(SymCtx& sym, Runner& run, const Signal& sig,
             return;
 
         leg.pending = true;
-        leg.due = signal_ts + sim.latency_ns;
+        leg.due = signal_ts +
+                  sim.models.for_venue(leg.venue).open_latency_ns();
         leg.pending_side = sig.side;
         leg.pending_lots = sig.qty;
         leg.pending_ref = sig.reference_price;
@@ -1148,12 +1195,14 @@ void accept_signal(SymCtx& sym, Runner& run, const Signal& sig,
     second_leg.risk->record_accept(signal_ts);
 
     first_leg.pending = true;
-    first_leg.due = signal_ts + sim.latency_ns;
+    first_leg.due = signal_ts +
+                    sim.models.for_venue(first_leg.venue).open_latency_ns();
     first_leg.pending_side = sig.side;
     first_leg.pending_lots = sig.qty;
     first_leg.pending_ref = sig.reference_price;
     second_leg.pending = true;
-    second_leg.due = signal_ts + sim.latency_ns;
+    second_leg.due = signal_ts +
+                     sim.models.for_venue(second_leg.venue).open_latency_ns();
     second_leg.pending_side = mirror.side;
     second_leg.pending_lots = mirror.qty;
     second_leg.pending_ref = mirror.reference_price;
@@ -1181,6 +1230,8 @@ void accept_signal(SymCtx& sym, Runner& run, const Signal& sig,
 
 void process_fills(SymCtx& sym, Runner& run, const TickData& tick,
                    Sim& sim) {
+    for (Leg& leg : run.legs)
+        fill_due_exit(sym, run, leg, tick, sim);
     for (Leg& leg : run.legs) {
         if (!leg.pending) continue;
         fill_pending(sym, run, leg, tick, sim);
@@ -1242,7 +1293,8 @@ void process_exits(SymCtx& sym, Runner& run, const TickData& tick,
                    Sim& sim) {
     if (run.mode == ModeKind::Single) {
         Leg& leg = run.legs[0];
-        if (!leg.open || tick.venue_id != leg.venue ||
+        if (!leg.open || leg.exit_due != 0 ||
+            tick.venue_id != leg.venue ||
             tick.receive_ts_ns <= leg.entry_ts)
             return;
         bool exit_now = false;
@@ -1266,9 +1318,10 @@ void process_exits(SymCtx& sym, Runner& run, const TickData& tick,
             }
         }
         if (!exit_now) return;
-        const auto trade = close_leg(sym, run, leg, tick.receive_ts_ns,
-                                     reason, sim);
-        if (trade) sim.ledger.close_group(trade->net);
+        leg.exit_due = tick.receive_ts_ns +
+                       sim.models.for_venue(leg.venue).close_latency_ns();
+        leg.exit_reason = reason;
+        fill_due_exit(sym, run, leg, tick, sim);
         return;
     }
 
@@ -1288,18 +1341,12 @@ void process_exits(SymCtx& sym, Runner& run, const TickData& tick,
             if (tick.venue_id != hedge.venue || run.release_due == 0 ||
                 tick.receive_ts_ns < run.release_due)
                 return;
-            const auto trade = close_leg(sym, run, hedge,
-                                          tick.receive_ts_ns,
-                                          "hidden_release", sim);
-            if (!trade) return;
-            sim.ledger.close_group(trade->net);
-            run.hidden_released = true;
-            run.release_due = 0;
-            if (run.hidden_strat != nullptr)
-                run.hidden_strat->release_hedge();
-            std::printf(
-                "HIDDEN release [%s] hedge closed; primary stays as tpsl\n",
-                sym.symbol.c_str());
+            if (hedge.exit_due == 0) {
+                hedge.exit_due = tick.receive_ts_ns +
+                    sim.models.for_venue(hedge.venue).close_latency_ns();
+                hedge.exit_reason = "hidden_release";
+            }
+            fill_due_exit(sym, run, hedge, tick, sim);
             return;
         }
         if (!primary.open || tick.venue_id != primary.venue) return;
@@ -1474,10 +1521,22 @@ int main(int argc, char** argv) {
     }
 
     Sim sim;
-    sim.slippage_points = i64_from(slippage_raw);
-    sim.fee_per_lot = fee_per_lot;
-    sim.latency_ns =
-        static_cast<Nanos>(std::llround(latency_ms * 1e6));
+    std::vector<std::uint32_t> model_venues;
+    for (const SymCtx& sym : symbols)
+        for (const Runner& run : sym.runners)
+            for (const Leg& leg : run.legs)
+                if (leg.venue != 0 &&
+                    std::find(model_venues.begin(), model_venues.end(),
+                              leg.venue) == model_venues.end())
+                    model_venues.push_back(leg.venue);
+
+    std::string model_error;
+    if (!load_backtest_models(cfg, model_venues, &sim.models,
+                               &model_error)) {
+        std::printf("backtest: %s\n", model_error.c_str());
+        return 2;
+    }
+    sim.slip_rng = sim.models.seed;
     sim.orphan_timeout_ns =
         static_cast<Nanos>(std::llround(orphan_ms * 1e6));
     sim.limits = limits;
@@ -1641,10 +1700,22 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(open_positions));
     std::fprintf(fj, "  \"pending_entries\": %llu,\n",
                  static_cast<unsigned long long>(pending_entries));
-    std::fprintf(fj, "  \"latency_ms\": %.1f,\n", latency_ms);
-    std::fprintf(fj, "  \"slippage_points\": %lld,\n",
-                 static_cast<long long>(sim.slippage_points));
-    std::fprintf(fj, "  \"fee_per_lot\": %.8f,\n", fee_per_lot);
+    std::fprintf(fj, "  \"seed\": %llu,\n",
+                 static_cast<unsigned long long>(sim.models.seed));
+    std::fprintf(fj, "  \"latency_ms\": %.1f,\n",
+                 sim.models.fallback.open_latency_ms);
+    std::fprintf(fj, "  \"close_latency_ms\": %.1f,\n",
+                 sim.models.fallback.close_latency_ms);
+    std::fprintf(fj, "  \"slippage_points\": %.1f,\n",
+                 sim.models.fallback.slippage_points);
+    std::fprintf(fj, "  \"max_slippage_points\": %.1f,\n",
+                 sim.models.fallback.max_slippage_points);
+    std::fprintf(fj, "  \"zero_slip_pct\": %.2f,\n",
+                 sim.models.fallback.zero_slip_pct);
+    std::fprintf(fj, "  \"fee_per_lot\": %.8f,\n",
+                 sim.models.fallback.fee_per_lot);
+    std::fprintf(fj, "  \"commission_per_lot\": %.8f,\n",
+                 sim.models.fallback.commission_per_lot);
     std::fprintf(fj, "  \"orphan_timeout_ms\": %.1f,\n", orphan_ms);
     std::fprintf(fj, "  \"symbols\": [\n");
     for (std::size_t i = 0; i < symbols.size(); ++i) {
@@ -1662,6 +1733,22 @@ int main(int argc, char** argv) {
             static_cast<long long>(sym.stats.sum_points), sym.stats.gross,
             sym.stats.fees, sym.stats.gross - sym.stats.fees,
             i + 1 < symbols.size() ? "," : "");
+    }
+    std::fprintf(fj, "  ],\n");
+    std::fprintf(fj, "  \"providers\": [\n");
+    std::size_t provider_i = 0;
+    for (const auto& [venue_id, model] : sim.models.venues) {
+        std::fprintf(
+            fj,
+            "    {\"venue\": %u, \"open_latency_ms\": %.1f, "
+            "\"close_latency_ms\": %.1f, \"slippage_points\": %.1f, "
+            "\"max_slippage_points\": %.1f, \"zero_slip_pct\": %.2f, "
+            "\"fee_per_lot\": %.8f, \"commission_per_lot\": %.8f}%s\n",
+            static_cast<unsigned>(venue_id), model.open_latency_ms,
+            model.close_latency_ms, model.slippage_points,
+            model.max_slippage_points, model.zero_slip_pct,
+            model.fee_per_lot, model.commission_per_lot,
+            ++provider_i < sim.models.venues.size() ? "," : "");
     }
     std::fprintf(fj, "  ]\n");
     std::fprintf(fj, "}\n");

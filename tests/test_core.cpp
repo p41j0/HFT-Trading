@@ -5,6 +5,7 @@
 // (Px @ 1e-8, micro-lots @ 1e-2 lot).
 #include "hft/ctrader_session.hpp"
 #include "hft/config.hpp"
+#include "hft/backtest_model.hpp"
 #include "hft/economics.hpp"
 #include "hft/ea_executor.hpp"
 #include "hft/execution.hpp"
@@ -3632,6 +3633,99 @@ int main() {
         CHECK(std::fabs(venue_keeper.unrealized_pnl(
                             static_cast<Px>(10001000000LL)) -
                         0.1) < 1e-9);
+    }
+
+    // 63. S21 per-provider backtest execution model: fallback plus per-venue
+    // latency/slip/commission overrides, deterministic bounded slippage.
+    {
+        AppConfig cfg{};
+        cfg.raw =
+            "{\"backtest_seed\":7,\"backtest_latency_ms\":120,"
+            "\"backtest_slippage_points\":3,"
+            "\"backtest_max_slippage_points\":3,"
+            "\"backtest_fee_per_lot\":0.5,"
+            "\"backtest_commission_per_lot\":0.1,"
+            "\"backtest.venue2.open_latency_ms\":10,"
+            "\"backtest.venue2.close_latency_ms\":20,"
+            "\"backtest.venue2.slippage_points\":1,"
+            "\"backtest.venue2.max_slippage_points\":4,"
+            "\"backtest.venue2.zero_slip_pct\":25,"
+            "\"backtest.venue2.fee_per_lot\":0.2,"
+            "\"backtest.venue2.commission_per_lot\":0.05}";
+        BacktestModels models;
+        std::string error;
+        CHECK(load_backtest_models(cfg, {2, 3, 2, 0}, &models, &error));
+        CHECK(error.empty());
+        CHECK(models.seed == 7);
+        CHECK(models.venues.size() == 2);
+        CHECK(models.fallback.open_latency_ms == 120.0);
+        CHECK(models.fallback.close_latency_ms == 120.0);
+        CHECK(models.fallback.open_latency_ns() == 120000000);
+        CHECK(std::fabs(models.fallback.round_trip_cost_per_lot() -
+                        1.2) < 1e-9);
+
+        const BacktestVenueModel& m2 = models.for_venue(2);
+        CHECK(m2.open_latency_ms == 10.0);
+        CHECK(m2.close_latency_ms == 20.0);
+        CHECK(m2.open_latency_ns() == 10000000);
+        CHECK(m2.close_latency_ns() == 20000000);
+        CHECK(m2.slippage_points == 1.0);
+        CHECK(m2.max_slippage_points == 4.0);
+        CHECK(m2.zero_slip_pct == 25.0);
+        CHECK(std::fabs(m2.round_trip_cost_per_lot() - 0.5) < 1e-9);
+        const BacktestVenueModel& m3 = models.for_venue(3);
+        CHECK(m3.open_latency_ms == 120.0);
+        CHECK(m3.slippage_points == 3.0);
+        CHECK(m3.max_slippage_points == 3.0);
+        CHECK(m3.zero_slip_pct == 0.0);
+
+        std::uint64_t rng_a = models.seed;
+        std::uint64_t rng_b = models.seed;
+        int zero_hits = 0;
+        int nonzero_hits = 0;
+        for (int i = 0; i < 500; ++i) {
+            const std::int64_t a =
+                backtest_draw_slippage(m2, rng_a);
+            const std::int64_t b =
+                backtest_draw_slippage(m2, rng_b);
+            CHECK(a == b);
+            CHECK(a >= 0 && a <= 4);
+            if (a == 0) ++zero_hits;
+            else ++nonzero_hits;
+        }
+        CHECK(zero_hits > 0);
+        CHECK(nonzero_hits > 0);
+        for (int i = 0; i < 50; ++i)
+            CHECK(backtest_draw_slippage(m3, rng_a) == 3);
+
+        AppConfig alias{};
+        alias.raw =
+            "{\"backtest_latency_ms\":100,"
+            "\"backtest.venue4.latency_ms\":25}";
+        BacktestModels alias_models;
+        CHECK(load_backtest_models(alias, {4}, &alias_models, &error));
+        CHECK(alias_models.for_venue(4).open_latency_ms == 25.0);
+        CHECK(alias_models.for_venue(4).close_latency_ms == 25.0);
+
+        AppConfig bad_cap{};
+        bad_cap.raw =
+            "{\"backtest.venue2.slippage_points\":2,"
+            "\"backtest.venue2.max_slippage_points\":1}";
+        error.clear();
+        CHECK(!load_backtest_models(bad_cap, {2}, &models, &error));
+        CHECK(!error.empty());
+
+        AppConfig bad_zero{};
+        bad_zero.raw = "{\"backtest_zero_slip_pct\":101}";
+        error.clear();
+        CHECK(!load_backtest_models(bad_zero, {}, &models, &error));
+        CHECK(!error.empty());
+
+        AppConfig bad_latency{};
+        bad_latency.raw = "{\"backtest_latency_ms\":-1}";
+        error.clear();
+        CHECK(!load_backtest_models(bad_latency, {}, &models, &error));
+        CHECK(!error.empty());
     }
 
     if (failures == 0) {

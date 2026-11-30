@@ -531,7 +531,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
 | 21 | Tick archive reader | DONE — `tools/read_tfx.cpp` (`hft_read_tfx`): TFW1/TFWE v2 → CSV, per-record HMAC verification |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (host-dependent: parse 24ns, lots 33ns, strategy 40ns, risk 230ns, EA order 510ns; all CPU KPIs within budget) |
-| 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` replays TFW1 plus S20 per-provider `.ticks` (merged on the host receive clock); momentum/meanrev one-leg and `twoleg`/`oneleghidden`/`multileg` pairs with latency/slippage/fees, per-leg CSV and JSON summary |
+| 23 | Real backtester over `ticks/*.tfx` | DONE — `hft_backtest` replays TFW1 plus S20 per-provider `.ticks` (merged on the host receive clock); momentum/meanrev one-leg and `twoleg`/`oneleghidden`/`multileg` pairs with S21 per-venue execution models (`backtest.venue<ID>.*` open/close latency, bounded deterministic slip, zero-slip %, fee, commission; global fallback), per-leg CSV and JSON summary |
 | 24 | Synthetic tick generator | DONE — `tools/make_ticks.py` (TFW1, 2 venues + lag) |
 | 25 | Fuzz FIX parser/parse_px | DONE — fuzz/fuzz_fix.cpp libFuzzer + corpus; hostile-input corpus test in roadmap suite |
 | 26 | README current | DONE |
