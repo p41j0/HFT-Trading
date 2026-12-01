@@ -197,6 +197,8 @@ target_link_libraries(hft_compliance PRIVATE hft_core)
 
 add_executable(hft_read_tfx tools/read_tfx.cpp)
 target_link_libraries(hft_read_tfx PRIVATE hft_core)
+add_executable(hft_tls_probe tools/tls_probe.cpp)
+target_link_libraries(hft_tls_probe PRIVATE hft_core)
 
 add_executable(hft_bench bench/hft_bench.cpp)
 target_link_libraries(hft_bench PRIVATE hft_core)

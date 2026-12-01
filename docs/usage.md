@@ -528,6 +528,27 @@ exit `tpsl` biasa setelah broker mengonfirmasi hedge flat. S8/S10/SOR/NTrades
 sengaja tidak dipakai pada pair hidden;
 engine menjamin hedge ditutup bila primary flat lebih dulu dan sebaliknya.
 
+Sertifikasi live S24/S25 (2026-12-02):
+- **S24 TLS**: harness baru `hft_tls_probe` (`tools/tls_probe.cpp`) melakukan
+  handshake TLS 1.2 + validasi sertifikat (mbedTLS, VERIFY_REQUIRED,
+  CA-bundle repo) terhadap endpoint mana pun, lalu opsi Logon FIX dengan
+  554/925 selalu di-redaksi. Live test: `hft_tls_probe demo.cfixapi.com 5211`
+  -> `TLS OK ... certificate validated` (exit 0) pada port TLS produksi cFIX;
+  varian `--logon` dengan password sengaja salah menjaga sesi terbuka tanpa
+  reply dalam 4 s (server menahan logon invalid, bukan fallback plain-TCP).
+  Logon aplikasi dengan kredensial asli melalui TLS tidak dijalankan karena
+  password tidak pernah disimpan; jalur TLS engine sendiri tetap terverifikasi
+  struktur (VERIFY_REQUIRED, tanpa fallback plain) dan sekarang punya bukti
+  handshake live. `--check-config` tetap menolak versi selain TLS12.
+- **S25 native bridges**: bukti live terbaru dari run entry-enabled XAUUSDs
+  (TradeQuo MT5-A): feeder `tcp :20003 connected`, executor EA
+  `:21003 EA client connected`, 50 EXEC FILLED di atas wire MT5 EA, jurnal
+  compliance ber-hash tumbuh (207 KB), dan S20 `.ticks` per venue terekam —
+  rantai logon/quote/order/fill MT5 EA terverifikasi end-to-end pada akun
+  demo. MT4 tetap compile-verified (tanpa terminal live); venue non-native
+  (FIX 4.4 lain, crypto, ITCH, cTrader OpenAPI) tetap `template`/offline dan
+  belum disertifikasi.
+
 FIX TLS + log sesi (S24): `cfix_quote_ssl`, `cfix_trade_ssl`, `hftfeed_ssl`,
 `orderfix_ssl` membungkus sesi FIX terkait dengan implicit TLS pada port
 yang sama (verifikasi CA dari `third_party/ca-bundle.crt`, override env
