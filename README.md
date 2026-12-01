@@ -424,9 +424,19 @@ attach and live fills are not tested).
   0 = GTC), `exec_open_type` (`market|limit|stop|postonly`) and
   `exec_open_offset_points`. Keys accept `<SYMBOL>.` overrides. The POLICY
   suffix is only emitted when configured, so an unconfigured engine keeps the
-  legacy ORDER wire. `exec_close_type` accepts only `market`; `exec_placed`
-  accepts `expert|auto|any` (MT5 always reports Expert);
-  `exec_ignore_wrong_side` must be 0 (entries are only sent when flat).
+  legacy ORDER wire. `exec_close_type` accepts only `market` - a pending
+  opposite order opens a new hedging position, so the WP7 Close
+  Limit/Stop/TP/SL variants map to `exit_mode` (tpsl / combined_gap /
+  at_mean) plus the `broker_tp_sl_enabled` bracket instead of a close order
+  type; the EA always closes by position. `exec_placed` accepts
+  `expert|auto|any` (MT5 always reports Expert; `manual` cannot be produced).
+  `exec_ignore_wrong_side` must be 0: the engine is structurally flat at
+  entry (pair lock + `max_open_positions` stacking cap), so the WP7
+  IgnoreSignalWrongSide flag is a validated no-op, never a silent disable.
+  Everything else in the S11 matrix is functional: Open
+  Market/Limit/Stop/PostOnly with offset, PendingLifetime
+  (`ORDER_TIME_SPECIFIED` in the EA), Fill FOK/IOC/RETURN validated against
+  the broker SPEC with an Auto fallback on closes, Magic/Comment/Deviation.
   Recompile the EA once to pick up POLICY parsing.
 - S12 broker symbol specs (MT5 EA, additive): after each EA attach the engine
   sends `SPEC|<symbol>`; the EA answers

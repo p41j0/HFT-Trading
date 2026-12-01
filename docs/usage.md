@@ -135,11 +135,23 @@ S11 Execution Policy per akun (opsional; berlaku untuk order entry dan close):
 Semua key menerima override `<SYMBOL>.`. Suffix `POLICY|magic|comment|fill|dev|ttl`
 hanya dikirim bila policy dikonfigurasi, jadi engine tanpa policy tetap memakai
 wire ORDER lama (EA lama aman). `exec_close_type` hanya menerima `market`:
-pending order berlawanan arah membuka posisi baru di akun hedging, bukan close.
-`exec_placed` menerima `expert|auto|any` (MT5 selalu Expert); `manual` ditolak.
-`exec_ignore_wrong_side` harus 0 karena entry hanya dikirim saat flat.
-Compile ulang EA sekali agar parser POLICY aktif. `--check-config` mencetak
-baris `exec <SYM>` efektif (tanpa password).
+pending order berlawanan arah membuka posisi baru di akun hedging, bukan close
+(EA selalu menutup lewat close-by-position; varian Close Limit/Stop/TP/SL
+WP7 dipetakan ke `exit_mode` tpsl/combined_gap/at_mean plus bracket broker
+`broker_tp_sl_enabled`, bukan ke tipe order close). `exec_placed` menerima
+`expert|auto|any` (MT5 selalu melaporkan Expert; `manual` tidak dapat
+diproduksi oleh terminal dan ditolak). `exec_ignore_wrong_side` harus 0 karena
+entry hanya dikirim saat flat — struktur mesin sudah menjamin tidak ada
+wrong-side entry (pair locked/multi-leg menahan sinyal, momen-tum dibatasi
+`max_open_positions`), jadi flag WP7 IgnoreSignalWrongSide jadi no-op yang
+divalidasi, bukan dinonaktifkan diam-diam. Fungsi S11 lainnya aktif:
+Open Market/Limit/Stop/PostOnly + offset (`exec_open_type`/
+`exec_open_offset_points`), PendingLifetime (`exec_pending_ttl_ms` ->
+`ORDER_TIME_SPECIFIED` di EA; watchdog engine tetap 5 s), Fill
+FOK/IOC/RETURN/AUTO dengan validasi SPEC broker dan fallback Auto pada close,
+Magic/Comment/Deviation di-wire POLICY. Compile ulang EA sekali agar parser
+POLICY aktif. `--check-config` mencetak baris `exec <SYM>` efektif (tanpa
+password).
 
 Broker symbol spec (S12, MT5 EA): setelah tiap EA attach, engine mengirim
 `SPEC|<symbol>`. EA menjawab
