@@ -172,6 +172,40 @@ constexpr std::size_t kLatencyRing = 600; // 100 ms snapshots = 60 s window
 
 ImFont* g_font_mono = nullptr;  // numerics, timestamps
 ImFont* g_font_label = nullptr; // labels, buttons, prose
+float   g_font_scale = 1.0f;
+float   g_font_scale_pending = 1.0f;
+bool    g_ui_high_contrast = false;
+bool    g_ui_compact = false;
+bool    g_sound_alerts = false;
+hft::Nanos g_last_beep_ns = 0;
+std::string g_layout_ini_path;
+
+void build_ui_fonts(float scale) {
+    if (!(scale >= 1.0f && scale <= 1.5f)) scale = 1.0f;
+    g_font_scale = scale;
+    g_font_scale_pending = scale;
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    const float mono_px = 17.0f * scale;
+    const float label_px = 17.0f * scale;
+    g_font_mono = io.Fonts->AddFontFromFileTTF(
+        "assets/fonts/JetBrainsMono-Regular.ttf", mono_px);
+    if (g_font_mono == nullptr)
+        g_font_mono =
+            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf",
+                                         mono_px);
+    g_font_label = io.Fonts->AddFontFromFileTTF(
+        "C:\\Windows\\Fonts\\segoeui.ttf", label_px);
+    if (g_font_label == nullptr) g_font_label = io.Fonts->AddFontDefault();
+    if (g_font_mono == nullptr) g_font_mono = g_font_label;
+    io.FontDefault = g_font_mono;
+}
+
+void rebuild_ui_fonts(float scale) {
+    ImGui_ImplDX11_InvalidateDeviceObjects();
+    build_ui_fonts(scale);
+    ImGui_ImplDX11_CreateDeviceObjects();
+}
 
 void apply_oled_theme() {
     ImGuiStyle& st = ImGui::GetStyle();
@@ -219,6 +253,23 @@ void apply_oled_theme() {
     c[ImGuiCol_NavCursor] = ImGui::ColorConvertU32ToFloat4(kColForeground);
     c[ImGuiCol_NavWindowingHighlight] = ImVec4(1.0f, 1.0f, 1.0f, 0.70f);
     st.TouchExtraPadding = ImVec2(0, 0);
+    if (g_ui_compact) {
+        st.ItemSpacing = ImVec2(6, 4);
+        st.FramePadding = ImVec2(6, 3);
+        st.WindowPadding = ImVec2(8, 6);
+        st.CellPadding = ImVec2(3, 2);
+        st.ScrollbarSize = 12.0f;
+    }
+    if (g_ui_high_contrast) {
+        c[ImGuiCol_TextDisabled] = ImVec4(0.82f, 0.86f, 0.91f, 1.0f);
+        c[ImGuiCol_Border] = ImVec4(0.90f, 0.92f, 0.96f, 1.0f);
+        c[ImGuiCol_Text] = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        c[ImGuiCol_NavCursor] = ImVec4(1.0f, 0.85f, 0.20f, 1.0f);
+        c[ImGuiCol_NavWindowingHighlight] = ImVec4(1.0f, 0.85f, 0.20f, 1.0f);
+        st.WindowBorderSize = 2.0f;
+        st.ChildBorderSize = 2.0f;
+        st.TabBarBorderSize = 2.0f;
+    }
 }
 
 // status pill: color + text + shape (never color alone)
@@ -599,8 +650,18 @@ void draw_alert_bar(const hft::UiMetaBlob& m, bool meta_ok, bool has_meta,
     if (n == 0)
         alert_add(a, n, 3, kColPositive, "ALL SYSTEMS NOMINAL");
 
-    ImGui::BeginChild("alerts", ImVec2(0, 30), ImGuiChildFlags_Borders);
-    ImGui::SetCursorPosY(6);
+    const bool audible = a[0].col == kColNegative ||
+                          a[0].col == kColWarnFg;
+    if (!observer && g_sound_alerts && audible &&
+        (g_last_beep_ns == 0 ||
+         now_ns - g_last_beep_ns >= 5000000000ULL)) {
+        g_last_beep_ns = now_ns;
+        MessageBeep(MB_ICONWARNING);
+    }
+
+    ImGui::BeginChild("alerts", ImVec2(0, 30.0f * g_font_scale),
+                      ImGuiChildFlags_Borders);
+    ImGui::SetCursorPosY(6.0f * g_font_scale);
     for (int i = 0; i < n; ++i) {
         if (i > 0) ImGui::SameLine(0, 18);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(a[i].col), "%s",
@@ -886,6 +947,14 @@ struct UiOptions {
     double bt_close_ms = 150.0;
     double bt_max_slip = 2.0;
     double bt_zero_slip = 0.0;
+    int  font_scale = 100; // 100 / 125 / 150
+    bool high_contrast = false;
+    bool compact_density = false;
+    bool hotkeys_enabled = true;
+    bool sound_alerts = false;
+    bool detach_chart = false;
+    bool detach_orders = false;
+    bool onboarding_seen = false;
 };
 
 struct BtTradeRow {
@@ -977,6 +1046,11 @@ std::string g_bt_cmp_status;
 std::string g_bt_export_status;
 bool        g_bt_baseline_tried = false;
 char        g_bt_filter[64] = {};
+bool        g_help_open = false;
+bool        g_cmd_palette_open = false;
+bool        g_cmd_palette_focus = false;
+bool        g_first_run_launch = false;
+int         g_ws_sel = 0;
 std::string g_prefs_status;
 hft::ui::ConnectionsPrefs g_conn_prefs;
 
@@ -1022,10 +1096,12 @@ double clamp_double(double v, double lo, double hi) {
 }
 
 std::string bt_number(double v);
+std::string bt_summary_path();
 
 void load_ui_options() {
     std::ifstream in(ui_prefs_path());
     if (!in) {
+        g_first_run_launch = true;
         g_prefs_status = "defaults (no preferences file yet)";
         return;
     }
@@ -1072,6 +1148,24 @@ void load_ui_options() {
         else if (key == "bt_zero_slip")
             g_opts.bt_zero_slip = clamp_double(
                 std::strtod(val.c_str(), nullptr), 0.0, 100.0);
+        else if (key == "font_scale") {
+            const int s = std::atoi(val.c_str());
+            g_opts.font_scale =
+                (s == 100 || s == 125 || s == 150) ? s : 100;
+        } else if (key == "high_contrast")
+            g_opts.high_contrast = std::atoi(val.c_str()) != 0;
+        else if (key == "compact_density")
+            g_opts.compact_density = std::atoi(val.c_str()) != 0;
+        else if (key == "hotkeys_enabled")
+            g_opts.hotkeys_enabled = std::atoi(val.c_str()) != 0;
+        else if (key == "sound_alerts")
+            g_opts.sound_alerts = std::atoi(val.c_str()) != 0;
+        else if (key == "detach_chart")
+            g_opts.detach_chart = std::atoi(val.c_str()) != 0;
+        else if (key == "detach_orders")
+            g_opts.detach_orders = std::atoi(val.c_str()) != 0;
+        else if (key == "onboarding_seen")
+            g_opts.onboarding_seen = std::atoi(val.c_str()) != 0;
     }
     g_ws.span_sec = g_opts.span_sec;
     g_ws.view = g_opts.ws_view;
@@ -1104,6 +1198,14 @@ bool save_ui_options() {
     out << "bt_close_ms=" << bt_number(g_opts.bt_close_ms) << "\n";
     out << "bt_max_slip=" << bt_number(g_opts.bt_max_slip) << "\n";
     out << "bt_zero_slip=" << bt_number(g_opts.bt_zero_slip) << "\n";
+    out << "font_scale=" << g_opts.font_scale << "\n";
+    out << "high_contrast=" << (g_opts.high_contrast ? 1 : 0) << "\n";
+    out << "compact_density=" << (g_opts.compact_density ? 1 : 0) << "\n";
+    out << "hotkeys_enabled=" << (g_opts.hotkeys_enabled ? 1 : 0) << "\n";
+    out << "sound_alerts=" << (g_opts.sound_alerts ? 1 : 0) << "\n";
+    out << "detach_chart=" << (g_opts.detach_chart ? 1 : 0) << "\n";
+    out << "detach_orders=" << (g_opts.detach_orders ? 1 : 0) << "\n";
+    out << "onboarding_seen=" << (g_opts.onboarding_seen ? 1 : 0) << "\n";
     g_prefs_status = "saved " + ui_prefs_path();
     return true;
 }
@@ -1601,28 +1703,37 @@ void draw_ws_rail(const hft::UiMetaBlob& m, bool meta_fresh, int& sel,
         const bool selected = sel == static_cast<int>(i);
         if (ImGui::Selectable("##engine", selected,
                               ImGuiSelectableFlags_None,
-                              ImVec2(row_w, 66.0f))) {
+                              ImVec2(row_w, 66.0f * g_font_scale))) {
             sel = static_cast<int>(i);
         }
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImU32 state = meta_fresh ? engine_state_color(e) : kColIdle;
-        dl->AddCircleFilled(ImVec2(pos.x + 11, pos.y + 14), 4.0f, state);
-        dl->AddCircle(ImVec2(pos.x + 11, pos.y + 14), 6.0f, state);
+        const float pad_l = 11.0f * g_font_scale;
+        const float pad_t = 14.0f * g_font_scale;
+        dl->AddCircleFilled(ImVec2(pos.x + pad_l, pos.y + pad_t),
+                            4.0f * g_font_scale, state);
+        dl->AddCircle(ImVec2(pos.x + pad_l, pos.y + pad_t),
+                      6.0f * g_font_scale, state);
         char line[96];
         std::snprintf(line, sizeof(line), "%s", e.name);
-        dl->AddText(ImVec2(pos.x + 23, pos.y + 6), kColForeground, line);
+        const float text_x = pos.x + 23.0f * g_font_scale;
+        dl->AddText(ImVec2(text_x, pos.y + 6.0f * g_font_scale),
+                    kColForeground, line);
         const char* st = meta_fresh ? engine_state_text(e) : "STALE";
-        dl->AddText(ImVec2(pos.x + row_w - ImGui::CalcTextSize(st).x - 5,
-                           pos.y + 6),
+        dl->AddText(ImVec2(pos.x + row_w - ImGui::CalcTextSize(st).x -
+                               5.0f * g_font_scale,
+                           pos.y + 6.0f * g_font_scale),
                     state, st);
         std::snprintf(line, sizeof(line), "%s / %s", e.symbol, e.strategy);
-        dl->AddText(ImVec2(pos.x + 23, pos.y + 25), kColMutedFg, line);
+        dl->AddText(ImVec2(text_x, pos.y + 25.0f * g_font_scale),
+                    kColMutedFg, line);
         std::snprintf(line, sizeof(line),
                       "%s  %s  open %d  sig %llu", fmt_lots(e.net_lots).c_str(),
                       fmt_money_cents(e.realized_cents).c_str(),
                       e.open_positions,
                       static_cast<unsigned long long>(e.signals));
-        dl->AddText(ImVec2(pos.x + 23, pos.y + 44), kColMutedFg, line);
+        dl->AddText(ImVec2(text_x, pos.y + 44.0f * g_font_scale),
+                    kColMutedFg, line);
         ImGui::PopID();
         ImGui::Separator();
     }
@@ -3751,11 +3862,16 @@ void draw_ws_schedule(const hft::UiScheduleBlob& b, bool ok, bool fresh,
 void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
                      bool observer, bool can_control, int& nav_tab) {
     section_label("LAYOUT PRESETS");
-    if (ImGui::Button("Trade", ImVec2(96, 28))) apply_ui_preset(0, nav_tab);
+    const float preset_w = 96.0f * g_font_scale;
+    const float preset_h = 28.0f * g_font_scale;
+    if (ImGui::Button("Trade", ImVec2(preset_w, preset_h)))
+        apply_ui_preset(0, nav_tab);
     ImGui::SameLine();
-    if (ImGui::Button("Analyse", ImVec2(96, 28))) apply_ui_preset(1, nav_tab);
+    if (ImGui::Button("Analyse", ImVec2(preset_w, preset_h)))
+        apply_ui_preset(1, nav_tab);
     ImGui::SameLine();
-    if (ImGui::Button("Debug", ImVec2(96, 28))) apply_ui_preset(2, nav_tab);
+    if (ImGui::Button("Debug", ImVec2(preset_w, preset_h)))
+        apply_ui_preset(2, nav_tab);
     ImGui::SameLine();
     ImGui::TextDisabled("Trade: Processors | Analyse: 120 s chart | Debug: "
                         "workspace debug");
@@ -3763,13 +3879,77 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
                         "engine config or orders.");
 
     ImGui::Spacing();
+    section_label("APPEARANCE / ACCESSIBILITY");
+    ImGui::TextDisabled("Font scale (applied at the next frame)");
+    for (const int s : {100, 125, 150}) {
+        char lab[16];
+        std::snprintf(lab, sizeof(lab), "%d%%", s);
+        if (ImGui::RadioButton(lab, g_opts.font_scale == s)) {
+            g_opts.font_scale = s;
+            g_font_scale_pending = static_cast<float>(s) / 100.0f;
+        }
+        ImGui::SameLine();
+    }
+    ImGui::NewLine();
+    if (ImGui::Checkbox("High contrast (brighter disabled text/borders, "
+                       "yellow focus ring)",
+                       &g_opts.high_contrast)) {
+        g_ui_high_contrast = g_opts.high_contrast;
+        apply_oled_theme();
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Compact density", &g_opts.compact_density)) {
+        g_ui_compact = g_opts.compact_density;
+        apply_oled_theme();
+    }
+    if (ImGui::Checkbox("Enable keyboard shortcuts (see F1)",
+                        &g_opts.hotkeys_enabled))
+        g_prefs_status = g_opts.hotkeys_enabled ? "hotkeys enabled"
+                                                : "hotkeys disabled";
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Sound on alert", &g_opts.sound_alerts))
+        g_sound_alerts = g_opts.sound_alerts;
+    if (ImGui::Checkbox("Detach Chart panel", &g_opts.detach_chart)) {}
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Detach Orders panel", &g_opts.detach_orders)) {}
+    ImGui::SameLine();
+    if (ImGui::Button("RESET WINDOW LAYOUT",
+                      ImVec2(220.0f * g_font_scale,
+                             24.0f * g_font_scale))) {
+        std::error_code ec;
+        std::filesystem::remove(g_layout_ini_path, ec);
+        g_prefs_status = ec ? "layout reset failed: " + ec.message()
+                            : "layout file removed; restart to reset";
+    }
+    if (ImGui::Button("OPEN HELP / GLOSSARY",
+                      ImVec2(220.0f * g_font_scale,
+                             26.0f * g_font_scale)))
+        g_help_open = true;
+    ImGui::SameLine();
+    if (ImGui::Button("COMMAND PALETTE",
+                      ImVec2(190.0f * g_font_scale,
+                             26.0f * g_font_scale))) {
+        g_cmd_palette_open = true;
+        g_cmd_palette_focus = true;
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("F1 / Ctrl+K");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("F1 help/glossary | Ctrl+K command palette | "
+                        "F5 start-stop (Processors) | "
+                        "Ctrl+Shift+F arm FLATTEN ALL | Esc cancel arm");
+    ImGui::TextDisabled("UI prefs: %s", ui_prefs_path().c_str());
+    ImGui::TextDisabled("Window layout: %s", g_layout_ini_path.c_str());
+    ImGui::PopTextWrapPos();
+
+    ImGui::Spacing();
     section_label("STARTUP / CHART");
     const char* tab_names[] = {"Dashboard", "Processors", "Connections",
                                "Orders / Audit", "Backtester", "Workspace",
                                "Options"};
-    ImGui::SetNextItemWidth(240);
+    ImGui::SetNextItemWidth(300.0f * g_font_scale);
     ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 7);
-    ImGui::SetNextItemWidth(240);
+    ImGui::SetNextItemWidth(300.0f * g_font_scale);
     ImGui::Combo("Workspace view", &g_opts.ws_view,
                  "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0"
                  "Feed\0Discovery\0", 9);
@@ -3779,11 +3959,21 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::SameLine();
     ImGui::RadioButton("120 s", &g_ws.span_sec, 120);
     ImGui::Checkbox("Hold chart", &g_ws.hold);
-    if (ImGui::Button("Save preferences", ImVec2(170, 26)))
+    if (ImGui::Button("Save preferences",
+                      ImVec2(170.0f * g_font_scale,
+                             26.0f * g_font_scale)))
         save_ui_options();
     ImGui::SameLine();
-    if (ImGui::Button("Reload", ImVec2(90, 26))) {
+    if (ImGui::Button("Reload",
+                      ImVec2(90.0f * g_font_scale,
+                             26.0f * g_font_scale))) {
         load_ui_options();
+        g_ui_high_contrast = g_opts.high_contrast;
+        g_ui_compact = g_opts.compact_density;
+        g_sound_alerts = g_opts.sound_alerts;
+        g_font_scale_pending =
+            static_cast<float>(g_opts.font_scale) / 100.0f;
+        apply_oled_theme();
         nav_tab = g_opts.start_tab;
         g_ws_pending_view = g_opts.ws_view;
     }
@@ -3793,22 +3983,26 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
 
     ImGui::Spacing();
     section_label("BACKTESTER DEFAULTS");
-    ImGui::SetNextItemWidth(560);
+    ImGui::SetNextItemWidth(560.0f * g_font_scale);
     ImGui::InputText("Config", g_opts.bt_config, sizeof(g_opts.bt_config));
-    ImGui::SetNextItemWidth(560);
+    ImGui::SetNextItemWidth(560.0f * g_font_scale);
     ImGui::InputText("Tick files", g_opts.bt_ticks,
                      sizeof(g_opts.bt_ticks));
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("Separate inputs with ';'. Each may be a .tfx, an S20 "
                         "provider .ticks trace, or a directory of them. "
                         "Paths resolve from the hft_ui working directory.");
     ImGui::TextDisabled("The isolated runner keeps its own log and never "
                         "writes the live UI bridge.");
     ImGui::TextDisabled("Reports: %s\\state\\reports", bt_work_dir().c_str());
-    ImGui::SetNextItemWidth(560);
+    ImGui::PopTextWrapPos();
+    ImGui::SetNextItemWidth(560.0f * g_font_scale);
     ImGui::InputText("Trace dir (S20 summaries)", g_opts.trace_dir,
                      sizeof(g_opts.trace_dir));
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("Feed/Discovery reads summary_feed.csv and "
-                            "summary_trades.csv here; read-only.");
+                        "summary_trades.csv here; read-only.");
+    ImGui::PopTextWrapPos();
 
     ImGui::Spacing();
     section_label("ENGINE IDENTITY - READ ONLY");
@@ -3851,10 +4045,425 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
         ImGui::EndTable();
     }
     ImGui::Spacing();
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("Included: S20 schedule, S21 options, S22 isolated "
                         "backtester.");
     ImGui::TextDisabled("Not included: S17 Copier, S18 Remote, S19 Clicker, "
                         "S23 Alerts.");
+    ImGui::PopTextWrapPos();
+}
+
+enum : int {
+    PCmd_TabDashboard = 0,
+    PCmd_TabProcessors,
+    PCmd_TabConnections,
+    PCmd_TabOrdersAudit,
+    PCmd_TabBacktester,
+    PCmd_TabWorkspace,
+    PCmd_TabOptions,
+    PCmd_ViewOverview = 20,
+    PCmd_ViewChart,
+    PCmd_ViewOrders,
+    PCmd_ViewDiscovery,
+    PCmd_ViewLog,
+    PCmd_ViewDebug,
+    PCmd_ViewFeed,
+    PCmd_ViewSettings,
+    PCmd_ViewSchedule,
+    PCmd_ToggleHelp = 40,
+    PCmd_ToggleContrast,
+    PCmd_CycleFont,
+    PCmd_ToggleDensity,
+    PCmd_ToggleDetachChart,
+    PCmd_ToggleDetachOrders,
+    PCmd_ToggleSound,
+    PCmd_SavePrefs,
+    PCmd_ResetLayout,
+    PCmd_HotkeysOn,
+};
+
+struct PaletteCmd {
+    const char* label;
+    int         action;
+};
+
+const PaletteCmd kPaletteCmds[] = {
+    {"Go: Dashboard", PCmd_TabDashboard},
+    {"Go: Processors (the only trading controls)", PCmd_TabProcessors},
+    {"Go: Connections", PCmd_TabConnections},
+    {"Go: Orders / Audit", PCmd_TabOrdersAudit},
+    {"Go: Backtester", PCmd_TabBacktester},
+    {"Go: Processor workspace", PCmd_TabWorkspace},
+    {"Go: Options", PCmd_TabOptions},
+    {"Workspace: Overview", PCmd_ViewOverview},
+    {"Workspace: Chart", PCmd_ViewChart},
+    {"Workspace: Orders", PCmd_ViewOrders},
+    {"Workspace: Trades Discovery", PCmd_ViewDiscovery},
+    {"Workspace: Log", PCmd_ViewLog},
+    {"Workspace: Debug gate matrix", PCmd_ViewDebug},
+    {"Workspace: Feed speed compare", PCmd_ViewFeed},
+    {"Workspace: Settings", PCmd_ViewSettings},
+    {"Workspace: Schedule", PCmd_ViewSchedule},
+    {"View: toggle high contrast", PCmd_ToggleContrast},
+    {"View: cycle font scale 100/125/150", PCmd_CycleFont},
+    {"View: toggle compact density", PCmd_ToggleDensity},
+    {"Window: toggle detached Chart", PCmd_ToggleDetachChart},
+    {"Window: toggle detached Orders", PCmd_ToggleDetachOrders},
+    {"Alert: toggle sound", PCmd_ToggleSound},
+    {"Help: quick start, glossary, hotkeys", PCmd_ToggleHelp},
+    {"Preferences: save now", PCmd_SavePrefs},
+    {"Layout: reset saved windows next launch", PCmd_ResetLayout},
+    {"Hotkeys: enable keyboard shortcuts", PCmd_HotkeysOn},
+};
+
+void run_palette_action(int action, int& current_tab) {
+    switch (action) {
+        case PCmd_TabDashboard:
+        case PCmd_TabProcessors:
+        case PCmd_TabConnections:
+        case PCmd_TabOrdersAudit:
+        case PCmd_TabBacktester:
+        case PCmd_TabWorkspace:
+        case PCmd_TabOptions:
+            current_tab = action - PCmd_TabDashboard;
+            break;
+        case PCmd_ViewOverview:
+            g_ws_pending_view = WsView_Overview;
+            current_tab = 5;
+            break;
+        case PCmd_ViewChart:
+            g_ws_pending_view = WsView_Chart;
+            current_tab = 5;
+            break;
+        case PCmd_ViewOrders:
+            g_ws_pending_view = WsView_Orders;
+            current_tab = 5;
+            break;
+        case PCmd_ViewDiscovery:
+            g_ws_pending_view = WsView_Discovery;
+            current_tab = 5;
+            break;
+        case PCmd_ViewLog:
+            g_ws_pending_view = WsView_Log;
+            current_tab = 5;
+            break;
+        case PCmd_ViewDebug:
+            g_ws_pending_view = WsView_Debug;
+            current_tab = 5;
+            break;
+        case PCmd_ViewFeed:
+            g_ws_pending_view = WsView_Feed;
+            current_tab = 5;
+            break;
+        case PCmd_ViewSettings:
+            g_ws_pending_view = WsView_Settings;
+            current_tab = 5;
+            break;
+        case PCmd_ViewSchedule:
+            g_ws_pending_view = WsView_Schedule;
+            current_tab = 5;
+            break;
+        case PCmd_ToggleHelp:
+            g_help_open = !g_help_open;
+            break;
+        case PCmd_ToggleContrast:
+            g_opts.high_contrast = !g_opts.high_contrast;
+            g_ui_high_contrast = g_opts.high_contrast;
+            apply_oled_theme();
+            break;
+        case PCmd_CycleFont:
+            g_opts.font_scale =
+                g_opts.font_scale == 100 ? 125
+                : (g_opts.font_scale == 125 ? 150 : 100);
+            g_font_scale_pending =
+                static_cast<float>(g_opts.font_scale) / 100.0f;
+            break;
+        case PCmd_ToggleDensity:
+            g_opts.compact_density = !g_opts.compact_density;
+            g_ui_compact = g_opts.compact_density;
+            apply_oled_theme();
+            break;
+        case PCmd_ToggleDetachChart:
+            g_opts.detach_chart = !g_opts.detach_chart;
+            break;
+        case PCmd_ToggleDetachOrders:
+            g_opts.detach_orders = !g_opts.detach_orders;
+            break;
+        case PCmd_ToggleSound:
+            g_opts.sound_alerts = !g_opts.sound_alerts;
+            g_sound_alerts = g_opts.sound_alerts;
+            break;
+        case PCmd_SavePrefs:
+            save_ui_options();
+            break;
+        case PCmd_ResetLayout: {
+            std::error_code ec;
+            std::filesystem::remove(g_layout_ini_path, ec);
+            g_prefs_status = ec ? "layout reset failed: " + ec.message()
+                                : "layout file removed; restart to reset";
+            break;
+        }
+        case PCmd_HotkeysOn:
+            g_opts.hotkeys_enabled = true;
+            g_prefs_status = "hotkeys enabled";
+            break;
+        default:
+            break;
+    }
+}
+
+void draw_command_palette(int& current_tab) {
+    if (!g_cmd_palette_open) return;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        g_cmd_palette_open = false;
+        return;
+    }
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowSize(
+        ImVec2((std::min)(620.0f * g_font_scale, work.x * 0.90f),
+               (std::min)(520.0f * g_font_scale, work.y * 0.84f)),
+        ImGuiCond_Appearing);
+    const ImVec2 vp = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(vp, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowFocus();
+    bool open = true;
+    if (ImGui::Begin("Command palette - navigation only", &open,
+                     ImGuiWindowFlags_NoSavedSettings)) {
+        static char query[64] = {};
+        static int selected = 0;
+        static int matches[32] = {};
+        static int match_n = 0;
+        if (g_cmd_palette_focus) {
+            g_cmd_palette_focus = false;
+            query[0] = '\0';
+            selected = 0;
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool filter_changed =
+            ImGui::InputTextWithHint("##cmdquery",
+                                     "type a command (Ctrl+K, Esc)", query,
+                                     sizeof(query));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("Trading controls are not in this palette; "
+                            "START/STOP/FLATTEN live in Processors only.");
+        ImGui::PopTextWrapPos();
+        if (filter_changed) selected = 0;
+        match_n = 0;
+        for (const PaletteCmd& c : kPaletteCmds) {
+            if (query[0] != '\0' && !contains_ci(c.label, query)) continue;
+            if (match_n < 32) matches[match_n] = c.action;
+            ++match_n;
+        }
+        const int shown = (std::min)(match_n, 12);
+        if (shown <= 0) selected = 0;
+        else if (selected >= shown) selected = shown - 1;
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && shown > 0)
+            selected = (selected + 1) % shown;
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && shown > 0)
+            selected = (selected + shown - 1) % shown;
+        bool activate = false;
+        int activated = -1;
+        for (int i = 0; i < shown; ++i) {
+            const auto it = std::find_if(
+                std::begin(kPaletteCmds), std::end(kPaletteCmds),
+                [&](const PaletteCmd& c) {
+                    return c.action == matches[i];
+                });
+            if (it == std::end(kPaletteCmds)) continue;
+            const bool is_sel = i == selected;
+            if (ImGui::Selectable(it->label, is_sel)) {
+                activate = true;
+                activated = it->action;
+            }
+            if (is_sel) ImGui::SetItemDefaultFocus();
+        }
+        if (match_n > shown)
+            ImGui::TextDisabled("... %d more; refine the query",
+                                match_n - shown);
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter) && shown > 0) {
+            activate = true;
+            activated = matches[selected];
+        }
+        if (activate && activated >= 0) {
+            g_cmd_palette_open = false;
+            run_palette_action(activated, current_tab);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::End();
+    if (!open) g_cmd_palette_open = false;
+}
+
+void draw_help_window(const hft::UiMetaBlob& m, bool meta_fresh,
+                      bool has_meta, bool live, bool observer,
+                      bool can_control) {
+    if (!g_help_open) return;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        g_help_open = false;
+        return;
+    }
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowSize(
+        ImVec2((std::min)(760.0f * g_font_scale, work.x * 0.92f),
+               (std::min)(620.0f * g_font_scale, work.y * 0.88f)),
+        ImGuiCond_Appearing);
+    const ImVec2 vp = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(vp, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowFocus();
+    if (!ImGui::Begin("Help - operator quick start, glossary, hotkeys",
+                      &g_help_open)) {
+        ImGui::End();
+        return;
+    }
+    if (!g_opts.onboarding_seen) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                           "FIRST-RUN CHECKLIST - reviewer only, no order "
+                           "is sent");
+    }
+    const bool eng = has_meta;
+    const bool feeds = meta_fresh && m.engine_count > 0 &&
+                        feed_state_code(m.engines[0].fast, m.ts_ns,
+                                        m.stale_ms) == 2 &&
+                        feed_state_code(m.engines[0].slow, m.ts_ns,
+                                         m.stale_ms) == 2;
+    const bool profile = g_conn_prefs.mt5_profile_a[0] != '\0' ||
+                         g_conn_prefs.ctrade_profile[0] != '\0';
+    const bool reports = std::filesystem::is_regular_file(
+        std::filesystem::path(bt_summary_path()));
+    const auto line = [](bool ok, const char* text) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
+                               ok ? kColPositive : kColMutedFg),
+                           "%s  %s", ok ? "[READY]" : "[WAIT ]", text);
+        ImGui::PopTextWrapPos();
+    };
+    line(live, "Engine snapshot is live; title shows ENGINE LIVE.");
+    line(eng, "META v1 present: Datafeed Analyse, guards and gate matrix.");
+    line(feeds, "FAST and SLOW ticks are FRESH (not stale/never).");
+    line(!observer && can_control,
+         "This window owns the command ring; a second UI is OBSERVER.");
+    line(profile, "Saved MT5/cTrade profile exists (passwords stay outside).");
+    line(reports, "Backtester reports exist under LOCALAPPDATA state/reports.");
+    if (!g_opts.onboarding_seen) {
+        if (ImGui::Button("MARK CHECKLIST SEEN",
+                          ImVec2(210.0f * g_font_scale,
+                                 28.0f * g_font_scale))) {
+            g_opts.onboarding_seen = true;
+            save_ui_options();
+            g_help_open = false;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Checklist lines are live status, not a gate.");
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Operator path: Processors -> select engine -> "
+                        "Pause/Resume -> START/STOP -> hold FLATTEN. "
+                        "Workspace is read-only. F5/Ctrl+Shift+F act only "
+                        "while Processors is the visible tab.");
+    ImGui::PopTextWrapPos();
+
+    ImGui::Separator();
+    if (ImGui::BeginTabBar("help_tabs")) {
+        if (ImGui::BeginTabItem("Glossary")) {
+            if (ImGui::BeginTable("help_gloss", 2,
+                                  ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_SizingStretchProp,
+                                  ImVec2(0.0f,
+                                         ImGui::GetContentRegionAvail().y))) {
+                ImGui::TableSetupColumn("term",
+                                         ImGuiTableColumnFlags_WidthFixed,
+                                         170.0f * g_font_scale);
+                ImGui::TableSetupColumn("meaning");
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableHeadersRow();
+                const auto row = [&](const char* k, const char* v) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", k);
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", v);
+                };
+                row("Px / point", "Engine fixed point: 1e-8 quote units. "
+                    "The UI prints the integer directly, never a rounded "
+                    "float.");
+                row("Lots", "Engine micro-lots: 1.00 lot in the terminal is "
+                    "100 engine units; 0.01 is 1.");
+                row("FAST / SLOW", "The two providers of a spread engine. "
+                    "BUY gap = fast bid - slow ask; SELL gap = slow bid - "
+                    "fast ask, in points.");
+                row("Execution / 2", "Entry fill and close fill latency "
+                    "reported by the EA, milliseconds.");
+                row("Slippage", "Adverse difference between requested and "
+                    "filled price in points; 0 means at or better than "
+                    "request.");
+                row("P50 / P95", "Nearest-rank percentiles over the rows "
+                    "currently shown (newest 256 confirmed closes).");
+                row("toxic_pct", "S20 fast losers: losing closes under 1 s "
+                    "divided by ALL closes. Fast losses raise it; slow "
+                    "losses cannot.");
+                row("FRESH / STALE", "Tick age versus the engine stale "
+                    "limit. NEVER means no tick yet; STALE is not zero.");
+                row("OneLeg", "Single-venue spread/momentum strategy.");
+                row("TwoLeg", "Cross-broker hedge; one pair is two legs and "
+                    "flatten is pair-expanded.");
+                row("OneLegHidden", "Visible primary plus hidden hedge; "
+                    "hedge released after the hidden delay.");
+                row("MultiLeg", "Three or more venues, cheapest buy versus "
+                    "richest sell.");
+                row("PAUSE entries", "Global new-entry gate; exits and "
+                    "protections keep running.");
+                row("STOP processor", "Gates new entries for that engine; "
+                    "it does not flatten.");
+                row("FLATTEN", "Press-and-hold 0.8 s, armed for 5 s; sends "
+                    "close intents, not a click-to-market.");
+                row("OBSERVER", "Second hft_ui cannot command the same "
+                    "namespace.");
+                row("REPLAY", "Isolated HFT_UI_BRIDGE namespace; never the "
+                    "live book.");
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Hotkeys")) {
+            if (ImGui::BeginTable("help_keys", 2,
+                                  ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_SizingStretchProp,
+                                  ImVec2(0.0f,
+                                         ImGui::GetContentRegionAvail().y))) {
+                ImGui::TableSetupColumn("key");
+                ImGui::TableSetupColumn("action");
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableHeadersRow();
+                const auto krow = [&](const char* k, const char* v) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(k);
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", v);
+                };
+                krow("Ctrl+K", "Open/close this command palette (navigation "
+                     "and UI toggles; no orders).");
+                krow("F1", "Open/close help, glossary and first-run checklist.");
+                krow("F5", "Processors only: START/STOP the selected engine. "
+                     "Ignored while a text field is active.");
+                krow("Ctrl+Shift+F", "Processors only: arm FLATTEN ALL for 5 s. "
+                     "It still needs the visible press-and-hold confirmation.");
+                krow("Esc", "Cancel any armed flatten and close the palette or "
+                     "help window.");
+                krow("Tab/arrows", "Keyboard focus always draws the yellow ring "
+                     "(high contrast) or white ring.");
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
 }
 
 bool read_whole_file(const std::string& path, std::string& out) {
@@ -4700,7 +5309,7 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                     const hft::UiScheduleBlobV2& sched2, bool sched2_ok,
                     const hft::UiInstanceBlobV3& tabs, bool tabs_ok,
                     hft::UiScheduleEditWriter* editor) {
-    const float rail_w = 224.0f;
+    const float rail_w = 224.0f * g_font_scale;
     draw_ws_rail(m, meta_fresh, sel, rail_w);
     ImGui::SameLine();
     ImGui::BeginChild("ws_body", ImVec2(0, 0));
@@ -4730,6 +5339,7 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
     }
     if (sel < 0 || sel >= static_cast<int>(m.engine_count)) sel = 0;
 
+    g_ws_sel = sel;
     const hft::UiEngineMeta& e = m.engines[sel];
     ImGui::TextUnformatted(e.name);
     ImGui::SameLine();
@@ -4845,6 +5455,80 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
     }
     ImGui::EndChild();
     return open_processors;
+}
+
+// UI-P2: detachable read-only Chart/Orders panels. They are ordinary top-level
+// ImGui windows inside the single hft_ui host window; span the host across
+// monitors to place them on another screen. Positions are saved in
+// hft_ui_layout.ini under LOCALAPPDATA. No new engine command path.
+void draw_detached_panels(const hft::UiSnapshot& s,
+                          const hft::UiMetaBlob& m, bool has_meta) {
+    const int idx =
+        (m.engine_count > 0)
+            ? clamp_int(g_ws_sel, 0, static_cast<int>(m.engine_count) - 1)
+            : 0;
+    if (g_opts.detach_chart) {
+        ImGui::SetNextWindowSize(ImVec2(760, 560), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(80, 70), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Chart - detached (read-only)",
+                         &g_opts.detach_chart)) {
+            ImGui::TextDisabled("Engine: %s",
+                                m.engine_count > 0 ? m.engines[idx].name
+                                                  : "no metadata");
+            if (!has_meta || m.engine_count == 0) {
+                ImGui::TextDisabled("META OFF / no engine - chart has no "
+                                    "source.");
+            } else {
+                const hft::UiEngineMeta& e = m.engines[idx];
+                if (ImGui::RadioButton("30 s", &g_ws.span_sec, 30)) {}
+                ImGui::SameLine();
+                if (ImGui::RadioButton("60 s", &g_ws.span_sec, 60)) {}
+                ImGui::SameLine();
+                if (ImGui::RadioButton("120 s", &g_ws.span_sec, 120)) {}
+                ImGui::SameLine(0.0f, 18.0f);
+                ImGui::Checkbox("Hold", &g_ws.hold);
+                ImGui::SameLine();
+                if (ImGui::Button("Reset", ImVec2(80, 24)))
+                    ws_reset_all();
+                ImGui::SameLine(0.0f, 18.0f);
+                if (ImGui::Button("SAVE TRACE", ImVec2(110, 24)))
+                    g_ws_trace_status = ws_save_trace(g_ws_hist[idx]);
+                if (!g_ws_trace_status.empty())
+                    ImGui::TextDisabled("%s",
+                                        g_ws_trace_status.c_str());
+                const WsHistory& h = g_ws_hist[idx];
+                ws_price_chart(h, e, g_ws.span_sec,
+                               ImGui::GetContentRegionAvail().x, 300.0f,
+                               g_ws.hold);
+                double min_gap_level = 0.0;
+                double close_level = 0.0;
+                if (e.kind == 1)
+                    min_gap_level = s.one_leg.min_gap_pts;
+                else if (e.kind == 2)
+                    close_level = s.two_leg.combined_target;
+                ws_gap_chart(h, e, min_gap_level, close_level,
+                             g_ws.span_sec,
+                             ImGui::GetContentRegionAvail().x, 210.0f,
+                             g_ws.hold);
+            }
+        }
+        ImGui::End();
+    }
+    if (g_opts.detach_orders) {
+        ImGui::SetNextWindowSize(ImVec2(980, 430), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(180, 150), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Orders - detached (read-only)",
+                         &g_opts.detach_orders)) {
+            if (!has_meta || m.engine_count == 0) {
+                ImGui::TextDisabled("META OFF / no engine - no confirmed "
+                                    "close journal.");
+            } else {
+                draw_ws_orders(m.engines[idx], g_trades_blob,
+                               g_trades_seen);
+            }
+        }
+        ImGui::End();
+    }
 }
 
 } // namespace
@@ -5026,17 +5710,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
 
-    // Fonts: monospace numerics (bundled JetBrains Mono, Consolas fallback)
-    // + Segoe UI labels for prose.
-    g_font_mono =
-        io.Fonts->AddFontFromFileTTF("assets/fonts/JetBrainsMono-Regular.ttf",
-                                     17.0f);
-    if (g_font_mono == nullptr)
-        g_font_mono =
-            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 17.0f);
-    g_font_label =
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
-    io.FontDefault = g_font_mono;
+    load_ui_options();
+    g_ui_high_contrast = g_opts.high_contrast;
+    g_ui_compact = g_opts.compact_density;
+    g_sound_alerts = g_opts.sound_alerts;
+    build_ui_fonts(static_cast<float>(g_opts.font_scale) / 100.0f);
+    g_layout_ini_path = ui_state_dir() + "\\hft_ui_layout.ini";
+    io.IniFilename = g_layout_ini_path.c_str();
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
@@ -5046,9 +5726,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     auto last_frame = std::chrono::steady_clock::now();
     // 0 Dashboard, 1 Processors, 2 Connections, 3 Orders / Audit,
     // 4 Backtester, 5 Processor workspace, 6 Options
-    load_ui_options();
     g_ws_pending_view = g_opts.ws_view;
     int current_tab = clamp_int(g_opts.start_tab, 0, 6);
+    g_help_open = !g_opts.onboarding_seen || g_first_run_launch;
 
     while (!done) {
         MSG msg;
@@ -5138,6 +5818,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // S22: poll the isolated backtest process/log at frame cadence.
         bt_poll();
 
+        // Apply a queued font-scale rebuild at the frame boundary, before any
+        // new draw data exists. Touching the atlas after UI submission would
+        // leave this frame using stale texture coordinates.
+        if (g_font_scale_pending != g_font_scale) {
+            rebuild_ui_fonts(g_font_scale_pending);
+            apply_oled_theme();
+        }
+
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -5200,7 +5888,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
         // ---- Title bar -------------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColPrimary);
-        ImGui::BeginChild("title", ImVec2(0, 36), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("title", ImVec2(0, 36.0f * g_font_scale),
+                          ImGuiChildFlags_Borders);
         const bool engine_live =
             live && (ui_now - static_cast<hft::Nanos>(s.ts_ns)) < 2000000000LL;
         const std::int64_t bridge_ms =
@@ -5209,8 +5898,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             meta_fresh ? (M.env[0] ? M.env : "?")
                        : (has_meta ? "STALE" : "META OFF");
         if (g_font_label != nullptr) ImGui::PushFont(g_font_label);
+        // The right-hand status group is measured and right-aligned, so a
+        // larger font scale or a longer bridge age cannot overprint the clock.
+        char utc_t[64];
+        format_utc(live ? s.ts_ns : static_cast<std::uint64_t>(ui_now), utc_t,
+                   sizeof(utc_t));
+        char bridge_t[40];
+        std::snprintf(bridge_t, sizeof(bridge_t), "bridge %s",
+                      fmt_age_ms(bridge_ms).c_str());
+        const char* pill_txt = engine_live ? "ENGINE LIVE" : "ENGINE STALE";
+        const float right_pad = 12.0f;
+        const float right_gap = 16.0f;
+        const float pill_w = 20.0f + ImGui::CalcTextSize(pill_txt).x;
+        const float bridge_w = ImGui::CalcTextSize(bridge_t).x;
+        const float utc_w = ImGui::CalcTextSize(utc_t).x;
+        const float title_w = ImGui::GetWindowWidth();
+        const float utc_x = title_w - right_pad - utc_w;
+        const float bridge_x = utc_x - right_gap - bridge_w;
+        const float pill_x = bridge_x - right_gap - pill_w;
+        const ImVec2 title_pos = ImGui::GetWindowPos();
+        ImGui::PushClipRect(title_pos,
+                           ImVec2(title_pos.x + pill_x - right_gap,
+                                  title_pos.y + ImGui::GetWindowHeight()),
+                           true);
+        const float title_line_y =
+            (36.0f * g_font_scale - ImGui::GetTextLineHeight()) * 0.5f;
         ImGui::SetCursorPosX(12);
-        ImGui::SetCursorPosY(8);
+        ImGui::SetCursorPosY(title_line_y);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(env_color(env_txt)),
                            "%s", env_txt);
         ImGui::SameLine();
@@ -5238,16 +5952,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::TextColored(
                 ImGui::ColorConvertU32ToFloat4(kColWarnFg), "OBSERVER");
         }
-        ImGui::SameLine(view_sz.x - 470);
-        ImGui::SetCursorPosY(8);
+        ImGui::PopClipRect();
+        ImGui::SameLine(pill_x);
+        ImGui::SetCursorPosY(title_line_y);
         status_pill(engine_live, "ENGINE LIVE", "ENGINE STALE");
-        ImGui::SameLine();
-        ImGui::TextDisabled("bridge %s", fmt_age_ms(bridge_ms).c_str());
-        ImGui::SameLine(view_sz.x - 255);
-        ImGui::SetCursorPosY(8);
-        char utc_t[64];
-        format_utc(live ? s.ts_ns : static_cast<std::uint64_t>(ui_now), utc_t,
-                   sizeof(utc_t));
+        ImGui::SameLine(bridge_x);
+        ImGui::TextDisabled("%s", bridge_t);
+        ImGui::SameLine(utc_x);
         ImGui::TextUnformatted(utc_t);
         if (g_font_label != nullptr) ImGui::PopFont();
         ImGui::EndChild();
@@ -5255,20 +5966,35 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
         // ---- Navigation bar --------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
-        ImGui::BeginChild("nav", ImVec2(0, 38), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("nav", ImVec2(0, 38.0f * g_font_scale),
+                          ImGuiChildFlags_Borders);
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
                               "Orders / Audit", "Backtester", "Workspace",
                               "Options"};
 
+        float tab_nat[7] = {};
+        float tab_total = ImGui::GetStyle().ItemSpacing.x * 6.0f;
+        for (int i = 0; i < 7; ++i) {
+            tab_nat[i] = ImGui::CalcTextSize(tabs[i]).x +
+                         ImGui::GetStyle().FramePadding.x * 2.0f + 2.0f;
+            tab_total += tab_nat[i];
+        }
+        const float tab_avail =
+            ImGui::GetContentRegionAvail().x - 4.0f;
+        const float tab_extra =
+            tab_total < tab_avail ? (tab_avail - tab_total) / 7.0f
+                                     : 0.0f;
         for (int i = 0; i < 7; ++i) {
             if (i) ImGui::SameLine();
-            ImGui::SetCursorPosY(6);
+            ImGui::SetCursorPosY(6.0f * g_font_scale);
             const bool sel = current_tab == i;
             ImGui::PushStyleColor(ImGuiCol_Button,
                                   sel ? kColMuted : kColSecondary);
             ImGui::PushStyleColor(ImGuiCol_Text,
                                   sel ? kColForeground : kColMutedFg);
-            if (ImGui::Button(tabs[i], ImVec2(160, 26))) current_tab = i;
+            if (ImGui::Button(tabs[i], ImVec2(tab_nat[i] + tab_extra,
+                                             28.0f * g_font_scale)))
+                current_tab = i;
             ImGui::PopStyleColor(2);
         }
         ImGui::EndChild();
@@ -5280,7 +6006,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                        static_cast<double>(bridge_ms), ui_now);
 
         // ---- Content area ------------------------------------------------
-        const float status_h = 28.0f;
+        const float status_h = 28.0f * g_font_scale;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float content_h = avail.y - status_h - 8.0f > 120.0f
                                     ? avail.y - status_h - 8.0f
@@ -5578,10 +6304,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                     "process stopped responding. Showing the "
                                     "last v2 snapshot below.");
             } else {
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("V2-only bridge: no engine metadata for "
                                     "feed, guard or per-processor diagnostics. "
                                     "Relaunch hft_mvp with this build for the "
                                     "full view.");
+                ImGui::PopTextWrapPos();
             }
 
             if (sel == nullptr) {
@@ -5655,16 +6383,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 meta_fresh ? (M.entries_paused != 0) : entries_pause_ui;
 
             ImGui::BeginDisabled(!can_control);
-            if (ImGui::Button(paused_now ? "Resume entries" : "Pause entries",
-                              ImVec2(150, 28))) {
+            const float ctrl_h = 28.0f * g_font_scale;
+            const char* pause_lab =
+                paused_now ? "Resume entries" : "Pause entries";
+            if (ImGui::Button(
+                    pause_lab,
+                    ImVec2(ImGui::CalcTextSize(pause_lab).x + 28.0f,
+                           ctrl_h))) {
                 entries_pause_ui = !paused_now;
                 ui_controls->push_command(paused_now ? hft::UiCmdResumeEntries
                                                     : hft::UiCmdPauseEntries);
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(!present);
-            if (ImGui::Button(stopped ? "START processor" : "STOP processor",
-                              ImVec2(160, 28))) {
+            const char* stop_lab =
+                stopped ? "START processor" : "STOP processor";
+            if (ImGui::Button(
+                    stop_lab,
+                    ImVec2(ImGui::CalcTextSize(stop_lab).x + 28.0f,
+                           ctrl_h))) {
                 ui_controls->push_command(stopped ? hft::UiCmdStrategyStart
                                                  : hft::UiCmdStrategyStop,
                                          tgt);
@@ -6448,8 +7185,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         }
         // ---- Status bar ----------------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
-        ImGui::SetCursorScreenPos(ImVec2(view.x, view.y + view_sz.y - 28));
-        ImGui::BeginChild("status", ImVec2(view_sz.x, 28), ImGuiChildFlags_Borders);
+        ImGui::SetCursorScreenPos(
+            ImVec2(view.x, view.y + view_sz.y - status_h));
+        ImGui::BeginChild("status", ImVec2(view_sz.x, status_h),
+                          ImGuiChildFlags_Borders);
         sample_sys_stats(g_sys);
         char utc[64];
         format_utc(live ? s.ts_ns
@@ -6507,6 +7246,49 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
         ImGui::End(); // root
         ImGui::PopStyleVar(2); // WindowRounding + WindowBorderSize (pushed pre-Begin)
+
+        // UI-P2 global shortcuts. Trading actions only apply while Processors
+        // is the visible tab; the keyboard adds no hidden route elsewhere.
+        if (g_opts.hotkeys_enabled) {
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_K)) {
+                g_cmd_palette_open = !g_cmd_palette_open;
+                g_cmd_palette_focus = g_cmd_palette_open;
+                g_help_open = false;
+            }
+            if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F1)) {
+                g_help_open = !g_help_open;
+                g_cmd_palette_open = false;
+            }
+            if (current_tab == 1 && can_control && meta_fresh &&
+                M.engine_count > 0) {
+                const int si = clamp_int(
+                    sel_engine, 0, static_cast<int>(M.engine_count) - 1);
+                const char* htgt = M.engines[si].name;
+                if (ImGui::IsKeyPressed(ImGuiKey_F5) && htgt[0] != '\0') {
+                    ui_controls->push_command(
+                        M.engines[si].stopped ? hft::UiCmdStrategyStart
+                                             : hft::UiCmdStrategyStop,
+                        htgt);
+                }
+                if (io.KeyCtrl && io.KeyShift &&
+                    ImGui::IsKeyPressed(ImGuiKey_F)) {
+                    int open_all = 0;
+                    for (std::uint32_t i = 0; i < M.engine_count; ++i)
+                        open_all += M.engines[i].open_positions;
+                    if (open_all > 0) {
+                        flatten_arm_until = ui_now + 5000000000LL;
+                        flatten_arm_at = ui_now;
+                        flatten_one_until = 0;
+                        flatten_one_target.clear();
+                    }
+                }
+            }
+        }
+        draw_command_palette(current_tab);
+        draw_help_window(M, meta_fresh, has_meta, live, observer,
+                         can_control);
+        draw_detached_panels(s, M, has_meta);
+
         ImGui::Render();
 
         const float clear[4] = {0.008f, 0.024f, 0.090f, 1.0f};

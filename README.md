@@ -525,6 +525,14 @@ throttled to one row per engine/gate per 30 s while the gate keeps rejecting;
 Backtester is isolated: RUN spawns `hft_backtest.exe` (never a second `hft_mvp`)
 with stdout/stderr captured under `%LOCALAPPDATA%\hft-platform`, shows PID/
 exit status and a read-only output pane, and has STOP for that child only.
+UI-P2 adds the F1 operator checklist/glossary, a Ctrl+K command palette that is
+navigation and UI-toggle only (no orders), runtime font scale 100/125/150%,
+high-contrast and compact appearance, a local sound alert, and detached
+read-only Chart/Orders windows whose positions persist in `hft_ui_layout.ini`.
+F5 START/STOP is accepted only on the visible Processors tab with fresh meta;
+Ctrl+Shift+F only arms the visible FLATTEN ALL confirmation, which still needs
+the 0.8 s hold. SMTP/Telegram delivery and OS multi-viewport/multi-monitor
+windows are not implemented.
 Workspace adds a read-only UTC Schedule view plus Options presets persisted in
 `ui_prefs.ini`. S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not
 included. The CLI `hft_backtest <config.json> <file_or_dir> ...` replays

@@ -14,9 +14,12 @@ standstill without reading logs. UI-P1 adds a per-processor workspace
 (Overview / Chart / Orders / Discovery / Log / Debug / Feed / Settings) and a
 fill-level Orders journal; the rest of UI-P1/P2 adds the read-only UTC
 **Schedule** view, persistent **Options** presets and an
-**isolated Backtester** launcher. Connections holds named MT5/cTrade profiles
-and START TRADING; every command path stays in Processors: one controller,
-arm-to-confirm, no duplicate flatten.
+**isolated Backtester** launcher. UI-P2 adds the F1 operator checklist,
+Ctrl+K navigation-only command palette, 100/125/150% runtime font scaling,
+high-contrast/compact appearance, sound-on-alert, detached
+Chart/Orders windows and saved window layout. Connections holds named
+MT5/cTrade profiles and START TRADING; every command path stays in
+Processors: one controller, arm-to-confirm, no duplicate flatten.
 
 S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are intentionally **not**
 part of this UI and have no hidden screen or command path.
@@ -357,13 +360,43 @@ UI-only preferences, persisted outside the repo at
   and **Debug** (Workspace Debug, 60 s);
 - default tab on launch and default Workspace view;
 - chart window and chart Hold;
-- backtester config/tick paths.
+- backtester config/tick paths, S20 trace directory, and isolated execution
+  model overrides (open/close latency, max slip, zero-slip %);
+- **Appearance / accessibility**: font scale **100 / 125 / 150%** (atlas
+  rebuilt at the next frame boundary, never mid-submit), **high contrast**
+  (brighter disabled text/borders and yellow focus ring) and **compact
+  density** (tighter item spacing);
+- keyboard shortcuts enable switch and sound-on-alert;
+- **detached Chart** and **detached Orders** read-only top-level windows.
 
-`Save preferences` writes the UI-only file; `Reload`
-reads it back and jumps to the stored tab/view. `Options` also shows the
-engine identity block read-only (namespace, role, PID, build, mode/env,
-account/host, ready/entries, point, stale limit). Temporary UI state
-(`imgui.ini` docking) and preferences are separate mechanisms.
+`Save preferences` writes the UI-only file; `Reload` reads it back and jumps to
+the stored tab/view. `RESET WINDOW LAYOUT` removes
+`hft_ui_layout.ini`; the reset applies at the next UI launch. Window positions
+for the detached panels and the Help window are saved separately in that
+layout file. Options also shows the engine identity block read-only
+(namespace, role, PID, build, mode/env, account/host, ready/entries, point,
+stale limit).
+
+Keyboard controls live in the shortcut block, not in Options:
+
+- **F1** toggles Help (operator checklist, glossary, hotkeys); **Ctrl+K**
+  toggles the command palette; **Esc** cancels an armed flatten consequence
+  and closes the palette/Help.
+- The palette is **navigation and UI toggles only** — no orders. Type to
+  filter, Up/Down to select, Enter to run. Opening it resets the query.
+- **F5** START/STOP is accepted only while Processors is the visible tab,
+  metadata is fresh and the selected engine has a non-empty name.
+- **Ctrl+Shift+F** only *arms* FLATTEN ALL when the visible Processors snapshot
+  has at least one open position; the same 5 s arm, 0.8 s press-and-hold and
+  visible confirmation still apply.
+- With keyboard shortcuts disabled, F1/Ctrl+K/F5/Ctrl+Shift+F are inert;
+  **Esc** still cancels an armed flatten/arm and closes an already-open
+  palette/Help.
+- **Sound on alert** emits one `MessageBeep` at most every 5 s while the first
+  alert is warning/danger, and only in the controller (never the observer).
+  Informational `META OFF` does not beep.
+- The first run (no prefs file or `onboarding_seen=0`) opens Help and shows
+  the live checklist; **MARK CHECKLIST SEEN** persists the flag.
 
 ### Connections
 
@@ -729,6 +762,15 @@ and similar ASCII are expected (the name is appended verbatim).
 - Backtester: RUN in an isolated namespace; the tab shows a PID, then
   `completed (exit 0)` and the captured summary. Confirm the live engine's
   snapshot age keeps advancing and `tasklist` shows no second `hft_mvp`.
+- UI-P2 offline: with no engine, run at 1280x900 and 1480x900 and cycle
+  100/125/150%. The title/status group, all seven nav labels, Processors
+  controls and the wrapped bridge sentence must fit without horizontal
+  clipping; the glossary scrolls to `REPLAY`. F1 opens/closes Help, Ctrl+K
+  opens the palette with an empty query, typing filters, Enter navigates
+  (never trades) and Esc closes. MARK CHECKLIST SEEN, font/HC/compact,
+  detached Chart/Orders and their positions must survive a clean restart.
+  F5 and Ctrl+Shift+F must be no-ops while `META OFF`/`armed no`; the palette
+  must still show no trading command.
 - Single controller: start a second `hft_ui.exe` with the same namespace; it
   must show `OBSERVER`, disable its controls and not advance its command ring.
 - UI-induced engine latency: compare latency metrics with UI open vs closed;
@@ -793,6 +835,16 @@ and similar ASCII are expected (the name is appended verbatim).
   flag found in the export. The final Trades Discovery check stays in the live
   terminal/broker session after market open. Probe latency is session-only and
   is not persisted.
+- Detached Chart/Orders are ImGui top-level windows inside the single `hft_ui`
+  Win32 window; OS multi-viewport and true multi-monitor windows are not
+  enabled. Move/resize the whole UI window across monitors; panel positions
+  persist in `hft_ui_layout.ini`. Window reset takes effect at the next launch.
+- UI-P2 does not implement SMTP or Telegram delivery; those belong to S23
+  Alerts, which remains out of scope. Sound is a local `MessageBeep` only.
+- F5 and Ctrl+Shift+F are no-ops without fresh meta v1; Ctrl+Shift+F arms a
+  consequence but never bypasses the visible press-and-hold confirmation.
+  The command palette intentionally has no trading command and never becomes
+  a second control path.
 - Connectors (S25) is an offline descriptor/template surface: it opens no
   socket, reads no credential and persists nothing. `native` rows point at
   adapters already in this repository (IC Markets cFIX, cTrader, generic
