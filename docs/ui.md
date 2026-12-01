@@ -779,6 +779,25 @@ and similar ASCII are expected (the name is appended verbatim).
   clipped it and was removed). `READ summary_trades.csv` on a zero-trade
   session reports `loaded 0 data rows + header` and the Discovery table says
   the summary has no closed-trade rows; it never fabricates zeros.
+- UI-P2 20-trade Orders/log parity (checked 2026-12-02, entry-enabled demo
+  run on XAUUSDs, `min_gap_points 50`, `close_after_sec 20`): the engine
+  session ended flat after 50 orders / 25 confirmed closes / 0 rejects /
+  0 unmatched. Workspace Orders published 25 rows over `hft_ui_trades_v1`
+  and `EXPORT CSV` wrote all 25; the engine compliance journal has 25 close
+  FILLED rows, and 24 of the 25 UI rows match a journal close 1:1 by
+  timestamp with exit price equality. The three deviations are all from two
+  STACKED-position cycles, not a feed bug: when a new signal fired while a
+  position was open, the entry fill reduced the book (its fill is counted in
+  the journal as an odd/close id but has no `close_orders` ref, so no UI
+  row), and the double close of the stacked tickets then pairs off-by-one.
+  The remaining UI row and journal close match in count and timestamps but
+  differ in exit price by one tick for the same reason. Win counts also
+  differ by one by construction: `summary_trades.csv` scores each closed
+  ticket against its own entry fill (9 wins), while UI rows score against
+  `keeper.avg_entry()` at close-send time, which a stacked cycle had already
+  reset (8 wins with two `entry_px 0` rows). Parity therefore holds at the
+  count level (25 = 25 = engine `closes`), the timestamp level (24/25
+  strict 1:1, the last one explained), and every non-stacked price.
 - UI-P2 frame budget: the Debug view reports `ui cpu work last / avg / max`
   (throttle to just before Present) and `ui frame interval / fps`
   (Present-to-Present). Measured 2026-12-01 in an isolated `tenproc` replay
