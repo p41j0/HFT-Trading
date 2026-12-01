@@ -155,14 +155,14 @@ constexpr ImU32 kColMuted = IM_COL32(0x1A, 0x1E, 0x2F, 255);
 constexpr ImU32 kColMutedFg = IM_COL32(0x94, 0xA3, 0xB8, 255);
 constexpr ImU32 kColForeground = IM_COL32(0xF8, 0xFA, 0xFC, 255);
 constexpr ImU32 kColAccent = IM_COL32(0x22, 0xC5, 0x5E, 255);
-constexpr ImU32 kColDestructive = IM_COL32(0xEF, 0x44, 0x44, 255);
+constexpr ImU32 kColDestructive = IM_COL32(0xF2, 0x63, 0x63, 255);
 constexpr ImU32 kColBorder = IM_COL32(0x33, 0x41, 0x55, 255);
 constexpr ImU32 kColWarn = IM_COL32(0xE6, 0xB8, 0x00, 255);
 constexpr ImU32 kColPositive = IM_COL32(0x22, 0xC5, 0x5E, 255);
 constexpr ImU32 kColNegative = IM_COL32(0xF8, 0x71, 0x71, 255);
 constexpr ImU32 kColInfo = IM_COL32(0x38, 0xBD, 0xF8, 255);
 constexpr ImU32 kColWarnFg = IM_COL32(0xF5, 0x9E, 0x0B, 255);
-constexpr ImU32 kColIdle = IM_COL32(0x64, 0x74, 0x8B, 255);
+constexpr ImU32 kColIdle = IM_COL32(0x84, 0x94, 0xAC, 255);
 constexpr ImU32 kColDangerSolid = IM_COL32(0xDC, 0x26, 0x26, 255);
 constexpr ImU32 kColDangerHover = IM_COL32(0xB9, 0x1C, 0x1C, 255);
 constexpr const char* kUiBuild = __DATE__ " " __TIME__;
@@ -179,6 +179,18 @@ bool    g_ui_compact = false;
 bool    g_sound_alerts = false;
 hft::Nanos g_last_beep_ns = 0;
 std::string g_layout_ini_path;
+
+// UI-only frame timing (Debug view). Measured in this process; it is never
+// published to the bridge and never feeds trading decisions.
+struct UiFrameStats {
+    float    last_ms = 0.0f;   // CPU work: frame start -> just before Present
+    float    avg_ms = 0.0f;
+    float    max_ms = 0.0f;
+    float    interval_ms = 0.0f; // rendered frame interval (vsync-bound)
+    std::uint32_t samples = 0;
+    std::uint32_t frames = 0;
+};
+UiFrameStats g_frame_stats;
 
 void build_ui_fonts(float scale) {
     if (!(scale >= 1.0f && scale <= 1.5f)) scale = 1.0f;
@@ -1650,7 +1662,11 @@ bool read_trace_csv(const char* leaf,
         status = "empty: " + path;
         return false;
     }
-    status = "loaded " + std::to_string(rows.size()) + " rows: " + path;
+    const std::size_t data_rows =
+        rows.empty() ? 0 : static_cast<std::size_t>(rows.size() - 1);
+    status = "loaded " + std::to_string(data_rows) +
+             (data_rows == 1 ? " data row" : " data rows") +
+             " + header: " + path;
     return true;
 }
 
@@ -2937,7 +2953,6 @@ void draw_ws_feed_compare(const hft::UiEngineMeta& e, const WsHistory& h,
         if (ImGui::BeginTable("ws_feed_summary", 7,
                               ImGuiTableFlags_Borders |
                                   ImGuiTableFlags_RowBg |
-                                  ImGuiTableFlags_ScrollY |
                                   ImGuiTableFlags_SizingFixedFit)) {
             ImGui::TableSetupColumn("provider a",
                                      ImGuiTableColumnFlags_WidthFixed,
@@ -3214,7 +3229,7 @@ void draw_ws_discovery(const hft::UiEngineMeta& e,
     if (!g_disc_rows.empty()) {
         ImGui::Spacing();
         section_label("SESSION SUMMARY - summary_trades.csv");
-            const auto& header = g_disc_rows[0];
+        const auto& header = g_disc_rows[0];
         std::size_t engine_row = g_disc_rows.size();
         for (std::size_t r = 1; r < g_disc_rows.size(); ++r) {
             if (!g_disc_rows[r].empty() &&
@@ -3224,8 +3239,13 @@ void draw_ws_discovery(const hft::UiEngineMeta& e,
             }
         }
         if (engine_row >= g_disc_rows.size()) {
-            ImGui::TextDisabled("No row for %s in this session summary.",
-                                e.name);
+            if (g_disc_rows.size() <= 1)
+                ImGui::TextDisabled(
+                    "summary_trades.csv has a header but no closed-trade "
+                    "rows (zero-trade session).");
+            else
+                ImGui::TextDisabled("No row for %s in this session summary.",
+                                    e.name);
         } else if (ImGui::BeginTable("ws_disc_session", 2,
                                      ImGuiTableFlags_Borders |
                                          ImGuiTableFlags_RowBg |
@@ -3432,6 +3452,21 @@ void draw_ws_debug(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                       static_cast<double>(s.latency_max_ns) / 1e6);
         row("latency avg / max", buf);
         row("uptime", fmt_uptime_ns(s.uptime_ns));
+        std::snprintf(buf, sizeof(buf), "%.2f / %.2f / %.2f ms",
+                      static_cast<double>(g_frame_stats.last_ms),
+                      static_cast<double>(g_frame_stats.avg_ms),
+                      static_cast<double>(g_frame_stats.max_ms));
+        row("ui cpu work last / avg / max", buf);
+        std::snprintf(buf, sizeof(buf), "%.2f ms (%.1f fps)",
+                      static_cast<double>(g_frame_stats.interval_ms),
+                      g_frame_stats.interval_ms > 0.05f
+                          ? 1000.0 / static_cast<double>(
+                                         g_frame_stats.interval_ms)
+                          : 0.0);
+        row("ui frame interval / fps", buf);
+        std::snprintf(buf, sizeof(buf), "%u frames / %u processors",
+                      g_frame_stats.samples, m.engine_count);
+        row("ui frames sampled", buf);
         row("snapshot processor",
             std::string(proc_kind_text(s.proc_kind)) + " " + s.proc_name +
                 " / " + s.proc_symbol);
@@ -5724,6 +5759,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     bool done = false;
     auto last_frame = std::chrono::steady_clock::now();
+    auto prev_frame_end = last_frame;
     // 0 Dashboard, 1 Processors, 2 Connections, 3 Orders / Audit,
     // 4 Backtester, 5 Processor workspace, 6 Options
     g_ws_pending_view = g_opts.ws_view;
@@ -5739,14 +5775,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         }
         if (done) break;
 
-        const auto now = std::chrono::steady_clock::now();
-        const float dt_ms =
-            std::chrono::duration<float, std::milli>(now - last_frame).count();
-        if (dt_ms < 15.0f) Sleep(2); // ~60 fps cap, non-blocking wait
-        if (std::chrono::duration<float, std::milli>(
-                std::chrono::steady_clock::now() - last_frame).count() < 15.0f)
-            continue;
-        last_frame = now;
+        // Frame pacing is vsync-driven: Present(1, 0) blocks until the
+        // compositor's next refresh (~16.7 ms at 60 Hz). An extra Sleep here
+        // only shifted the render off the vblank boundary and halved the rate
+        // (measured 33 ms frames), so no software wait is applied.
+        const auto frame_start = std::chrono::steady_clock::now();
+        last_frame = frame_start;
 
         const hft::Nanos ui_now = hft::now_ns();
         ui_reader.ensure(ui_now);
@@ -6006,7 +6040,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                        static_cast<double>(bridge_ms), ui_now);
 
         // ---- Content area ------------------------------------------------
-        const float status_h = 28.0f * g_font_scale;
+        const float status_h = 52.0f * g_font_scale;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float content_h = avail.y - status_h - 8.0f > 120.0f
                                     ? avail.y - status_h - 8.0f
@@ -7194,7 +7228,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         format_utc(live ? s.ts_ns
                         : static_cast<std::uint64_t>(ui_now),
                    utc, sizeof(utc));
-        char status[640];
+        char status1[512];
+        char status2[512];
         if (meta_fresh && M.engine_count > 0) {
             std::uint32_t pick = 0;
             for (std::uint32_t i = 0; i < M.engine_count; ++i)
@@ -7214,15 +7249,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 !se.slow.connected ? "down"
                                    : (se.slow.subscribed ? "ok" : "wait");
             std::snprintf(
-                status, sizeof(status),
-                "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  %s %s  |  engine %s  "
-                "|  up %s  |  PID %u  |  bridge %s  |  FAST %s %s %s / "
-                "SLOW %s %s %s  |  space %dms  |  signals %llu  |  "
-                "orders %llu  |  %s",
+                status1, sizeof(status1),
+                "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  %s %s  |  "
+                "engine %s  |  up %s  |  PID %u  |  bridge %s",
                 g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
                 M.env, M.mode, se.name,
                 fmt_uptime_ns(s.uptime_ns).c_str(), M.pid,
-                fmt_age_ms(bridge_ms).c_str(),
+                fmt_age_ms(bridge_ms).c_str());
+            std::snprintf(
+                status2, sizeof(status2),
+                "FAST %s %s %s  /  SLOW %s %s %s  |  spacing %dms  |  "
+                "signals %llu  |  orders %llu  |  %s",
                 se.fast.source[0] ? se.fast.source : "-",
                 fast_link, fast_age.c_str(),
                 se.slow.source[0] ? se.slow.source : "-",
@@ -7231,16 +7268,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 static_cast<unsigned long long>(se.signals),
                 static_cast<unsigned long long>(s.orders_sent), utc);
         } else {
-            std::snprintf(status, sizeof(status),
+            std::snprintf(status1, sizeof(status1),
                           "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  v2 "
                           "bridge  |  ticks %llu  |  orders %llu  |  %s",
                           g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
                           static_cast<unsigned long long>(s.ticks_popped),
                           static_cast<unsigned long long>(s.orders_sent), utc);
+            status2[0] = '\0';
         }
+        const float status_y = 5.0f * g_font_scale;
         ImGui::SetCursorPosX(12);
-        ImGui::SetCursorPosY(5);
-        ImGui::TextUnformatted(status);
+        ImGui::SetCursorPosY(status_y);
+        ImGui::TextUnformatted(status1);
+        if (status2[0] != '\0') {
+            ImGui::SetCursorPosX(12);
+            ImGui::SetCursorPosY(status_y + ImGui::GetTextLineHeight() +
+                                 2.0f * g_font_scale);
+            ImGui::TextUnformatted(status2);
+        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
@@ -7291,11 +7336,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
         ImGui::Render();
 
+        // CPU work for this frame, measured before Present() blocks on vsync.
+        const float work_ms = std::chrono::duration<float, std::milli>(
+                                  std::chrono::steady_clock::now() -
+                                  frame_start).count();
+        g_frame_stats.last_ms = work_ms;
+        if (g_frame_stats.samples == 0)
+            g_frame_stats.avg_ms = work_ms;
+        else
+            g_frame_stats.avg_ms += (work_ms - g_frame_stats.avg_ms) * 0.05f;
+        if (work_ms > g_frame_stats.max_ms) g_frame_stats.max_ms = work_ms;
+        ++g_frame_stats.samples;
+        ++g_frame_stats.frames;
+
         const float clear[4] = {0.008f, 0.024f, 0.090f, 1.0f};
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_pSwapChain->Present(1, 0); // vsync ≈ 60 fps
+        g_pSwapChain->Present(1, 0);
+        // Rendered frame interval (includes vsync + throttle). This is the
+        // rate the operator actually sees; work_ms above is the CPU part.
+        const auto frame_end = std::chrono::steady_clock::now();
+        const float interval_ms = std::chrono::duration<float, std::milli>(
+                                      frame_end - prev_frame_end).count();
+        prev_frame_end = frame_end;
+        if (interval_ms > 0.0f && interval_ms < 1000.0f)
+            g_frame_stats.interval_ms = interval_ms; // vsync-bound rate
     }
 
     save_ui_options(); // persist layout choices (UI-only, outside the repo)

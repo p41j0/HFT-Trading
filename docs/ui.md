@@ -251,7 +251,9 @@ there is still exactly one control path.
   **All engines** switch and the shared text filter.
 - **Debug** — raw bridge values (namespace/role, snapshot/meta age, build,
   PID, mode/env/account, point, engine counters and guards, both feed records,
-  symbol book) and a paused **PER-TICK GATE MATRIX** with fast/slow bid-ask,
+  symbol book, plus UI-only `ui cpu work` and `ui frame interval / fps`
+  measured in this process and never published to the bridge) and a paused
+  **PER-TICK GATE MATRIX** with fast/slow bid-ask,
   mid shift, buy/sell gap, strategy threshold, spread, TPS, tick age,
   entries-enabled/paused, execution/slippage guards and final PASS/BLOCK.
   **EXPORT CSV** writes the captured tick, not a synthetic one. No passwords
@@ -762,8 +764,8 @@ and similar ASCII are expected (the name is appended verbatim).
 - Backtester: RUN in an isolated namespace; the tab shows a PID, then
   `completed (exit 0)` and the captured summary. Confirm the live engine's
   snapshot age keeps advancing and `tasklist` shows no second `hft_mvp`.
-- UI-P2 offline: with no engine, run at 1280x900 and 1480x900 and cycle
-  100/125/150%. The title/status group, all seven nav labels, Processors
+- UI-P2 offline: with no engine, run at 1280x900, 1480x900 and 1920x1000 and
+  cycle 100/125/150%. The title/status group, all seven nav labels, Processors
   controls and the wrapped bridge sentence must fit without horizontal
   clipping; the glossary scrolls to `REPLAY`. F1 opens/closes Help, Ctrl+K
   opens the palette with an empty query, typing filters, Enter navigates
@@ -771,6 +773,27 @@ and similar ASCII are expected (the name is appended verbatim).
   detached Chart/Orders and their positions must survive a clean restart.
   F5 and Ctrl+Shift+F must be no-ops while `META OFF`/`armed no`; the palette
   must still show no trading command.
+- UI-P2 live trace views (checked 2026-12-01 on the XAUUSDs safe run): after
+  `READ summary_feed.csv` the SESSION SUMMARY table shows its header and the
+  FastFeed/QuoDemo row in full (the earlier `ScrollY`-without-height table
+  clipped it and was removed). `READ summary_trades.csv` on a zero-trade
+  session reports `loaded 0 data rows + header` and the Discovery table says
+  the summary has no closed-trade rows; it never fabricates zeros.
+- UI-P2 frame budget: the Debug view reports `ui cpu work last / avg / max`
+  (throttle to just before Present) and `ui frame interval / fps`
+  (Present-to-Present). Measured 2026-12-01 in an isolated `tenproc` replay
+  namespace with 8 rail processors and 10 strategy tabs: cpu work 1.41 ms avg
+  (1.21-1.52 ms samples, 25 ms max) and a 10.97 ms frame interval (91 fps);
+  frame pacing is vsync-only because an added software wait moved the render
+  off the vblank boundary and produced 33 ms frames. These are UI-side numbers
+  kept out of the bridge; they are not a hard real-time guarantee and depend on
+  the host, refresh rate and whether the window is focused/minimized.
+- Contrast: by sRGB relative-luminance calculation, the text tokens
+  (`foreground`, `mutedFg`, `positive`, `negative`, `info`, `warnFg`, `idle`,
+  `warn`, `destructive`, high-contrast disabled) are at least 4.5:1 on
+  background/primary/secondary/card/muted; the tightest pair is
+  destructive/secondary at 4.70:1. Hold-button text on danger-solid is 4.62:1.
+  `border` is a non-text separator and is not claimed as a 3:1 UI boundary.
 - Single controller: start a second `hft_ui.exe` with the same namespace; it
   must show `OBSERVER`, disable its controls and not advance its command ring.
 - UI-induced engine latency: compare latency metrics with UI open vs closed;
