@@ -169,15 +169,25 @@ Nilai eksplisit yang bukan angka atau negatif = fatal exit `2`, juga divalidasi
 atau dicetak di `--check-config` sebagai baris
 `pair <SYM>: confirm=...ms moneyTP=... moneySL=...`.
 
-Slot/grid/basket PairSpec, dinyatakan apa adanya: satu pair live per engine
-strategi (`pair_open` memblokir entry kedua sampai pair jurnalnya flat); satu
-pair memakai dua slot `max_open_positions` dan dua tiket broker, dan entry
-ditolak bila anggaran slot simbol < 2. Entry bersifat event-driven — **tidak
-ada** grid, martingale, atau averaging-down. Exit adalah basket exit: menutup
-satu kaki menutup twin-nya pada pass yang sama, dan target combined-gap/money
-memakai mark kedua kaki. `close_all_positions` tetap menutup **semua** tiket
-pada engine itu karena akun hedging dapat membawa tiket manual/orphan/hasil
-recovery; pembersihan itu adalah pengaman, bukan mode entry grid.
+Slot/grid/basket PairSpec (S13, TwoLeg klasik): `pair_slots` (integer 1..8,
+default 1) mengizinkan N pair live per simbol — buku slot disimpan di
+strategi, dikunci oleh id order utama, dan tiap slot keluar pada combined-gap
+miliknya sendiri. `pair_slot_wait_ms` (0..600000, default 0) adalah
+WaitBeforeNewSlot: sinyal baru ditahan selama itu sejak pembukaan slot
+sebelumnya (timer dicap tick evaluasi). `pair_slot_dd_points` (0..1e9,
+default 0 = off) adalah DrawdownPerSlot: penurunan combined points slot dari
+puncaknya yang memaksa penutupan slot itu saja dan melatch pemblokiran slot
+baru sampai restart (exit terbuka tetap berjalan). Semua key menerima
+override `<SYMBOL>.`; nilai tidak valid = fatal exit 2 dan tercantum di baris
+`pair <SYM>: ... slots=... wait=...ms slotDD=...pt` pada `--check-config`.
+Recovery mengadopsi ulang setiap pair berjurnal sebagai slot tersendiri.
+Satu pair tetap memakai dua slot `max_open_positions` dan dua tiket broker;
+`pair_slots=1` + wait 0 + dd 0 mempertahankan perilaku lama persis. Tidak ada
+martingale atau averaging-down: ukuran slot tetap lot config. Exit adalah
+basket exit: menutup satu kaki menutup twin-nya pada pass yang sama.
+`close_all_positions` tetap menutup **semua** tiket pada engine itu karena
+akun hedging dapat membawa tiket manual/orphan/hasil recovery; pembersihan
+itu adalah pengaman, bukan mode entry grid.
 
 Proteksi eksekusi (Fase 0; latch sampai engine restart, exit tetap jalan):
 `exec_guard_enabled`, `exec_guard_threshold_ms`, `exec_guard_max_total`,

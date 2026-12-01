@@ -2631,6 +2631,81 @@ int main() {
         CHECK(pair_money_exit(-6.0, 0.0, 5.0) == PairMoneyExit::StopLoss);
     }
 
+    // 38d. S13 pair slots/grid: N live pairs keyed by order id, per-slot
+    //      combined exit, and the legacy single-pair contract at slots=1.
+    {
+        TwoLegSpreadStrategy single(2, 3, "EURUSD", 1000, 25, 20, 1);
+        single.on_tick(make_tick(2, 108450000, 108452000));
+        auto bb = make_tick(3, 108530000, 108532000);
+        bb.receive_ts_ns = 1000000000;
+        single.on_tick(bb);
+        auto s1 = single.poll_signal();
+        CHECK(s1.has_value());
+        // Legacy begin_pair()/end_pair() without an id still works and the
+        // strategy re-arms only after end_pair.
+        single.begin_pair(0, 108500000);
+        CHECK(single.pair_open());
+        CHECK(!single.poll_signal().has_value());
+        single.on_tick(make_tick(2, 108450000, 108452000));
+        single.on_tick(bb);
+        CHECK(!single.poll_signal().has_value()); // pair_open blocks re-entry
+        single.end_pair();
+        CHECK(!single.pair_open());
+
+        // Two slots: each slot exits on its own entry gap; the strategy
+        // accepts a second signal once one slot is live (cap 2).
+        TwoLegSpreadStrategy dual(2, 3, "EURUSD", 1000, 25, 20, 1,
+                                  0 /*confirm*/, 2 /*slots*/);
+        dual.on_tick(make_tick(2, 108450000, 108452000));
+        bb.receive_ts_ns = 1000000000;
+        dual.on_tick(bb);
+        auto sig_a = dual.poll_signal();
+        CHECK(sig_a.has_value());
+        dual.begin_pair(1001, 0, 108500000);
+        CHECK(dual.pair_open());
+        CHECK(dual.slot_count() == 1);
+        // A second signal fires even though a pair is live (slot 2 of 2).
+        bb.receive_ts_ns = 1100000000;
+        dual.on_tick(bb);
+        auto sig_b = dual.poll_signal();
+        CHECK(sig_b.has_value());
+        dual.begin_pair(1002, 0, 108501000);
+        CHECK(dual.slot_count() == 2);
+        // Cap reached: no further signal.
+        bb.receive_ts_ns = 1200000000;
+        dual.on_tick(bb);
+        CHECK(!dual.poll_signal().has_value());
+        // Per-slot accessors and keyed close.
+        CHECK(dual.slot_kind(1001) == 0);
+        CHECK(dual.slot_entry_gap(1001) == 108500000);
+        CHECK(dual.slot_entry_gap(1002) == 108501000);
+        dual.end_pair(1001);
+        CHECK(dual.slot_count() == 1);
+        CHECK(dual.slot_entry_gap(0) == 108501000); // fallback: newest slot
+        dual.end_pair(1002);
+        CHECK(!dual.pair_open());
+
+        // WaitBeforeNewSlot: a new signal is suppressed until the wait has
+        // elapsed since the previous open (stamped by evaluating ticks).
+        TwoLegSpreadStrategy wait(2, 3, "EURUSD", 1000, 25, 20, 1,
+                                  0 /*confirm*/, 2 /*slots*/,
+                                  1000000000 /*1 s wait*/);
+        auto wa = make_tick(2, 108450000, 108452000);
+        wa.receive_ts_ns = 1000000000;
+        wait.on_tick(wa);
+        bb.receive_ts_ns = 1000000000;
+        wait.on_tick(bb);
+        CHECK(wait.poll_signal().has_value());
+        wait.begin_pair(2001, 0, 108500000);
+        wait.end_pair(2001); // slot closed; wait now applies
+        bb.receive_ts_ns = 1300000000; // 0.3 s after open: blocked
+        wait.on_tick(bb);
+        CHECK(!wait.poll_signal().has_value());
+        bb.receive_ts_ns = 2100000000; // 1.1 s after open: allowed
+        wait.on_tick(bb);
+        CHECK(wait.poll_signal().has_value());
+    }
+
     // 39. Trading schedule: UTC working hours, weekdays, overnight and news.
     {
         int minute = 0;

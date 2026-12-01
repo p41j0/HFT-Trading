@@ -478,11 +478,18 @@ attach and live fills are not tested).
   live marks, bypasses the per-leg MaxTP arming latch and is not
   shifted by `smart_close_adjust_tpsl`; it still honours MinOrderTime /
   Randomized Closure, a retry after a rejected close, and an in-flight close.
-  Pair-slot/grid/basket semantics, stated honestly: one live pair per strategy
-  engine (the strategy's `pair_open` gate blocks a second entry until its
-  journaled pair is flat), each pair consumes two `max_open_positions` slots /
-  two broker tickets, and entry is event-driven - there is NO grid, martingale
-  or averaging-down mode. The exit is a basket exit: closing one leg closes its
+  Pair-slot/grid/basket semantics (S13): `pair_slots` (1..8, default 1)
+  allows N live pairs per symbol through a slot book keyed by the primary
+  order id - each slot exits on its own combined gap;
+  `pair_slot_wait_ms` (WaitBeforeNewSlot) holds the next signal until the
+  wait elapses since the previous open; `pair_slot_dd_points`
+  (DrawdownPerSlot) closes a slot whose combined points fall the configured
+  distance below its peak and latches new slots off until restart. All keys
+  accept `<SYMBOL>.` overrides and fail closed on malformed values.
+  `pair_slots=1` keeps the historical one-pair-per-engine behaviour exactly.
+  Each pair still consumes two `max_open_positions` slots / two broker
+  tickets, and entry is event-driven - there is NO martingale or
+  averaging-down mode. The exit is a basket exit: closing one leg closes its
   twin in the same pass, and the combined-gap/money thresholds use both legs'
   marks. `close_all_positions` still walks every open ticket because hedging
   accounts can carry manual/orphan/recovered tickets; those are safety-closed,

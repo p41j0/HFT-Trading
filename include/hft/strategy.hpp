@@ -333,6 +333,16 @@ private:
 // entry detection.
 class TwoLegSpreadStrategy final : public IStrategy {
 public:
+    // S13 slots/grid: up to `pair_slots` live pairs per symbol. The pair
+    // book is keyed by the engine's primary order id so each slot exits on
+    // its own combined gap; a new slot additionally waits `slot_wait_ns`
+    // since the previous open (WaitBeforeNewSlot). Defaults keep the
+    // historical one-pair-per-engine behaviour exactly.
+    struct PairSlot {
+        std::uint64_t pair_id      = 0; // primary engine order id
+        int           kind         = 0; // 0 = A cheap, 1 = B cheap
+        Px            entry_gap    = 0; // locked entry gap in Px
+    };
     TwoLegSpreadStrategy(std::uint32_t venue_a,       // broker A (venue 2)
                          std::uint32_t venue_b,       // broker B (venue 3)
                          const char*   symbol,
@@ -340,7 +350,9 @@ public:
                          std::int64_t  min_gap_points,    // InpSelisih (0.80 -> pts)
                          std::int64_t  max_spread_points, // both legs
                          Lots          lot_micro,
-                         Nanos         confirm_ns = 0);  // S13 GapConfirmation
+                         Nanos         confirm_ns = 0,    // S13 GapConfirmation
+                         int           pair_slots = 1,    // S13 slots
+                         Nanos         slot_wait_ns = 0); // S13 WaitBeforeNewSlot
 
     void on_tick(const TickData& tick) override;
     std::optional<Signal> poll_signal() override;
@@ -365,18 +377,76 @@ public:
     const char* symbol_name() const override { return symbol_; }
 
     // Hedge-pair lifecycle (called by main once the pair is live / closed).
-    void begin_pair() { pair_open_ = true; }
+    void begin_pair() { open_slot(0, 0, 0); }
     // R-01: restore a pair journaled before a restart, including its locked
     // entry gap so the combined exit remains correct.
     void begin_pair(int kind, Px entry_gap) noexcept {
-        pair_kind_      = kind;
-        pair_entry_gap_ = entry_gap;
-        pair_open_      = true;
+        open_slot(0, kind, entry_gap);
     }
-    void end_pair() { pair_open_ = false; }
-    int pair_kind() const noexcept { return pair_kind_; }
-    Px  pair_entry_gap() const noexcept { return pair_entry_gap_; }
-    bool pair_open() const noexcept { return pair_open_; }
+    // S13 slots: pair id keyed slot book. id 0 collapses to the legacy
+    // single pair (a second open with id 0 is refused while one is live).
+    void begin_pair(std::uint64_t pair_id, int kind, Px entry_gap) noexcept {
+        open_slot(pair_id, kind, entry_gap);
+    }
+    void end_pair() { slots_.clear(); }
+    void end_pair(std::uint64_t pair_id) noexcept {
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i].pair_id == pair_id || pair_id == 0) {
+                slots_.erase(slots_.begin() +
+                             static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+    }
+    // Newest slot's kind/gap keep the legacy accessors meaningful; the
+    // combined-exit path reads the slot matching its pair id through
+    // slot_kind()/slot_entry_gap().
+    int pair_kind() const noexcept {
+        return slots_.empty() ? 0 : slots_.back().kind;
+    }
+    Px pair_entry_gap() const noexcept {
+        return slots_.empty() ? 0 : slots_.back().entry_gap;
+    }
+    bool pair_open() const noexcept { return !slots_.empty(); }
+    int  slot_kind(std::uint64_t pair_id) const noexcept {
+        for (const auto& s : slots_)
+            if (s.pair_id == pair_id) return s.kind;
+        return slots_.empty() ? 0 : slots_.back().kind;
+    }
+    Px slot_entry_gap(std::uint64_t pair_id) const noexcept {
+        for (const auto& s : slots_)
+            if (s.pair_id == pair_id) return s.entry_gap;
+        return slots_.empty() ? 0 : slots_.back().entry_gap;
+    }
+    std::size_t slot_count() const noexcept { return slots_.size(); }
+    int         slot_cap()    const noexcept { return slot_cap_; }
+
+private:
+    void open_slot(std::uint64_t pair_id, int kind, Px entry_gap) noexcept {
+        // id 0 keeps the legacy single-pair contract: a second open with
+        // id 0 while one is live would double-count the same unnamed pair.
+        // Legacy begin_pair() passes kind=0/gap=0: keep the values captured
+        // at signal emission instead of overwriting the locked gap with 0.
+        if (!slots_.empty()) {
+            if (pair_id == 0) return;
+            for (const auto& s : slots_)
+                if (s.pair_id == pair_id) return; // already tracked
+            if (static_cast<int>(slots_.size()) >= slot_cap_) return;
+        }
+        PairSlot slot{pair_id, kind, entry_gap};
+        if (slots_.empty() && pair_id == 0) {
+            slot.kind = pair_kind_;
+            slot.entry_gap = pair_entry_gap_;
+            if (slot.entry_gap == 0) slot.entry_gap = entry_gap;
+        }
+        if (slot.entry_gap == 0 && entry_gap == 0 && !slots_.empty()) {
+            slot.entry_gap = slots_.back().entry_gap;
+        }
+        slots_.push_back(slot);
+        last_open_ns_ = eval_ns_ != 0 ? eval_ns_ : last_open_ns_;
+        pair_open_    = true;
+    }
+
+public:
 
 private:
     void evaluate();
@@ -398,8 +468,13 @@ private:
     std::uint64_t         ticks_seen_      = 0;
     std::optional<Signal> pending_;
 
-    // hedge pair state (armed at signal emission, frozen by begin_pair)
-    bool        pair_open_       = false;
+    // hedge pair state: S13 slot book keyed by engine order id. A signal is
+    // emitted only while slots_.size() < slot_cap_ and the wait has elapsed.
+    std::vector<PairSlot> slots_;
+    int                   slot_cap_     = 1;
+    Nanos                 slot_wait_ns_ = 0;
+    Nanos                 last_open_ns_ = 0;
+    bool        pair_open_       = false; // legacy mirror of !slots_.empty()
     int         pair_kind_       = 0; // 0 = A cheap (buy A/sell B), 1 = B cheap
     Px          pair_entry_gap_  = 0; // locked entry gap in Px
     bool        use_microprice_ = false;

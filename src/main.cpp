@@ -170,6 +170,19 @@ struct SymbolEngine {
     // >= pair_tp_money, SL at <= -pair_sl_money; the SL is the hard floor.
     double        pair_tp_money    = 0.0;
     double        pair_sl_money    = 0.0;
+    // S13 slots/grid engine mirror. pair_slots = live pairs allowed for this
+    // symbol (the strategy enforces the same cap); pair_slot_dd_x =
+    // DrawdownPerSlot in points measured from a slot's peak favorable move
+    // (0 = off); a tripped slot latches pair_slot_dd_tripped until restart.
+    int           pair_slots       = 1;
+    double        pair_slot_dd_x   = 0.0;
+    bool          pair_slot_dd_tripped = false;
+    struct SlotDDState {                 // DrawdownPerSlot tracker
+        std::uint64_t pair_id = 0;
+        double        peak_pts = 0.0;
+        bool          tripped  = false;
+    };
+    SlotDDState   pair_slot_state{};
     ExecutionGuard exec_guard;             // own-trades slow-fill pause
     SlippageGuard  slip_guard;             // own-trades excess-slip pause
     HoldPolicy     hold_policy;            // MinOrderTime + random close delay
@@ -1699,9 +1712,12 @@ int main(int argc, char** argv) {
     // --check-config exits so a malformed risk floor cannot hide until the
     // first order.
     struct PairSettings {
-        Nanos  confirm_ns = 0;
-        double tp_money   = 0.0;
-        double sl_money   = 0.0;
+        Nanos  confirm_ns     = 0;
+        double tp_money       = 0.0;
+        double sl_money       = 0.0;
+        int    slots          = 1;   // S13 pair_slots
+        Nanos  slot_wait_ns   = 0;   // S13 pair_slot_wait_ms
+        double slot_dd_points = 0.0; // S13 pair_slot_dd_points (0 = off)
     };
     std::map<std::string, PairSettings> pair_settings;
     for (const auto& nm : symbol_names) {
@@ -1725,10 +1741,44 @@ int main(int argc, char** argv) {
                         "and pair_tp_money/pair_sl_money >= 0\n", pf.c_str());
             return 2;
         }
+        // S13 slots/grid. Fail closed on malformed values like the other
+        // pair keys; slots=1 + wait=0 + dd=0 is the exact legacy behaviour.
+        double slots_d = 1.0;
+        double wait_ms = 0.0;
+        double slot_dd = 0.0;
+        if (!strict_config_number(cfg.raw, pf + "pair_slots", 1.0, slots_d) ||
+            !strict_config_number(cfg.raw, pf + "pair_slot_wait_ms", 0.0,
+                                  wait_ms) ||
+            !strict_config_number(cfg.raw, pf + "pair_slot_dd_points", 0.0,
+                                  slot_dd)) {
+            std::printf("FATAL config: %spair_slots/pair_slot_wait_ms/"
+                        "pair_slot_dd_points must be finite numbers\n",
+                        pf.c_str());
+            return 2;
+        }
+        const double slots_r = std::round(slots_d);
+        if (slots_r < 1.0 || slots_r > 8.0 || slots_r != slots_d) {
+            std::printf("FATAL config: %spair_slots must be an integer "
+                        "1..8\n", pf.c_str());
+            return 2;
+        }
+        if (wait_ms < 0.0 || wait_ms > 600000.0) {
+            std::printf("FATAL config: %spair_slot_wait_ms must be "
+                        "0..600000\n", pf.c_str());
+            return 2;
+        }
+        if (slot_dd < 0.0 || slot_dd > 1e9) {
+            std::printf("FATAL config: %spair_slot_dd_points must be "
+                        "0..1e9\n", pf.c_str());
+            return 2;
+        }
         PairSettings ps;
         ps.confirm_ns = static_cast<Nanos>(std::llround(confirm_ms * 1e6));
         ps.tp_money   = tp_money;
         ps.sl_money   = sl_money;
+        ps.slots      = static_cast<int>(slots_r);
+        ps.slot_wait_ns = static_cast<Nanos>(std::llround(wait_ms * 1e6));
+        ps.slot_dd_points = slot_dd;
         pair_settings[nm] = ps;
     }
 
@@ -2086,13 +2136,17 @@ int main(int argc, char** argv) {
         }
         for (const auto& [nm, ps] : pair_settings) {
             if (ps.confirm_ns == 0 && ps.tp_money == 0.0 &&
-                ps.sl_money == 0.0)
+                ps.sl_money == 0.0 && ps.slots == 1 &&
+                ps.slot_wait_ns == 0 && ps.slot_dd_points == 0.0)
                 continue;
             std::printf("  pair %-9s: confirm=%.0fms moneyTP=%.2f "
-                        "moneySL=%.2f\n",
+                        "moneySL=%.2f slots=%d wait=%.0fms "
+                        "slotDD=%.1fpt\n",
                         nm.c_str(),
                         static_cast<double>(ps.confirm_ns) / 1e6,
-                        ps.tp_money, ps.sl_money);
+                        ps.tp_money, ps.sl_money, ps.slots,
+                        static_cast<double>(ps.slot_wait_ns) / 1e6,
+                        ps.slot_dd_points);
         }
         if (!strategy_override_values.empty()) {
             std::printf("  override   : %zu key(s) from %s\n",
@@ -2520,7 +2574,12 @@ int main(int argc, char** argv) {
                     e->strat = std::make_unique<TwoLegSpreadStrategy>(
                         cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(),
                         point_px, gap_i, spread_i, lot_i,
-                        pair_cfg.confirm_ns);
+                        pair_cfg.confirm_ns, pair_cfg.slots,
+                        pair_cfg.slot_wait_ns);
+                    // S13 slots: engine-side mirror for the entry gate and
+                    // DrawdownPerSlot book (points from the entry gap).
+                    e->pair_slots      = pair_cfg.slots;
+                    e->pair_slot_dd_x  = pair_cfg.slot_dd_points;
                 }
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
                                           "combined_gap");
@@ -6085,12 +6144,17 @@ int main(int argc, char** argv) {
                                                TwoLegSpreadStrategy*>(
                                                pit->prim_eng->strat.get())) {
                                     pair_kind = tl->pair_kind();
-                                    tl->begin_pair(pair_kind, entry_gap);
+                                    // S13 slots: key the slot by the pair's
+                                    // primary order id so N slots can be
+                                    // live and exit independently.
+                                    tl->begin_pair(pit->primary_id,
+                                                   pair_kind, entry_gap);
                                     if (pit->mir_eng != nullptr)
                                         if (auto* tl2 = dynamic_cast<
                                                 TwoLegSpreadStrategy*>(
                                                 pit->mir_eng->strat.get()))
-                                            tl2->begin_pair(pair_kind,
+                                            tl2->begin_pair(pit->primary_id,
+                                                            pair_kind,
                                                             entry_gap);
                                 }
                                 pit->prim_eng->pair_id = pit->primary_id;
@@ -6415,6 +6479,7 @@ int main(int argc, char** argv) {
                             hidden_partner->pair_id = 0;
                         eng->pair_id = 0;
                     }
+                    const std::uint64_t closed_pair_id = eng->pair_id;
                     eng->close_allowed_ns = 0;
                     eng->pair_armed = false;
                     eng->pair_locked = false;
@@ -6495,7 +6560,7 @@ int main(int argc, char** argv) {
                     } else if (eng->stg_type == "twoleg") {
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 eng->strat.get()))
-                            tl->end_pair();
+                            tl->end_pair(closed_pair_id);
                     }
                 }
                 metrics_snap.fills.fetch_add(1, std::memory_order_relaxed);
@@ -6940,10 +7005,12 @@ int main(int argc, char** argv) {
                     } else {
                         if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                                 pa->strat.get()))
-                            tl->begin_pair(pr.pair_kind, pr.entry_gap);
+                            tl->begin_pair(pr.pair_id, pr.pair_kind,
+                                           pr.entry_gap);
                         if (auto* tl2 = dynamic_cast<TwoLegSpreadStrategy*>(
                                 pb->strat.get()))
-                            tl2->begin_pair(pr.pair_kind, pr.entry_gap);
+                            tl2->begin_pair(pr.pair_id, pr.pair_kind,
+                                            pr.entry_gap);
                     }
                     pa->pair_partner = pb;
                     pb->pair_partner = pa;
@@ -7194,6 +7261,57 @@ int main(int argc, char** argv) {
                 // independently of the points target and leg arming, so a
                 // widening (or already profitable) pair cannot run past the
                 // operator's hard money floor.
+                // S13 DrawdownPerSlot: per pair slot, the adverse move in
+                // points from the slot's peak favorable combined move. A
+                // breach force-closes that slot and latches new slots off
+                // until restart (WP7 DrawdownPerSlot semantics; 0 = off).
+                if (eng->pair_slot_dd_x > 0.0 && eng->pair_id != 0 &&
+                    eng->stg_type == "twoleg" && eng->pair_locked) {
+                    auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                        eng->strat.get());
+                    if (tl != nullptr) {
+                        const int kind = tl->slot_kind(eng->pair_id);
+                        const Px gap = tl->slot_entry_gap(eng->pair_id);
+                        if (gap > 0) {
+                            // same unwind formula as dev_metric, scoped to
+                            // this slot's kind using the live leg marks.
+                            const Px unwind = kind == 0
+                                ? (tl->last_b_ask() - tl->last_a_bid())
+                                : (tl->last_a_ask() - tl->last_b_bid());
+                            const double combined_pts =
+                                static_cast<double>(gap - unwind) /
+                                static_cast<double>(point_px);
+                            auto& st = eng->pair_slot_state;
+                            if (st.pair_id != eng->pair_id) {
+                                st.pair_id = eng->pair_id;
+                                st.peak_pts = combined_pts;
+                                st.tripped = false;
+                            } else if (combined_pts > st.peak_pts) {
+                                st.peak_pts = combined_pts;
+                            }
+                            if (!st.tripped &&
+                                st.peak_pts - combined_pts >=
+                                    eng->pair_slot_dd_x) {
+                                st.tripped = true;
+                                eng->pair_slot_dd_tripped = true;
+                                std::printf(
+                                    "SLOT DD [%s] pair %llu drawdown %.1f pt "
+                                    "from peak %.1f - closing slot\n",
+                                    eng->name.c_str(),
+                                    (unsigned long long)eng->pair_id,
+                                    eng->pair_slot_dd_x, st.peak_pts);
+                                ui_audit(hft::UiAudit_Close, eng->name,
+                                         "S13 DrawdownPerSlot breached");
+                                if (twin != nullptr &&
+                                    !twin->open_pos.empty())
+                                    close_all_positions(
+                                        twin, "pair slot drawdown");
+                                close_all_positions(eng,
+                                                    "pair slot drawdown");
+                            }
+                        }
+                    }
+                }
                 double pair_money_pnl = 0.0;
                 hft::PairMoneyExit pair_money_hit = hft::PairMoneyExit::None;
                 const bool pair_money_cfg = eng->pair_tp_money > 0.0 ||
@@ -7535,6 +7653,21 @@ int main(int argc, char** argv) {
                      eng->keeper.busy(now_ns())))
                     continue;
                 if (eng->keeper.busy(now_ns())) continue; // own order in flight
+
+                // S13 slots/grid: a tripped DrawdownPerSlot blocks new
+                // slots until restart (open legs keep their normal exits).
+                // WaitBeforeNewSlot lives in the strategy so the timer is
+                // stamped by evaluating ticks; slot count is enforced there.
+                if (eng->pair_slot_dd_tripped) {
+                    static Nanos last_slot_dd_log = 0;
+                    if (now_ns() - last_slot_dd_log > 5000000000LL) {
+                        std::printf(
+                            "SKIP  [%s] S13 slot drawdown latched - restart "
+                            "to resume\n", eng->name.c_str());
+                        last_slot_dd_log = now_ns();
+                    }
+                    continue;
+                }
 
                 // Twin engine for the mirror leg (stacking allowed — the twin
                 // may already carry legs; each fill is its own hedged ticket).
