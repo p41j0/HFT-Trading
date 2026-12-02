@@ -5210,10 +5210,6 @@ int main(int argc, char** argv) {
     while (true) {
         if (ui_stop_requested) break;
         ui_publish();
-        // STOP is drained inside ui_publish(). Break before any schedule,
-        // tick or entry processing so a stop request can never be followed
-        // by one more order in the same loop iteration.
-        if (ui_stop_requested) break;
         schedule_publish();
         drain_schedule_edits();
         if (trace) {
@@ -5487,6 +5483,10 @@ int main(int argc, char** argv) {
                 default: break;
             }
         });
+        // The v2 drain above is the only STOP path. Break immediately after
+        // it, before the v3 pass, probe, reconciler or tick, so a stop request
+        // can never be followed by one more entry in the same iteration.
+        if (ui_stop_requested) break;
 
         // S26: additive per-tab commands from hft_ui_bridge_v3. A missing or
         // stale v3 mapping is a no-op; v2 above stays the only required path.

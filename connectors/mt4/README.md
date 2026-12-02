@@ -32,12 +32,17 @@ There is no third-party DLL and no HTTP/file bridge. The imported library is
 the Windows Winsock system DLL only. The engine listener itself remains
 loopback-only.
 
+The tested MT4 build failed `connect` to `127.0.0.1` with
+`WSAENETUNREACH (10051)` while the same port accepted 32-bit and 64-bit
+PowerShell clients. Pinning the network-order loopback bytes
+(`127.0.0.1` = `0x0100007F`) fixed it. Other IPv4 literals still go through
+`inet_addr`.
+
 ## Compile verification
 
-Compiled on 2026-11-30 with the local MetaEditor 4 compiler from both the FBS
-Trader 4 and Octa Markets MetaTrader 4 installations: **0 errors, 0 warnings**
-for each `.mq4`. This is a compiler result, not a terminal attach, quote or
-fill test.
+Compiled on 2026-11-30 and again on 2026-12-03 with the local MetaEditor 4
+compiler from both the FBS Trader 4 and Octa Markets MetaTrader 4
+installations: **0 errors, 0 warnings** for each `.mq4`.
 
 The generated `.ex4` files are build artifacts and are ignored by git. To
 compile manually:
@@ -88,9 +93,14 @@ is the default.
   `OrderLots`.
 - Volume must be representable at the engine's 0.01-lot scale. A symbol whose
   min/step is below 0.01 gets `SPECERR`.
-- MT4 positions are netted per account/symbol. The EA does not create
-  individual hedged tickets on one account; TwoLeg still means two separate
-  terminals/accounts.
+- MT4 account type is broker-defined. A netting account has one ticket per
+  symbol; a hedging account can return several tickets for the same symbol
+  (the acceptance terminal did). The engine book tracks net lots; TwoLeg still
+  means two separate terminals/accounts.
+- The executor switches its socket to non-blocking after `connect` and calls
+  `recv` every timer tick. A graceful engine shutdown is seen as `recv == 0`
+  and triggers reconnect. Before this fix `FIONREAD == 0` also covered EOF, so
+  the EA stayed attached to a dead socket until the chart was reloaded.
 
 ## Security
 
@@ -106,9 +116,43 @@ is the default.
 - No password, token or account value belongs in this repository or its
   configuration files.
 
-## Status
+## Demo acceptance (2026-12-03)
 
-Source-level and compile-level support only. Terminal attach, quote delivery,
-live fills, partial-close behavior, pending expiry and broker-side `PROTECT`
-acceptance are **not** live-tested here. Test those on a demo account before
-using the MT4 route for live trading.
+Tested on the Exness-Trial9 demo terminal (login `70711965`), XAUUSD chart,
+OneLeg with the cFIX demo feed, canonical `XAUUSDs`, wire `XAUUSD`, profile
+`MT4-B` (`20005/21005`).
+
+Passed:
+
+- Feeder reached `127.0.0.1:20005` and executor reached `127.0.0.1:21005`;
+  the engine logged `EA client connected` and `SPEC` (`digits=3`,
+  `point=0.001`, lots `0.01..200.00`, step `0.01`, fill modes `-`).
+- One market fill: `OPEN 0.01 ref=3641.883` -> `EXEC FILLED 0.01 @3641.883`,
+  ticket `1077331138`; the MT4 journal logged the open.
+- `PROTECT t=1077331138 sl=4641.883 tp=2641.883`; the MT4 journal logged
+  `modify ... sl:4641.883 tp:2641.883 ok`.
+- STOP with three open BUY `0.01` tickets (`0.03` net): `STOP requested`,
+  `entries blocked`, engine exit 0, no `ORDER`/`CLOSE` after the STOP line,
+  and the tickets remained open at the broker.
+- A restart with the same state adopted all three tickets:
+  `RECOVERY adopt ... adopt=3 unknown=0 stale=0`.
+
+Observed limits and residual:
+
+- The terminal was a hedging account: three separate BUY tickets were open at
+  STOP. `max_open_positions` is an engine/symbol guard, not a per-ticket cap;
+  do not treat it as a hard ticket limit on hedging accounts.
+- A reversal opened a BUY that netted the SELL to zero. The engine then sent
+  CLOSE for both old tickets and the EA rejected them (`err=4108`, unknown
+  ticket), so the engine paused entries on the book/broker mismatch. Partial
+  close and reversal cleanup on netting accounts remain untested.
+- Pending-order expiry and a broker-side `PROTECT` rejection were not
+  exercised.
+- The saved `MT4-B` profile still records `ICMarketsSC-Demo04` as its server,
+  while the accepted terminal was `Exness-Trial9`. The EA bridge does not read
+  the password or check the server; correct the profile metadata before using
+  TwoLeg so duplicate-account detection is meaningful.
+
+A separate cleanup engine started with a different working directory saw the
+three broker tickets as unknown and emergency-closed them; the account then
+reported `0 tickets`. That is cleanup, not part of the acceptance proof.

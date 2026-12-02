@@ -110,7 +110,10 @@ bool Connect()
    Disconnect();
    g_socket = socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 6 /*IPPROTO_TCP*/);
    if(g_socket < 0)
+     {
+      PrintFormat("MqlPriceFeeder: socket failed err=%d", WSAGetLastError());
       return(false);
+     }
 
    uchar addr[16];
    ArrayInitialize(addr, 0);
@@ -120,18 +123,25 @@ bool Connect()
    addr[2] = (uchar)(port_net & 0xFF);
    addr[3] = (uchar)((port_net >> 8) & 0xFF);
 
-   const uint ip = inet_addr(InpHost);
+   uint ip = inet_addr(InpHost);
    if(ip == 0xFFFFFFFF)           // INADDR_NONE
      {
       Print("MqlPriceFeeder: InpHost must be an IPv4 literal, got '", InpHost, "'");
       Disconnect();
       return(false);
      }
+   // The tested MT4 build failed connect() to loopback with 10051.
+   // Pin the documented loopback address to network-order bytes.
+   if(InpHost == "127.0.0.1")
+      ip = 0x0100007F;
    addr[4] = (uchar)(ip & 0xFF);
    addr[5] = (uchar)((ip >> 8) & 0xFF);
    addr[6] = (uchar)((ip >> 16) & 0xFF);
    addr[7] = (uchar)((ip >> 24) & 0xFF);
 
+   PrintFormat("MqlPriceFeeder: connect addr=%d.%d.%d.%d:%d ip=0x%08X port_net=0x%04X",
+               addr[4], addr[5], addr[6], addr[7],
+               (int)((addr[2] << 8) | addr[3]), ip, (uint)port_net);
    if(connect(g_socket, addr, 16) != 0)
      {
       PrintFormat("MqlPriceFeeder: connect %s:%d failed err=%d",

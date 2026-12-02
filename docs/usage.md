@@ -85,8 +85,9 @@ scenario, dan libFuzzer 30 dtk.
 | `twoleg` | MT5 feeder broker A | MT5 feeder broker B + 2 EA executor |
 
 Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
-`ea` (MetaTrader EA bridge; MT5 live path, MT4 source compile-verified;
-loopback).
+`ea` (MetaTrader EA bridge; MT5 live path, MT4 demo-accepted untuk
+attach/quote/fill/PROTECT/STOP; partial close, pending expiry dan PROTECT
+rejection belum diuji; loopback).
 
 Contoh config siap pakai:
 - `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
@@ -486,8 +487,9 @@ Processors (`hft_ui`) sekarang membaca bridge v3 dan menampilkan status light,
 equity estimasi, session P&L, signal/order/fill/close per tab, serta tombol
 Start/Pause/Resume/Stop, Save preset, Load preset, Clone, dan Flatten tab dengan
 arm 5 s. Observer tetap read-only dan snapshot v3 yang stale menonaktifkan
-tombol tanpa menyembunyikan tabel. Acceptance feed/MT5/broker hidup belum
-diklaim dan menunggu market buka.
+tombol tanpa menyembunyikan tabel. Acceptance demo MT4 + cFIX + EA bridge
+dijalankan 2026-12-03 (attach/quote/fill/PROTECT/STOP); akun live tetap belum
+diklaim.
 
 Multi provider / OneLegMulti (S16, single-leg): `fast_venues` menerima CSV id
 venue FAST referensi tambahan (venue utama `fast_venue_id` selalu ikut);
@@ -562,7 +564,9 @@ Sertifikasi live S24/S25 (2026-12-02):
   `:21003 EA client connected`, 50 EXEC FILLED di atas wire MT5 EA, jurnal
   compliance ber-hash tumbuh (207 KB), dan S20 `.ticks` per venue terekam —
   rantai logon/quote/order/fill MT5 EA terverifikasi end-to-end pada akun
-  demo. MT4 tetap compile-verified (tanpa terminal live); venue non-native
+  demo. MT4 juga demo-accepted pada 2026-12-03 untuk
+  attach/quote/fill/PROTECT/STOP (Exness-Trial9, XAUUSD); partial close,
+  pending expiry dan PROTECT rejection belum diuji. Venue non-native
   (FIX 4.4 lain, crypto, ITCH, cTrader OpenAPI) tetap `template`/offline dan
   belum disertifikasi.
 
@@ -668,7 +672,8 @@ Prosedur profil bernama (UI saja):
    Username (553) tetap dari `cfix_username` di config engine.
 3. Opsional: tab **MT4** -> tombol `+` untuk profil MT4 (default feeder
    `20004`, executor `21004`). Profil MT4 dapat dipilih sebagai executor A/B
-   pada START; EA MT4 masih **compile-verified**, belum live-attach.
+   pada START; attach/quote/fill/PROTECT/STOP sudah demo-accepted, sedangkan
+   partial close, pending expiry dan PROTECT rejection belum diuji.
 4. Tab **Strategy Trading** -> sub-tab **OneLeg** (cTrade + satu EA) atau
    **TwoLeg** (dua EA A/B). Pilih profil pada dropdown executor gabungan
    (`MT5 / <nama>` atau `MT4 / <nama>`), isi **Strategy symbol** dari daftar
@@ -732,8 +737,9 @@ Port cTrade adalah quote session plain TCP, demo cFIX `5201`.
    dengan **Allow DLL imports** aktif, lalu attach. Simpan pasangan port-nya
    sebagai profil di **Connections -> MT4** (default `20004`/`21004`, boleh
    berbeda; jangan memakai port yang sama dengan MT5) dan pilih
-   `MT4 / <nama>` di dropdown executor Strategy Trading. Jalur MT4 baru
-   compile-verified; attach dan live fill belum diuji.
+   `MT4 / <nama>` di dropdown executor Strategy Trading. Jalur MT4
+   attach/quote/fill/PROTECT/STOP sudah demo-accepted; partial close,
+   pending expiry dan PROTECT rejection belum diuji.
 6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
    value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
    menolak dan mengabaikan report palsu sampai token benar.
@@ -748,8 +754,9 @@ Port cTrade adalah quote session plain TCP, demo cFIX `5201`.
    akan ditolak secara eksplisit (`SECOND EA rejected`).
 9. MT4 memakai import `ws2_32.dll` (Allow DLL imports) dan hanya menerima
    fill policy `auto`; fok/ioc/return ditolak. Jangan memakai port yang sama
-   untuk MT4 dan MT5. Terminal attach, fill dan partial-close MT4 belum
-   live-tested; uji di demo dulu.
+   untuk MT4 dan MT5. Attach/quote/fill/PROTECT/STOP sudah demo-accepted;
+   partial-close, pending expiry dan PROTECT rejection belum diuji, jadi uji
+   di demo dulu.
 
 ---
 
@@ -784,8 +791,8 @@ Di jendela UI:
    (FIX 4.4 / crypto API / ITCH / MT4/MT5 EA / cTrader Open API). Kolom
    kredensial hanya menerima **nama env**; tab ini tidak membuka socket,
    tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
-   MQL4 native ada di `connectors/mt4/`; compile-verified, attach/live fill
-   tetap deferred.
+   MQL4 native ada di `connectors/mt4/`; attach/quote/fill/PROTECT/STOP sudah
+   demo-accepted, partial close/pending expiry tetap deferred.
 5. **Strategy Trading**. Sub-tab **OneLeg** (cTrade + satu EA) atau
    **TwoLeg** (EA A + EA B), profil executor, **Strategy symbol** dan
    **Venue symbol** per leg, serta path config engine.

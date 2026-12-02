@@ -416,8 +416,9 @@ separate **Strategy Trading** tab.
   sent to the engine.
 - MT4: the same form and semantics as MT5 (`profiles\mt4\`), defaults
   feeder 20004 / executor 21004. An MT4 profile selectable for START uses the
-  same EA bridge; the MT4 executor is compile-verified but has not been
-  live-attached yet, and the Strategy Trading summary says so.
+  same EA bridge. Demo acceptance covered attach, quote, fill, `PROTECT` and
+  STOP with open tickets; partial close, pending expiry and a broker-side
+  `PROTECT` rejection remain untested.
 - cTrade (the cFIX quote session): Profile name, Host name, Port,
   Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
   in `cfix_username` in the engine config; the port is the plain-TCP quote
@@ -553,8 +554,9 @@ never has to carry a trading mode.
 - **STOP TRADING** (hold 0.8 s) sits to the right of START and is enabled only
   while this UI can write commands and an engine is live (v2 snapshot or a UI
   child). It pushes `UiCmdEngineShutdown`; the engine prints `STOP requested by
-  UI`, audits it, sets `entries_paused`, and breaks before the next schedule,
-  tick or entry step. It then leaves its main loop through the normal shutdown
+  UI`, audits it, sets `entries_paused`, and breaks immediately after the v2
+  command drain, before the v3 pass, probe, reconciler or tick. It then leaves
+  its main loop through the normal shutdown
   path (save venue stats, preset autosave, join feeds, flush tick/trace/
   compliance writers). **It never flattens**: positions stay open at the
   broker and exits stop with the engine, and the panel says so in red while net
@@ -974,9 +976,10 @@ and similar ASCII are expected (the name is appended verbatim).
   adapters already in this repository (IC Markets cFIX, cTrader, generic
   FIX/hftfeed, MT5 EA, MT4 EA, UDP/DPDK, replay); every other row is `template`
   (validated routing text only), `catalogued` (no settings body or wire codec)
-  or `deferred` (remote relay). The MT4 MQL4 source is shipped and
-  compile-verified, but terminal attach, live fills, partial-close behaviour and
-  broker-side PROTECT acceptance are not tested. Venue-specific FIX adapters
+  or `deferred` (remote relay). The MT4 MQL4 source is shipped and has demo
+  acceptance for attach, quote, fill, PROTECT and STOP with open tickets;
+  partial-close behaviour, pending expiry and a broker-side PROTECT rejection
+  remain untested. Venue-specific FIX adapters
   (LMAX/PrimeXM/oneZero/Integral/FlexTrade/Fortex/Dukascopy/Saxo/CFH/Exante/
   Celer/CBOE/Euronext/dxFeed), crypto adapters (Binance/Bitfinex) and
   FastMatch ITCH, M4/M5 server bridges remain template/catalogued only.

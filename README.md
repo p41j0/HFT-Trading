@@ -108,8 +108,9 @@ NAMES only; only the NAME is rendered and nothing is persisted. Live venue work
 stays deferred until market opens with the real accounts.
 
 The native MT4 feeder/executor sources are in `connectors/mt4/`. Both compile
-clean under MetaEditor 4 (Allow DLL imports); terminal attach, live fills,
-partial close and broker-side PROTECT are not verified yet.
+clean under MetaEditor 4 (Allow DLL imports); attach/quote/fill/PROTECT/STOP
+were demo-accepted on Exness-Trial9. Partial close, pending expiry and a
+broker-side PROTECT rejection are not verified yet.
 
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
@@ -196,8 +197,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     src/ui/ui_schedule_v2.cpp      S22 profile diagnostics + edit ring shm
     src/ui/ui_trades.cpp           UI-P1 confirmed-close journal shm
     connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
-    connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (compile-verified)
-    connectors/mt4/README.md       MQL4 DLL-import, protocol and non-live caveats
+    connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (demo-accepted)
+    connectors/mt4/README.md       MQL4 DLL-import, protocol and demo acceptance caveats
     connectors/ctrader/README.md   cTrader connector notes
     config/                        run configs + risk_limits.json
     tests/test_core.cpp            core + S7/S10/S14/S20/S21/S22 behavior
@@ -233,8 +234,9 @@ from the REPO ROOT (the ML fixture `models/` is resolved relative to CWD).
 
 Execution venues (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`,
 `ctrader`, `ea` (MetaTrader EA bridge, MT5 or MT4, multi-venue in twoleg mode;
-loopback only, optional `EA_AUTH_TOKEN`; MT4 source is compile-verified; terminal
-attach and live fills are not tested).
+loopback only, optional `EA_AUTH_TOKEN`; MT4 attach/quote/fill/PROTECT/STOP was
+accepted on an Exness-Trial9 demo terminal; MT4 partial close, pending expiry
+and a broker-side PROTECT rejection remain untested).
 
 ## Configuration highlights
 

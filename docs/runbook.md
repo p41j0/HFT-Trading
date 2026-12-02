@@ -55,8 +55,9 @@ Two supported paths. Never run two engines on the same bridge namespace.
    inherits that environment. Do not start `hft_mvp.exe`.
 3. **Connections -> MT5 -> `+`**: Profile name, Feeder port, Executor port,
    Login/Password/Server (terminal reference), **Save**. Repeat under
-   **Connections -> MT4** only if leg A/B is an MT4 terminal; the MT4 executor
-   is compile-verified, not live-attached yet.
+   **Connections -> MT4** only if leg A/B is an MT4 terminal. The MT4 bridge
+   has demo acceptance for attach/quote/fill/PROTECT/STOP; terminal login and
+   broker account type still stay in the terminal.
 4. **Connections -> cTrade -> `+`**: Profile name, Host name, Port,
    Password, SenderCompID, TargetCompID, SenderSubID, **Save**.
 5. **Strategy Trading** (top-level tab, no longer under Connections):

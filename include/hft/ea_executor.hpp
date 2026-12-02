@@ -1,9 +1,10 @@
 #pragma once
-// EA executor adapter — the engine→MT5 leg of the OneLeg/TwoLeg setup.
+// EA executor adapter — the engine→MT5/MT4 leg of the OneLeg/TwoLeg setup.
 //
 // The platform LISTENS on a TCP port; the MQL5 EA (MqlTradeExecutor.mq5,
-// connectors/mt5/) connects as a client (MQL5 sockets are client-only) and
-// acts on one command per line:
+// connectors/mt5/) or MQL4 EA (MqlTradeExecutor.mq4, connectors/mt4/)
+// connects as a client (both socket APIs are client-only) and acts on one
+// command per line:
 //
 //   ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
 //                      |<type>|<price> (optional for LIMIT/STOP/POSTONLY)

@@ -64,7 +64,8 @@ input int    InpMaxSlippage    = 10;          // Default deviation, points
 input string InpSymbolOverride = "";          // Trade this instead of chart symbol ("" = chart)
 input string InpAuthToken      = "";          // Shared token sent as AUTH|token ("" = off)
 
-#define FIONREAD  0x4004667F
+#define FIONBIO   ((int)0x8004667E)
+#define WSAEWOULDBLOCK 10035
 #define TRACK_CAP 64
 #define RX_LIMIT  65536
 
@@ -125,6 +126,7 @@ bool SendFrame(string line)
       return(true);
 
    int sentTotal = 0;
+   int retries = 0;
    while(sentTotal < len)
      {
       uchar chunk[];
@@ -135,8 +137,14 @@ bool SendFrame(string line)
       const int sent = send(g_socket, chunk, left, 0);
       if(sent <= 0)
         {
-         PrintFormat("MqlTradeExecutor: send failed err=%d",
-                     WSAGetLastError());
+         const int err = WSAGetLastError();
+         if(err == WSAEWOULDBLOCK && retries < 500)
+           {
+            retries++;
+            Sleep(1);
+            continue;
+           }
+         PrintFormat("MqlTradeExecutor: send failed err=%d", err);
          Disconnect();
          return(false);
         }
@@ -154,7 +162,11 @@ bool Connect()
 
    g_socket = socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 6 /*IPPROTO_TCP*/);
    if(g_socket < 0)
+     {
+      PrintFormat("MqlTradeExecutor: socket failed err=%d",
+                  WSAGetLastError());
       return(false);
+     }
 
    uchar addr[16];
    for(int i = 0; i < 16; i++)
@@ -165,7 +177,7 @@ bool Connect()
    addr[2] = (uchar)(port_net & 0xFF);
    addr[3] = (uchar)((port_net >> 8) & 0xFF);
 
-   const uint ip = inet_addr(InpHost);
+   uint ip = inet_addr(InpHost);
    if(ip == 0xFFFFFFFF)         // INADDR_NONE
      {
       Print("MqlTradeExecutor: InpHost must be an IPv4 literal, got '",
@@ -173,11 +185,18 @@ bool Connect()
       Disconnect();
       return(false);
      }
+   // The tested MT4 build failed connect() to loopback with 10051.
+   // Pin the documented loopback address to network-order bytes.
+   if(InpHost == "127.0.0.1")
+      ip = 0x0100007F;
    addr[4] = (uchar)(ip & 0xFF);
    addr[5] = (uchar)((ip >> 8) & 0xFF);
    addr[6] = (uchar)((ip >> 16) & 0xFF);
    addr[7] = (uchar)((ip >> 24) & 0xFF);
 
+   PrintFormat("MqlTradeExecutor: connect addr=%d.%d.%d.%d:%d ip=0x%08X port_net=0x%04X",
+               addr[4], addr[5], addr[6], addr[7],
+               (int)((addr[2] << 8) | addr[3]), ip, (uint)port_net);
    if(connect(g_socket, addr, 16) != 0)
      {
       PrintFormat("MqlTradeExecutor: connect %s:%d failed err=%d",
@@ -186,6 +205,14 @@ bool Connect()
       return(false);
      }
 
+   uint nonblocking = 1;
+   if(ioctlsocket(g_socket, FIONBIO, nonblocking) != 0)
+     {
+      PrintFormat("MqlTradeExecutor: FIONBIO failed err=%d",
+                  WSAGetLastError());
+      Disconnect();
+      return(false);
+     }
    PrintFormat("MqlTradeExecutor: CONNECTED to %s:%d", InpHost, InpPort);
    if(InpAuthToken != "")
      {
@@ -238,26 +265,17 @@ void ProcessBuffer()
 void ProcessSocket()
   {
    if(g_socket < 0)                                                       return;
-   uint avail = 0;
-   if(ioctlsocket(g_socket, FIONREAD, avail) != 0)
-     {
-      PrintFormat("MqlTradeExecutor: FIONREAD failed err=%d",
-                  WSAGetLastError());
-      Disconnect();
-      return;
-     }
-   if(avail == 0)
-      return;
-
-   int cap = (int)avail;
-   if(cap > 4096) cap = 4096;
    uchar buf[4096];
-   const int got = recv(g_socket, buf, cap, 0);
+   const int got = recv(g_socket, buf, 4096, 0);
    if(got <= 0)
      {
       if(got < 0)
-         PrintFormat("MqlTradeExecutor: recv failed err=%d",
-                     WSAGetLastError());
+        {
+         const int err = WSAGetLastError();
+         if(err == WSAEWOULDBLOCK)
+            return;
+         PrintFormat("MqlTradeExecutor: recv failed err=%d", err);
+        }
       else
          Print("MqlTradeExecutor: engine closed the connection");
       Disconnect();

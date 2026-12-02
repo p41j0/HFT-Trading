@@ -3142,7 +3142,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     static_cast<unsigned>(a5->executor_port));
     else if (a4 != nullptr)
         ImGui::Text("A: MT4 %s | feeder %u | executor %u | EA "
-                    "compile-verified, not live-attached yet",
+                    "EA bridge; attach in terminal (loopback only)",
                     a4->name.c_str(),
                     static_cast<unsigned>(a4->feeder_port),
                     static_cast<unsigned>(a4->executor_port));
@@ -3154,7 +3154,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         static_cast<unsigned>(b5->executor_port));
         else if (b4 != nullptr)
             ImGui::Text("B: MT4 %s | feeder %u | executor %u | EA "
-                        "compile-verified, not live-attached yet",
+                        "EA bridge; attach in terminal (loopback only)",
                         b4->name.c_str(),
                         static_cast<unsigned>(b4->feeder_port),
                         static_cast<unsigned>(b4->executor_port));
