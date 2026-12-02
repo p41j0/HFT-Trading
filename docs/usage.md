@@ -542,10 +542,18 @@ Sertifikasi live S24/S25 (2026-12-02):
   -> `TLS OK ... certificate validated` (exit 0) pada port TLS produksi cFIX;
   varian `--logon` dengan password sengaja salah menjaga sesi terbuka tanpa
   reply dalam 4 s (server menahan logon invalid, bukan fallback plain-TCP).
-  Logon aplikasi dengan kredensial asli melalui TLS tidak dijalankan karena
-  password tidak pernah disimpan; jalur TLS engine sendiri tetap terverifikasi
-  struktur (VERIFY_REQUIRED, tanpa fallback plain) dan sekarang punya bukti
-  handshake live. `--check-config` tetap menolak versi selain TLS12.
+  **Logon aplikasi dengan kredensial asli terverifikasi live** (2026-12-02):
+  profil `cFIX-Demo` dialihkan ke Use TLS (port 5211) lewat UI, engine
+  dijalankan lewat START TRADING, dan log sesi mencatat
+  `TLS connected demo.cfixapi.com:5211 - logon sent` -> `logon ack ... -
+  subscribing` -> `subscribed 1/1 symbols` + `quote flow 35=W` mengalir di
+  atas TLS (UI menampilkan ENGINE LIVE, FAST cFIX ok). CATATAN infra:
+  jalur CA-bundle default `third_party/ca-bundle.crt` relatif terhadap CWD
+  engine; `tls_mbedtls.cpp` kini mencoba fallback
+  `../../third_party/ca-bundle.crt` dan
+  `../../../third_party/ca-bundle.crt` agar engine yang diluncurkan UI dari
+  `build_release/Release` menemukan bundle tanpa env `HFT_CA_BUNDLE`.
+  `--check-config` tetap menolak versi selain TLS12.
 - **S25 native bridges**: bukti live terbaru dari run entry-enabled XAUUSDs
   (TradeQuo MT5-A): feeder `tcp :20003 connected`, executor EA
   `:21003 EA client connected`, 50 EXEC FILLED di atas wire MT5 EA, jurnal

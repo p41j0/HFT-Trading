@@ -279,11 +279,28 @@ bool TlsSocket::connect(const std::string& host, std::uint16_t port,
     const char* ca_path = std::getenv("HFT_CA_BUNDLE");
     if (!ca_path || !*ca_path) ca_path = kDefaultCaBundle;
     if (mbedtls_x509_crt_parse_file(&s.cacert, ca_path) != 0) {
-        TLS_LOG("tls: CA bundle parse failed (%s)\n", ca_path);
-        if (error != nullptr) *error =
-            std::string("CA bundle parse failed: ") + ca_path;
-        close();
-        return false;
+        // The engine runs from build_release/Release while the bundle
+        // lives in the repo tree; fall back upward before giving up so a
+        // UI-launched engine does not fail on a relative path.
+        bool ca_ok = false;
+        for (const char* rel :
+             {"../../third_party/ca-bundle.crt",
+              "../../../third_party/ca-bundle.crt"}) {
+            std::FILE* probe = std::fopen(rel, "rb");
+            if (probe == nullptr) continue;
+            std::fclose(probe);
+            if (mbedtls_x509_crt_parse_file(&s.cacert, rel) == 0) {
+                ca_ok = true;
+                break;
+            }
+        }
+        if (!ca_ok) {
+            TLS_LOG("tls: CA bundle parse failed (%s)\n", ca_path);
+            if (error != nullptr) *error =
+                std::string("CA bundle parse failed: ") + ca_path;
+            close();
+            return false;
+        }
     }
 
     if (mbedtls_ssl_config_defaults(&s.conf, MBEDTLS_SSL_IS_CLIENT,
