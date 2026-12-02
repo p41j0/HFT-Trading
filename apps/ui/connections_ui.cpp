@@ -3632,7 +3632,7 @@ void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         engine_snapshot_fresh(snapshot, static_cast<Nanos>(ui_now));
     g_engine_active = engine_fresh || g_child.process != nullptr;
     if (!g_engine_active) g_restart_required = false;
-    if (!engine_fresh && g_child.process == nullptr) g_stop_requested_ns = 0;
+    if (!live && g_child.process == nullptr) g_stop_requested_ns = 0;
 
     ImGui::TextUnformatted("Strategy Trading");
     ImGui::SameLine();
