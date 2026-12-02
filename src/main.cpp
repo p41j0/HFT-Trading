@@ -177,6 +177,11 @@ struct SymbolEngine {
     int           pair_slots       = 1;
     double        pair_slot_dd_x   = 0.0;
     bool          pair_slot_dd_tripped = false;
+    bool          position_aware_momentum = false; // momentum position-aware
+    void refresh_position_aware_flag() {
+        if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(strat.get()))
+            position_aware_momentum = mo->position_aware();
+    }
     struct SlotDDState {                 // DrawdownPerSlot tracker
         std::uint64_t pair_id = 0;
         double        peak_pts = 0.0;
@@ -277,6 +282,11 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
             preset.min_gap_points, preset.max_spread_points, preset.lot,
             preset.signal_mode, preset.commission_points);
         if (preset.microprice) mo->set_microprice(true);
+        if (hft::lookup_num(cfg.raw, preset.symbol + ".momentum_position_aware",
+                            hft::lookup_num(cfg.raw, "momentum_position_aware",
+                                            0.0)) != 0.0)
+            mo->set_position_aware(true);
+            e->refresh_position_aware_flag();
         if (preset.fast_venues.size() > 1)
             mo->set_fast_venues(preset.fast_venues);
         if (!preset.signal_venues.empty())
@@ -2733,6 +2743,15 @@ int main(int argc, char** argv) {
                 else if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
                              e->strat.get()))
                     tl->set_microprice(true);
+            }
+            // Position-aware momentum (opt-in via config key).
+            if (auto* mo2 = dynamic_cast<MomentumArbitrageStrategy*>(
+                    e->strat.get())) {
+                if (lookup_num(cfg.raw, pf + "momentum_position_aware",
+                               lookup_num(cfg.raw, "momentum_position_aware",
+                                          0.0)) != 0.0)
+                    mo2->set_position_aware(true);
+                e->refresh_position_aware_flag();
             }
             e->hedge_mirror =
                 e->multi_leg || e->hidden_mode ||
@@ -7452,6 +7471,20 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Position awareness: feed the engine book into the strategy
+            // before it evaluates, so position-aware modes see fresh state.
+            if (eng->strat != nullptr)
+                eng->strat->on_position(eng->keeper.net_lots());
+            // Position-aware momentum needs the keeper entry price for its
+            // exit metric; expose it through the strategy's own state via a
+            // second hook when the strategy opted in.
+            if (eng->position_aware_momentum && eng->strat != nullptr) {
+                if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                        eng->strat.get()))
+                    mo->set_position_entry(eng->keeper.open()
+                                               ? eng->keeper.avg_entry()
+                                               : 0);
+            }
             eng->strat->on_tick(tick);
 
             if (auto sig = eng->strat->poll_signal()) {

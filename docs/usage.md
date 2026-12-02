@@ -144,7 +144,13 @@ diproduksi oleh terminal dan ditolak). `exec_ignore_wrong_side` harus 0 karena
 entry hanya dikirim saat flat — struktur mesin sudah menjamin tidak ada
 wrong-side entry (pair locked/multi-leg menahan sinyal, momen-tum dibatasi
 `max_open_positions`), jadi flag WP7 IgnoreSignalWrongSide jadi no-op yang
-divalidasi, bukan dinonaktifkan diam-diam. Fungsi S11 lainnya aktif:
+divalidasi, bukan dinonaktifkan diam-diam. Untuk mode momentum yang sadar
+posisi (position-aware), aktifkan `momentum_position_aware` (per simbol atau
+global; non-nol = on): sinyal berlawanan arah saat ada posisi ter-redam
+daripada membalik buku diam-diam, stack searah tetap diizinkan sampai
+`max_open_positions`, dan exit tpsl menutup posisi pada targetnya sendiri
+(`dev_metric` strategi melaporkan jarak mark-vs-entry). Default tetap
+perilaku legacy membalik pada sinyal berlawanan. Fungsi S11 lainnya aktif:
 Open Market/Limit/Stop/PostOnly + offset (`exec_open_type`/
 `exec_open_offset_points`), PendingLifetime (`exec_pending_ttl_ms` ->
 `ORDER_TIME_SPECIFIED` di EA; watchdog engine tetap 5 s), Fill

@@ -46,6 +46,12 @@ public:
     // meanrev, venue gap for momentum). 0 by default.
     virtual double dev_metric() const { return 0.0; }
 
+    // Position awareness hook (main feeds it from the engine's keeper before
+    // each tick). net_lots_micro is the signed engine position (+ long,
+    // - short) in micro-lots; 0 = flat. Default ignores it: strategies that
+    // never call it keep their legacy behaviour exactly.
+    virtual void on_position(Lots net_lots_micro) noexcept { (void)net_lots_micro; }
+
     // Symbol this strategy trades (TickData symbol).
     virtual const char* symbol_name() const = 0;
 };
@@ -90,6 +96,17 @@ public:
     // Use venue depth microprice instead of the simple mid when available.
     void set_microprice(bool v) noexcept { use_microprice_ = v; }
     bool uses_microprice() const noexcept { return use_microprice_; }
+    // Position awareness (position_aware=true): while a net position is
+    // open, same-direction re-entries stay allowed (stacking) but an
+    // OPPOSITE-side signal is suppressed instead of silently reversing the
+    // book, and dev_metric() reports the open position's gap-vs-entry so the
+    // existing tpsl exit closes it. Legacy behaviour (default false) is the
+    // historical reverse-on-opposite-signal semantics.
+    void set_position_aware(bool v) noexcept { position_aware_ = v; }
+    bool position_aware() const noexcept { return position_aware_; }
+    // Entry price of the open position (0 = flat): main feeds the keeper's
+    // avg_entry so the exit metric reflects the real fill.
+    void set_position_entry(Px entry_px) noexcept { pos_entry_px_ = entry_px; }
     // S16 OneLegMulti: additional FAST reference providers. The primary fast
     // venue always stays first; execution remains on the slow venue only.
     void set_fast_venues(std::vector<std::uint32_t> venues);
@@ -105,8 +122,9 @@ public:
     Px   last_fast_bid() const noexcept { return have_fast_ ? fast_.bid : 0; }
     Px   last_fast_ask() const noexcept { return have_fast_ ? fast_.ask : 0; }
     Px   last_slow_bid() const noexcept { return have_slow_ ? slow_.bid : 0; }
+    void on_position(Lots net_lots_micro) noexcept override;
+    double dev_metric() const override; // open-position gap-vs-entry (points)
     Px   last_slow_ask() const noexcept { return have_slow_ ? slow_.ask : 0; }
-    double dev_metric() const override { return last_gap_points_; }
     const char* symbol_name() const override { return symbol_; }
 
     // S4 cost-aware gap engine. Defaults reproduce the legacy threshold
@@ -164,6 +182,13 @@ private:
     double                commission_points_ = 0.0;
     std::uint64_t         ticks_seen_      = 0;
     std::optional<Signal> pending_;
+
+    // Position-aware mode state (fed by main from the engine keeper).
+    bool          position_aware_   = false;
+    Lots          net_lots_         = 0;   // signed micro-lots, 0 = flat
+    std::optional<Side> pos_side_   = std::nullopt; // open position side
+    Px            pos_entry_px_     = 0;   // keeper avg entry at last update
+    bool          pos_exit_hint_    = false; // opposite signal suppressed
 };
 
 // S14 MultiLegSpread: one synthetic spread over N broker feeds. All legs are

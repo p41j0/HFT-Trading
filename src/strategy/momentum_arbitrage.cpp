@@ -134,6 +134,19 @@ void MomentumArbitrageStrategy::evaluate(Nanos now) {
         return n < 0.0 ? 0.0 : (n > 1.0 ? 1.0 : n);
     };
 
+    // Position-aware gate: an opposite-side signal against an open position
+    // would silently reverse the book. Suppress it (the engine's tpsl exit
+    // closes the position on its own target); same-direction signals still
+    // stack up to max_open_positions.
+    if (position_aware_ && pos_side_.has_value()) {
+        const bool opposite =
+            (pos_side_ == Side::Buy && g.sell_ok && !g.buy_ok) ||
+            (pos_side_ == Side::Sell && g.buy_ok && !g.sell_ok);
+        if (opposite) {
+            pos_exit_hint_ = true; // keeper exit path owns the close
+            return;
+        }
+    }
     if (g.buy_ok) {
         sig.side            = Side::Buy;  // fast leading up: slow should catch up
         sig.reference_price = slow_.ask;
@@ -152,6 +165,32 @@ void MomentumArbitrageStrategy::evaluate(Nanos now) {
 
 std::optional<Signal> MomentumArbitrageStrategy::poll_signal() {
     return std::exchange(pending_, std::nullopt);
+}
+
+void MomentumArbitrageStrategy::on_position(Lots net_lots_micro) noexcept {
+    net_lots_ = net_lots_micro;
+    pos_side_ = net_lots_ > 0 ? std::optional<Side>(Side::Buy)
+              : net_lots_ < 0 ? std::optional<Side>(Side::Sell)
+                              : std::nullopt;
+    if (net_lots_ == 0) {
+        pos_entry_px_  = 0;
+        pos_exit_hint_ = false;
+    }
+}
+
+double MomentumArbitrageStrategy::dev_metric() const {
+    if (!position_aware_ || pos_side_.has_value() == false ||
+        pos_entry_px_ <= 0)
+        return last_gap_points_; // legacy display gap
+    // Open-position exit metric in points: favourable move of the mark
+    // against the entry (same sign convention as the tpsl exit path).
+    const Px mark = pos_side_ == Side::Buy
+                        ? (have_slow_ ? slow_.bid : 0)
+                        : (have_slow_ ? slow_.ask : 0);
+    if (mark <= 0) return last_gap_points_;
+    const Px diff = pos_side_ == Side::Buy ? mark - pos_entry_px_
+                                           : pos_entry_px_ - mark;
+    return static_cast<double>(diff) / static_cast<double>(point_px_);
 }
 
 // --- MeanReversionStrategy -----------------------------------------------------

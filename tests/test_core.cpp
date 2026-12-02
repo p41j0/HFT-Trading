@@ -2706,6 +2706,58 @@ int main() {
         CHECK(wait.poll_signal().has_value());
     }
 
+    // 38e. Position-aware momentum: an opposite-side signal against an open
+    //      position is suppressed (no silent book reversal); same-direction
+    //      stacking still emits, and dev_metric reports the position's
+    //      gap-vs-entry for the tpsl exit.
+    {
+        MomentumArbitrageStrategy pa(1, 2, "EURUSD", 1000, 25, 20, 1);
+        pa.set_position_aware(true);
+
+        // Flat: a sell signal still emits normally (sell gap =
+        // fast.ask - slow.bid = 108500000-108560000 = -60 pt <= -25).
+        pa.on_tick(make_tick(1, 108500000, 108500000));
+        pa.on_tick(make_tick(2, 108560000, 108562000));
+        auto s = pa.poll_signal();
+        CHECK(s.has_value() && s->side == Side::Sell);
+
+        // Open SHORT position: same-direction (sell) still emits...
+        pa.on_position(-1);
+        pa.set_position_entry(108562000);
+        pa.on_tick(make_tick(1, 108500000, 108500000));
+        pa.on_tick(make_tick(2, 108560000, 108562000));
+        CHECK(pa.poll_signal().has_value()); // stacking allowed
+
+        // ...but the OPPOSITE side (buy) is suppressed while short.
+        pa.on_tick(make_tick(1, 108560000, 108562000)); // fast jumps up
+        pa.on_tick(make_tick(2, 108530000, 108532000)); // buy gap 28 pt >= 25
+        CHECK(!pa.poll_signal().has_value());           // suppressed
+
+        // Flat again: legacy behaviour returns (buy gap =
+        // fast.bid - slow.ask = 108560000-108532000 = +28 pt >= 25).
+        pa.on_position(0);
+        pa.set_position_entry(0);
+        pa.on_tick(make_tick(1, 108560000, 108562000));
+        pa.on_tick(make_tick(2, 108530000, 108532000));
+        CHECK(pa.poll_signal().has_value());
+
+        // Exit metric: short @ 108562000 (entry), slow ask 108532000 ->
+        // mark - entry = 108532000-108562000 = -3000 px = -3 pt.
+        pa.on_position(-1);
+        pa.set_position_entry(108562000);
+        pa.on_tick(make_tick(2, 108530000, 108532000));
+        CHECK(pa.dev_metric() >= 3.0);
+
+        // Legacy mode (position_aware=false) keeps old behaviour: opposite
+        // signals still emit and dev_metric is the display gap.
+        MomentumArbitrageStrategy legacy(1, 2, "EURUSD", 1000, 25, 20, 1);
+        legacy.on_position(-1);
+        legacy.on_tick(make_tick(1, 108560000, 108562000));
+        legacy.on_tick(make_tick(2, 108530000, 108532000));
+        auto ls = legacy.poll_signal();
+        CHECK(ls.has_value() && ls->side == Side::Buy);
+    }
+
     // 39. Trading schedule: UTC working hours, weekdays, overnight and news.
     {
         int minute = 0;

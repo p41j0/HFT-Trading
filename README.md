@@ -407,6 +407,13 @@ attach and live fills are not tested).
   `<session>-<host>.messages.current.log` / `.event.current.log`
   pairs with tags 554 and 925 redacted; `--check-config` prints the effective
   TLS/log settings (never passwords).
+- Position-aware momentum (off by default):
+  `momentum_position_aware` (per-symbol or global, non-zero = on) feeds the
+  engine book into the strategy: while a net position is open, an
+  OPPOSITE-side signal is suppressed instead of silently reversing the book
+  (same-direction stacking up to `max_open_positions` still works), and the
+  tpsl exit then closes the position on its own target. Legacy reverse-on-
+  opposite-signal semantics remain the default.
 - Cost model (WP7 parity): `signal_mode` (0 = mid/mid, 1 = tradable
   fast.bid-slow.ask / fast.ask-slow.bid), `commission_points` added to the
   entry threshold together with the live slow spread.
