@@ -139,8 +139,9 @@ One fixed shared-memory allocation, three zones:
 2. **Audit ring** — 4096 `UiAuditEvent` slots; UI keeps its own cursor and
    surfaces drop counts; on attach it replays the latest backlog.
 3. **Command ring** — UI→engine (`StrategyStart/Stop`, `FlattenAll`,
-   `PauseEntries/ResumeEntries`); the engine drains one command per loop;
-   a UI restart rewind is detected and re-synced.
+   `PauseEntries/ResumeEntries`, `EngineShutdown`); the engine drains one
+   command per loop and breaks before the next trading step on a shutdown
+   request; a UI restart rewind is detected and re-synced.
 
 ## 8. Persistence & observability
 

@@ -35,8 +35,11 @@ cmake --build build_release --config Release
 ```
 
 Target yang dihasilkan: `hft_mvp.exe` (engine), `hft_ui.exe` (desktop UI),
-`hft_tests.exe` (39 suite inti), `hft_tests_provider.exe` (suite S2 Provider
+`hft_tests.exe` (suite inti), `hft_tests_provider.exe` (suite S2 Provider
 Registry), `hft_tests_strategy_instance.exe` (suite S3 tab/preset/clone),
+`hft_tests_connection_catalogue.exe` (suite S1 catalogue),
+`hft_tests_connector_catalogue.exe` (suite S25 connector),
+`hft_tests_stop.exe` (acceptance STOP, Windows),
 `hft_tests_roadmap.exe` (suite recovery/compliance/risk/strategi baru),
 `hft_backtest.exe`, `hft_compliance.exe`, `hft_read_tfx.exe` (arsip .tfx
 → CSV), `hft_bench.exe`.
@@ -54,7 +57,7 @@ Opsional (Linux):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-ctest --test-dir build --output-on-failure          # core + provider + roadmap
+ctest --test-dir build --output-on-failure          # all suites (+ stop_acceptance on Windows)
 cmake -S . -B build_san -DHFT_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
 cmake -S . -B build_fuzz -DCMAKE_CXX_COMPILER=clang++ -DHFT_ENABLE_FUZZ=ON
 cmake --build build_fuzz --target hft_fuzz_fix
@@ -648,7 +651,7 @@ Kebijakan repo: **tidak ada secret di file config**.
 | Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat penandatangan anchor (bukan isi key; di luar repo) |
 | UI **Connections** → profil bernama | MT5, MT4 dan cTrade/cFIX; password DPAPI di `%LOCALAPPDATA%\hft-platform\profiles\{mt5,mt4,ctrade}\<nama>.json` (di luar repo) |
 | UI **Strategy Trading** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
-| UI **Strategy Trading** → STOP TRADING | hold 0,8 dtk: command shutdown graceful; tidak pernah flatten |
+| UI **Strategy Trading** → STOP TRADING | hold 0,8 dtk: blokir entry baru lalu command shutdown graceful; tidak pernah flatten |
 | UI **Connections** → **Catalogue (S1)** | routing metadata dari `servers.dat`/INI atau input manual di `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` (di luar repo; tanpa login/password/token/latency) |
 | UI **Connections** → **Connectors (S25)** | template routing di memori/clipboard saja; hanya **nama env** password/API key/token; tanpa file, socket, login, latency atau secret value |
 
@@ -675,9 +678,10 @@ Prosedur profil bernama (UI saja):
 5. **START TRADING**. UI menjalankan `hft_mvp.exe` (hidden, proses
    terpisah) dengan `--symbol=<kanonik>`, `--mt5-profile-a`/`--mt4-profile-a`,
    dan (TwoLeg) `--mt5-profile-b`/`--mt4-profile-b`; `--wire-a`/`--wire-b`
-   hanya dikirim bila berbeda dari kanonik. Password tidak pernah ditulis ke
+   selalu dikirim (field kosong = kanonik), sehingga `symbol_map` config tidak
+   menimpa simbol yang terlihat di panel. Password tidak pernah ditulis ke
    argv; engine mendekripsi DPAPI saat start. **STOP TRADING** (hold 0,8 dtk)
-   meminta shutdown graceful tanpa flatten.
+   memblokir entry baru lalu meminta shutdown graceful tanpa flatten.
 
 
 UI boleh dibuka sebelum engine. Setelah engine hidup, reader UI mencoba
@@ -699,8 +703,10 @@ keduanya untuk leg yang sama dengan varian MT5 adalah FATAL (exit 2).
 = FATAL, dan pada mode cFIX indeks tanpa id juga FATAL. `--wire-a`/`--wire-b`
 adalah nama simbol di terminal broker (1..11 karakter `[A-Za-z0-9._#-]`):
 feed leg dipetakan `wire -> kanonik`, `AUDIT|`/`SPEC|`/`ORDER|` memakai nama
-wire, dan jawaban AUDIT dinormalisasi kembali ke kanonik. Bila tidak diisi,
-engine memakai `provider.<venue>.symbol_map` (fallback `symbol_map` global).
+wire, dan jawaban AUDIT dinormalisasi kembali ke kanonik. START dari UI selalu
+mengirim nilai efektif (field kosong = kanonik). Hanya engine-first (tanpa UI
+dan tanpa `--wire-*`) yang memakai `provider.<venue>.symbol_map` (fallback
+`symbol_map` global).
 Profil bernama menimpa `connections.json` legacy dan nilai config. Untuk CLI,
 env `CFIXAPI_PASSWORD` dipakai bila password profil kosong; **START TRADING**
 memblokir profil cTrade tanpa password (UI tidak membaca env sebagai secret).
@@ -835,8 +841,9 @@ password tidak disentuh. Nilai efektif juga terlihat di
   manual) memunculkan mapping. Reader UI retry tiap 500 ms.
 - Satu UI controller per namespace; UI kedua = **OBSERVER** read-only.
 - Tutup UI tidak mematikan engine. **STOP TRADING** di tab Strategy Trading
-  (hold 0,8 dtk) meminta shutdown graceful ke engine: preset/venue stats
-  disimpan, feed di-join, jurnal di-flush, lalu proses keluar. STOP tidak
+  (hold 0,8 dtk) memblokir entry baru lalu meminta shutdown graceful ke
+  engine: preset/venue stats disimpan, feed di-join, jurnal di-flush, lalu
+  proses keluar. STOP tidak
   pernah flatten; posisi tetap terbuka di broker dan exit berhenti bersama
   engine. Bila engine tidak keluar dalam 8 dtk dan ia adalah child UI,
   tersedia **FORCE TERMINATE (UI child)** (hold 0,8 dtk) yang melewati
@@ -862,7 +869,7 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 | Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, lalu grup **EMERGENCY CLOSE** terpisah: FLATTEN PAIR / FLATTEN engine / FLATTEN ALL dengan press-and-hold 0,8 dtk |
 | Connections | profil bernama MT5, MT4 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, **Test ports** (listener IPv4 lokal; tidak membuka koneksi ke port EA) / **Test TCP** (TCP polos ke host quote, tanpa logon/kredensial), daftar profil di kanan; password di-mask, indikator stored/empty; banner **RESTART REQUIRED** bila profil disimpan/dihapus saat engine hidup (UI-child: stop lalu START lagi; engine-first: restart `hft_mvp` manual); FIX 4.4 read-only **postponed**; sub-tab **Catalogue (S1)** untuk impor `servers.dat`/INI MT5, filter/sort latency, prefill form dengan guard editor, dan readiness offline; sub-tab **Connectors (S25)** untuk katalog 41 halaman connector WP7 + adapter native (label native/template/catalogued/deferred) dan template routing offline FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA, cTrader Open API tanpa socket atau kredensial |
-| Strategy Trading | sub-tab **OneLeg** (cTrade quote + satu executor EA) dan **TwoLeg** (dua executor EA A/B; cTrade tidak dipakai); dropdown executor gabungan `MT5 / <nama>` atau `MT4 / <nama>`; **Strategy symbol** dari daftar `symbols` config (default entri pertama, bisa manual, fail-closed saat START) + **Venue symbol** per leg yang dikirim ke `AUDIT`/`SPEC`/`ORDER`; baris cTrade menampilkan `cFIX id` read-only; **START TRADING** meluncurkan `hft_mvp.exe` proses terpisah; **STOP TRADING** hold 0,8 dtk = shutdown graceful tanpa flatten |
+| Strategy Trading | sub-tab **OneLeg** (cTrade quote + satu executor EA) dan **TwoLeg** (dua executor EA A/B; cTrade tidak dipakai); dropdown executor gabungan `MT5 / <nama>` atau `MT4 / <nama>`; **Strategy symbol** dari daftar `symbols` config (default entri pertama, bisa manual, fail-closed saat START) + **Venue symbol** per leg yang dikirim ke `AUDIT`/`SPEC`/`ORDER`; mengganti Strategy symbol mereset kedua Venue symbol; TwoLeg menolak dua profil dengan login/server sama meski namanya berbeda; baris cTrade menampilkan `cFIX id` read-only; **START TRADING** meluncurkan `hft_mvp.exe` proses terpisah; **STOP TRADING** hold 0,8 dtk = blokir entry baru lalu shutdown graceful tanpa flatten |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; baris `REJECT` juga memuat `RISK <gate>: <alasan>` untuk risk manager, session/drawdown, execution/slippage guard, margin/notional, daily loss, twin/pair, stale feed, dan risk-manager (satu baris per engine+gate per 30 dtk); tooltip baris berisi timestamp/engine/kind/teks penuh dan hover menjeda daftar; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
 | Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP engine ada di Strategy Trading, pause dan flatten tetap hanya di Processors |
@@ -902,8 +909,9 @@ ditampilkan **META OFF** — UI tidak mengarang angka nol untuk feed/guard.
 **Tombol**:
 - **START TRADING / STOP TRADING** = siklus proses engine, hanya di tab
   Strategy Trading. START meluncurkan child `hft_mvp.exe`; STOP (hold 0,8 dtk)
-  meminta shutdown graceful. STOP **bukan** flatten dan **bukan** pengganti
-  STOP processor: exit/TP/SL berhenti bersama proses, posisi tetap di broker.
+  memblokir entry baru segera lalu meminta shutdown graceful. STOP **bukan**
+  flatten dan **bukan** pengganti STOP processor: exit/TP/SL berhenti bersama
+  proses, posisi tetap di broker.
 - **STOP/START processor** = entry engine terpilih saja; exit tetap dikelola engine.
 - **Pause/Resume entries** = gate entry **global**; exit tetap jalan, child TWAP/VWAP dibatalkan.
 - **FLATTEN PAIR** (engine twoleg) = tutup **kedua kaki** simbol yang sama — engine memperluas target

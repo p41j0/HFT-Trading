@@ -66,8 +66,8 @@ Two supported paths. Never run two engines on the same bridge namespace.
    **START TRADING**.
 6. Verify (same list as B below). The UI attaches to the child engine within
    ~500 ms; closing the UI does not stop that engine, while
-   **Strategy Trading -> STOP TRADING** (hold 0.8 s) requests a graceful stop
-   and never flattens.
+   **Strategy Trading -> STOP TRADING** (hold 0.8 s) blocks new entries and
+   requests a graceful stop; it never flattens.
 
 ### B. Engine-first CLI
 
@@ -114,8 +114,9 @@ selected profile lines with `password=present|missing`, never the value.
 exit 2). `--wire-a` / `--wire-b` are the broker-terminal names for that
 instrument; they must be 1..11 chars of `[A-Za-z0-9._#-]` and are applied to
 the leg feed remap, `AUDIT|`, `SPEC|` and the `ORDER|` symbol field (the MT4
-EA rejects a chart-symbol mismatch). If absent, the venue
-`provider.<id>.symbol_map` is used, then the global `symbol_map`.
+EA rejects a chart-symbol mismatch). START from the UI always passes the
+effective value (empty field = canonical); an engine-first launch without
+them uses the venue `provider.<id>.symbol_map`, then the global `symbol_map`.
 
 Relative paths resolve against the **CWD**, not the exe:
 
@@ -205,14 +206,15 @@ un_supervisor.ps1 ^
   venue symbol each terminal quotes; START is fail-closed: a symbol outside
   the config or an invalid venue symbol blocks it. The UI launches
   `hft_mvp.exe` hidden as its child; engine argv carries an absolute config
-  path, `--symbol`, the venue symbol when it differs, and profile names, never
-  a password. Output goes to
+  path, `--symbol`, explicit `--wire-a`/`--wire-b` (an empty field is sent as
+  canonical), and profile names, never a password. Output goes to
   `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`. START locks while a child
   or fresh snapshot exists.
 - **STOP TRADING** (hold 0.8 s) - the UI shutdown path. It sends an additive
-  `EngineShutdown` command; the engine audits it and leaves its loop through
-  the normal shutdown (venue stats, preset autosave, feed join, tick/trace/
-  compliance flush). It NEVER flattens: positions and broker exits stay live,
+  `EngineShutdown` command; the engine audits it, blocks new entries, breaks
+  before the next trading step, and leaves its loop through the normal
+  shutdown (venue stats, preset autosave, feed join, tick/trace/compliance
+  flush). It NEVER flattens: positions and broker exits stay live,
   so flatten first if that is the intent. If the engine is still alive after
   8 s and this UI launched it, **FORCE TERMINATE (UI child)** appears (hold
   0.8 s, skips preset/venue-stat saves). An engine-first process is not killed
@@ -347,10 +349,11 @@ offline check is a replay with one provider feed withheld (no `OPEN` line).
    flat too. After an `AMBIGUOUS` probe, check that account manually before
    restarting the engine.
 4. Only with the book flat: **Strategy Trading -> STOP TRADING** (hold 0.8 s)
-   for a UI child, else Ctrl-C / taskkill for engine-first. STOP is a
-   graceful shutdown, not a flatten: skipping step 1 leaves positions open at
-   the broker with no engine managing them. If it misses the 8 s window, the
-   UI child can be force-terminated (skips preset/venue-stat saves).
+   for a UI child, else Ctrl-C / taskkill for engine-first. STOP blocks new
+   entries immediately and is a graceful shutdown, not a flatten: skipping
+   step 1 leaves positions open at the broker with no engine managing them.
+   If it misses the 8 s window, the UI child can be force-terminated (skips
+   preset/venue-stat saves).
 5. Keep `state/positions.journal` — it is empty (all closed) or will be
    reconciled on the next start.
 

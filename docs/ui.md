@@ -541,18 +541,22 @@ never has to carry a trading mode.
   in-memory config. Repo config files are never modified and the override
   contains no ports or passwords.
 - **START TRADING** requires saved selection(s), a cTrade password for OneLeg,
-  two different account profiles for TwoLeg, a config symbol present in the
-  config, a valid venue symbol and an existing config. It inherits the UI
-  process environment; the selected cTrade profile supplies the cFIX password.
-  It runs `hft_mvp.exe` from the UI directory as a hidden child, stdout+stderr
-  in `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`, with `--symbol=<canonical>`
-  and only the non-redundant `--wire-a` / `--wire-b` arguments.
+  two TwoLeg profiles with different login/server (a different display name
+  alone is not enough), a config symbol present in the config, a valid venue
+  symbol and an existing config. It inherits the UI process environment; the
+  selected cTrade profile supplies the cFIX password. It runs `hft_mvp.exe`
+  from the UI directory as a hidden child, stdout+stderr in
+  `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`, with `--symbol=<canonical>`
+  and explicit `--wire-a` / `--wire-b` (an empty field is sent as the
+  canonical symbol, so a config `symbol_map` cannot override what this panel
+  shows).
 - **STOP TRADING** (hold 0.8 s) sits to the right of START and is enabled only
   while this UI can write commands and an engine is live (v2 snapshot or a UI
   child). It pushes `UiCmdEngineShutdown`; the engine prints `STOP requested by
-  UI - shutting down`, audits it, and leaves its main loop through the normal
-  shutdown path (save venue stats, preset autosave, join feeds, flush tick/
-  trace/compliance writers). **It never flattens**: positions stay open at the
+  UI`, audits it, sets `entries_paused`, and breaks before the next schedule,
+  tick or entry step. It then leaves its main loop through the normal shutdown
+  path (save venue stats, preset autosave, join feeds, flush tick/trace/
+  compliance writers). **It never flattens**: positions stay open at the
   broker and exits stop with the engine, and the panel says so in red while net
   lots or open tickets are non-zero. If nothing exits within 8 s:
   - a UI-launched child offers **FORCE TERMINATE (UI child)** (hold 0.8 s,
@@ -658,9 +662,10 @@ Named mapping `hft_ui_bridge_v2` — one allocation, three zones:
    engines.
 
 `EngineShutdown` (kind 6, additive) is a graceful stop request issued by the
-Strategy Trading **STOP TRADING** button. The engine audits it, then leaves its
-main loop through the same path as a Stop-flag exit and flushes its journals,
-venue stats and preset autosave. It does **not** flatten, cancel orders or send
+Strategy Trading **STOP TRADING** button. The engine audits it, blocks new
+entries, and breaks before the next trading step, then leaves its main loop
+through the same path as a Stop-flag exit and flushes its journals, venue
+stats and preset autosave. It does **not** flatten, cancel orders or send
 a broker order; engines older than the kind simply ignore it, and the UI falls
 back to a force-terminate of its own child after 8 s.
 
@@ -771,7 +776,8 @@ and similar ASCII are expected (the name is appended verbatim).
 ## Verification
 
 - `hft_tests` (ALL TESTS PASSED) and `hft_tests_roadmap` (ALL ROADMAP TESTS
-  PASSED). Run from the **repo root** — model fixtures load from `models/`
+  PASSED). Windows ctest also runs `stop_acceptance` (7/7); Linux remains
+  6/6 headless. Run from the **repo root** — model fixtures load from `models/`
   relative to CWD. The bridge is not on the hot path.
 - Smoke: start `hft_ui.exe` alone, save an MT5 and a cTrade profile (MT4
   optional), open **Strategy Trading**, pick OneLeg/TwoLeg and the executor(s),
@@ -780,10 +786,12 @@ and similar ASCII are expected (the name is appended verbatim).
   `--symbol`, profile names and no passwords in argv; the same UI flips to
   ENGINE LIVE, `bridge <n>ms` counts up, feeds show FRESH/STALE/NEVER,
   positions/audit populate, and START locks. With no position open, hold
-  **STOP TRADING** 0.8 s: the log shows `STOP requested by UI`, the engine exits
-  `0`, the UI returns to ENGINE OFFLINE, and venue stats/preset files were
-  written. A symbol outside the config or a malformed venue symbol keeps START
-  disabled with a red reason.
+  **STOP TRADING** 0.8 s: the log shows `STOP requested by UI` and `entries
+  blocked`, the engine exits `0` without evaluating another entry, the UI
+  returns to ENGINE OFFLINE, and venue stats/preset files were written.
+  `ctest -R stop_acceptance` automates the same command-ring path against an
+  idle UDP engine. A symbol outside the config or a malformed venue symbol
+  keeps START disabled with a red reason.
 - Screenshots: `tools/cap_ui.ps1` (window) and
   `tools/cap_ui_tab.ps1 -Tab <0..7> -Out <png>` (click nav tab, then capture).
 - Isolated metadata check:
@@ -826,7 +834,7 @@ and similar ASCII are expected (the name is appended verbatim).
   `completed (exit 0)` and the captured summary. Confirm the live engine's
   snapshot age keeps advancing and `tasklist` shows no second `hft_mvp`.
 - UI-P2 offline: with no engine, run at 1280x900, 1480x900 and 1920x1000 and
-  cycle 100/125/150%. The title/status group, all seven nav labels, Processors
+  cycle 100/125/150%. The title/status group, all eight nav labels, Processors
   controls and the wrapped bridge sentence must fit without horizontal
   clipping; the glossary scrolls to `REPLAY`. F1 opens/closes Help, Ctrl+K
   opens the palette with an empty query, typing filters, Enter navigates
@@ -886,9 +894,10 @@ and similar ASCII are expected (the name is appended verbatim).
   section while a UI handle keeps it alive.
 - START TRADING is the only launcher in the UI. Opening `hft_mvp.exe` directly
   still starts a headless engine. Closing the UI does not stop a running
-  engine; **STOP TRADING** on the Strategy Trading tab requests a graceful
-  shutdown and never flattens. A UI child that misses the 8 s window can be
-  force-terminated from that tab (that path skips preset/venue-stat saves).
+  engine; **STOP TRADING** on the Strategy Trading tab blocks new entries,
+  requests a graceful shutdown and never flattens. A UI child that misses the
+  8 s window can be force-terminated from that tab (that path skips
+  preset/venue-stat saves).
 - Metadata is one blob per namespace: an engine and its UI share it, but two
   engines with the same namespace are not supported (they would fight over
   the mapping) — use `HFT_UI_BRIDGE` for the second engine.
@@ -925,10 +934,20 @@ and similar ASCII are expected (the name is appended verbatim).
   only (process memory, not persisted). UTC remains the default; New York and
   London DST are automatic. News windows are absolute timestamps, not recurring
   events.
-- Strategy Baseline edits the first symbol in the selected config only and is
-  session-scoped (reloaded from the config at the next UI start). It cannot
+- Strategy Baseline edits the selected Strategy symbol (the first config entry
+  when the field is empty) and is session-scoped (reloaded from the config at
+  the next UI start). Changing the Strategy symbol clears both Venue symbol
+  fields because a venue name belongs to the instrument. The baseline cannot
   change symbols, venues, ports, risk limits or passwords; the engine keeps
   those in the repo config/profile store.
+- TwoLeg rejects legs whose profiles resolve to the same broker account
+  (login + case-insensitive server), even when the display names differ. A
+  profile without login/server cannot prove identity, so the different-name
+  check still applies to that pair.
+- For a UI-launched engine an empty Venue symbol is passed explicitly as the
+  canonical symbol; provider/global `symbol_map` is not consulted. An
+  engine-first `hft_mvp` launch keeps the old fallback (provider map, then
+  global map, then canonical).
 - The Backtester runner simulates the config's strategies and writes reports
   under its own state directory; it is not a tick-by-tick reconstruction of
   the live session and does not replay encrypted TFWE journals. It supports

@@ -33,8 +33,9 @@ Live-verified on demo accounts (2026-11-21..23):
   selection, all-venue execution-model overrides, Orders/Equity/Gap report
   views, baseline compare, CSV exports; no second `hft_mvp`). Commands remain
   two paths: Strategy Trading owns engine START TRADING / STOP TRADING (STOP
-  is a graceful shutdown, never a flatten); Processors owns per-engine
-  START/STOP, Pause/Resume entries, and press-and-hold FLATTEN
+  blocks new entries, is a graceful shutdown and never a flatten);
+  Processors owns per-engine START/STOP, Pause/Resume entries, and
+  press-and-hold FLATTEN
   engine/PAIR/ALL.
   S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-
   encrypted connection profiles are stored OUTSIDE the repo. Connections also carries
@@ -52,7 +53,7 @@ Live-verified on demo accounts (2026-11-21..23):
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
 
-Tests: **41 core suites + roadmap recovery suite** pass.
+Tests: **core suites + roadmap recovery suite + Windows stop acceptance** pass.
 
 ## Run (Windows)
 
@@ -72,8 +73,9 @@ UI launches `hft_mvp.exe` hidden as its child, writes `engine_ui_last.log`, and
 attaches to the bridge within ~500 ms. Engine argv carries the absolute config
 path, the selected symbol and profile names only, never passwords. Closing the
 UI does not stop the engine; **STOP TRADING** (hold 0.8 s) requests a graceful
-shutdown and never flattens. A UI-launched child that misses the 8 s window can
-be force-terminated from the same tab (that path skips preset/venue-stat saves).
+shutdown, blocks new entries immediately and never flattens. A UI-launched
+child that misses the 8 s window can be force-terminated from the same tab
+(that path skips preset/venue-stat saves).
 
 The same panel exposes **STRATEGY BASELINE** (min gap, max spread, lot, exit
 mode, combined target, leg TP/SL of the selected symbol in the config).
@@ -127,8 +129,9 @@ hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
 
 `--mt4-profile-a=` / `--mt4-profile-b=` select MT4 executor profiles from the
 same store (mutually exclusive with the MT5 variant for that leg).
-`--wire-a=` / `--wire-b=` override the broker-terminal symbol per leg when it
-differs from the config symbol; without them the engine uses
+`--wire-a=` / `--wire-b=` set the broker-terminal symbol per leg. START from
+the UI always passes the effective value (an empty field means canonical);
+an engine-first launch without them falls back to
 `provider.<venue>.symbol_map`, then the global `symbol_map`.
 
 From `build` use `..\config\...`; from `build\Release` or
@@ -558,8 +561,9 @@ top-level tab (OneLeg / TwoLeg submenus, one strategy symbol plus a venue symbol
 per leg, MT5 or MT4 executor); START TRADING launches
 `hft_mvp.exe` as a hidden child with `--symbol` and profile **names** only; the
 password stays DPAPI, outside argv and the repo. STOP TRADING (hold 0.8 s) pushes
-an additive `EngineShutdown` command: graceful journal/venue-stats/preset flush,
-never a flatten. FIX 4.4 is shown read-only and postponed. Orders/Audit is
+an additive `EngineShutdown` command: blocks new entries when drained, then a
+graceful journal/venue-stats/preset flush, never a flatten. FIX 4.4 is shown
+read-only and postponed. Orders/Audit is
 newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
 risk-reject and guard-trip rows use the `REJECT` kind with a `RISK` prefix and are
 throttled to one row per engine/gate per 30 s while the gate keeps rejecting;
