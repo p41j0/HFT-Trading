@@ -555,6 +555,29 @@ Sertifikasi live S24/S25 (2026-12-02):
   (FIX 4.4 lain, crypto, ITCH, cTrader OpenAPI) tetap `template`/offline dan
   belum disertifikasi.
 
+Runbook sertifikasi venue non-native (jalankan bila venue benar-benar
+diadopsi; setiap tahap punya gate exit-code yang jelas):
+1. **Template → wire adapter**: implementasikan
+   `IMarketDataSource`/`IOrderVenue` untuk venue itu di `src/market_data/`
+   atau `src/execution/`, daftarkan di provider registry (S2) dengan
+   `connector_type` baru, dan tambahkan constructor-flag di config. Unit
+   test codec harus lulus sebelum koneksi pertama.
+2. **Sertifikasi TLS/transport** (bila berlaku):
+   `hft_tls_probe <host> <port>` harus mengembalikan exit 0
+   (`TLS OK ... certificate validated`) sebelum kredensial disentuh.
+3. **Sertifikasi logon**: jalankan `hft_tls_probe --logon ...` dengan
+   kredensial uji dari env var; gate = `LOGON OK` (exit 0). Log per sesi
+   tetap ke `fix_log_dir` dengan 554/925 di-redaksi.
+4. **Sertifikasi quote**: jalankan engine mode venue itu dengan
+   `min_gap_points` menutup entry; gate = `quote flow` bertambah dan S20
+   `summary_feed.csv` mencatat sampel pasangan provider.
+5. **Sertifikasi order + Trades Discovery**: satu siklus entry→close pada
+   akun demo dengan jurnal order ber-hash + `summary_trades.csv` 13 kolom
+   terisi; parity Orders-vs-journal 1:1 seperti prosedur 2026-12-02.
+6. **Promosi label**: pindahkan baris Connectors (S25) dari `template` ke
+   `native` hanya setelah tahap 1-5 lulus; hasil tiap tahap dicatat di
+   `docs/usage.md` bagian ini.
+
 FIX TLS + log sesi (S24): `cfix_quote_ssl`, `cfix_trade_ssl`, `hftfeed_ssl`,
 `orderfix_ssl` membungkus sesi FIX terkait dengan implicit TLS pada port
 yang sama (verifikasi CA dari `third_party/ca-bundle.crt`, override env
