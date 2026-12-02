@@ -1118,6 +1118,7 @@ void load_ui_options() {
         return;
     }
     std::string line;
+    bool tabs_v2 = false;
     while (std::getline(in, line)) {
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -1125,7 +1126,7 @@ void load_ui_options() {
         const std::string val = trim_cr(line.substr(eq + 1));
         if (key == "preset") g_opts.preset = clamp_int(std::atoi(val.c_str()), 0, 3);
         else if (key == "start_tab")
-            g_opts.start_tab = clamp_int(std::atoi(val.c_str()), 0, 6);
+            g_opts.start_tab = clamp_int(std::atoi(val.c_str()), 0, 7);
         else if (key == "span_sec") {
             const int span = std::atoi(val.c_str());
             g_opts.span_sec =
@@ -1140,6 +1141,17 @@ void load_ui_options() {
         else if (key == "ctrade_profile") g_conn_prefs.ctrade_profile = val;
         else if (key == "engine_cfg_one") g_conn_prefs.engine_cfg_one = val;
         else if (key == "engine_cfg_two") g_conn_prefs.engine_cfg_two = val;
+        else if (key == "exec_kind_a")
+            g_conn_prefs.exec_kind_a = clamp_int(std::atoi(val.c_str()), 0, 1);
+        else if (key == "exec_kind_b")
+            g_conn_prefs.exec_kind_b = clamp_int(std::atoi(val.c_str()), 0, 1);
+        else if (key == "mt4_profile_a") g_conn_prefs.mt4_profile_a = val;
+        else if (key == "mt4_profile_b") g_conn_prefs.mt4_profile_b = val;
+        else if (key == "symbol") g_conn_prefs.symbol = val;
+        else if (key == "wire_a") g_conn_prefs.wire_a = val;
+        else if (key == "wire_b") g_conn_prefs.wire_b = val;
+        else if (key == "tabs_v2")
+            tabs_v2 = std::atoi(val.c_str()) != 0;
         else if (key == "bt_config") std::snprintf(g_opts.bt_config,
                               sizeof(g_opts.bt_config), "%s", val.c_str());
         else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
@@ -1179,6 +1191,12 @@ void load_ui_options() {
         else if (key == "onboarding_seen")
             g_opts.onboarding_seen = std::atoi(val.c_str()) != 0;
     }
+    // Strategy Trading became a top-level tab and shifted Orders / Audit,
+    // Backtester, Workspace and Options one slot right. Remap an old index
+    // once.
+    if (!tabs_v2 && g_opts.start_tab >= 3 && g_opts.start_tab <= 6)
+        g_opts.start_tab += 1;
+    g_opts.start_tab = clamp_int(g_opts.start_tab, 0, 7);
     g_ws.span_sec = g_opts.span_sec;
     g_ws.view = g_opts.ws_view;
     g_prefs_status = "loaded " + ui_prefs_path();
@@ -1201,6 +1219,14 @@ bool save_ui_options() {
     out << "ctrade_profile=" << g_conn_prefs.ctrade_profile << "\n";
     out << "engine_cfg_one=" << g_conn_prefs.engine_cfg_one << "\n";
     out << "engine_cfg_two=" << g_conn_prefs.engine_cfg_two << "\n";
+    out << "exec_kind_a=" << g_conn_prefs.exec_kind_a << "\n";
+    out << "exec_kind_b=" << g_conn_prefs.exec_kind_b << "\n";
+    out << "mt4_profile_a=" << g_conn_prefs.mt4_profile_a << "\n";
+    out << "mt4_profile_b=" << g_conn_prefs.mt4_profile_b << "\n";
+    out << "symbol=" << g_conn_prefs.symbol << "\n";
+    out << "wire_a=" << g_conn_prefs.wire_a << "\n";
+    out << "wire_b=" << g_conn_prefs.wire_b << "\n";
+    out << "tabs_v2=1\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";
     out << "trace_dir=" << g_opts.trace_dir << "\n";
@@ -1231,17 +1257,17 @@ void apply_ui_preset(int preset, int& nav_tab) {
         g_ws_pending_view = WsView_Overview;
         nav_tab = 1;
     } else if (preset == 1) { // Analyse: price + gap history
-        g_opts.start_tab = 5;
+        g_opts.start_tab = 6;
         g_opts.ws_view = WsView_Chart;
         g_ws.span_sec = 120;
         g_ws_pending_view = WsView_Chart;
-        nav_tab = 5;
+        nav_tab = 6;
     } else if (preset == 2) { // Debug: feeds, guards, identity
-        g_opts.start_tab = 5;
+        g_opts.start_tab = 6;
         g_opts.ws_view = WsView_Debug;
         g_ws.span_sec = 60;
         g_ws_pending_view = WsView_Debug;
-        nav_tab = 5;
+        nav_tab = 6;
     }
     save_ui_options();
 }
@@ -3980,10 +4006,10 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::Spacing();
     section_label("STARTUP / CHART");
     const char* tab_names[] = {"Dashboard", "Processors", "Connections",
-                               "Orders / Audit", "Backtester", "Workspace",
-                               "Options"};
+                               "Strategy Trading", "Orders / Audit",
+                               "Backtester", "Workspace", "Options"};
     ImGui::SetNextItemWidth(300.0f * g_font_scale);
-    ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 7);
+    ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 8);
     ImGui::SetNextItemWidth(300.0f * g_font_scale);
     ImGui::Combo("Workspace view", &g_opts.ws_view,
                  "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0"
@@ -4015,29 +4041,6 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     ImGui::TextDisabled("%s", g_prefs_status.c_str());
     ImGui::TextDisabled("file: %s", ui_prefs_path().c_str());
     ImGui::TextDisabled("No passwords or credentials are ever written here.");
-
-    ImGui::Spacing();
-    section_label("BACKTESTER DEFAULTS");
-    ImGui::SetNextItemWidth(560.0f * g_font_scale);
-    ImGui::InputText("Config", g_opts.bt_config, sizeof(g_opts.bt_config));
-    ImGui::SetNextItemWidth(560.0f * g_font_scale);
-    ImGui::InputText("Tick files", g_opts.bt_ticks,
-                     sizeof(g_opts.bt_ticks));
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Separate inputs with ';'. Each may be a .tfx, an S20 "
-                        "provider .ticks trace, or a directory of them. "
-                        "Paths resolve from the hft_ui working directory.");
-    ImGui::TextDisabled("The isolated runner keeps its own log and never "
-                        "writes the live UI bridge.");
-    ImGui::TextDisabled("Reports: %s\\state\\reports", bt_work_dir().c_str());
-    ImGui::PopTextWrapPos();
-    ImGui::SetNextItemWidth(560.0f * g_font_scale);
-    ImGui::InputText("Trace dir (S20 summaries)", g_opts.trace_dir,
-                     sizeof(g_opts.trace_dir));
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Feed/Discovery reads summary_feed.csv and "
-                        "summary_trades.csv here; read-only.");
-    ImGui::PopTextWrapPos();
 
     ImGui::Spacing();
     section_label("ENGINE IDENTITY - READ ONLY");
@@ -4092,6 +4095,7 @@ enum : int {
     PCmd_TabDashboard = 0,
     PCmd_TabProcessors,
     PCmd_TabConnections,
+    PCmd_TabStrategy,
     PCmd_TabOrdersAudit,
     PCmd_TabBacktester,
     PCmd_TabWorkspace,
@@ -4126,6 +4130,7 @@ const PaletteCmd kPaletteCmds[] = {
     {"Go: Dashboard", PCmd_TabDashboard},
     {"Go: Processors (the only trading controls)", PCmd_TabProcessors},
     {"Go: Connections", PCmd_TabConnections},
+    {"Go: Strategy Trading (OneLeg / TwoLeg)", PCmd_TabStrategy},
     {"Go: Orders / Audit", PCmd_TabOrdersAudit},
     {"Go: Backtester", PCmd_TabBacktester},
     {"Go: Processor workspace", PCmd_TabWorkspace},
@@ -4156,6 +4161,7 @@ void run_palette_action(int action, int& current_tab) {
         case PCmd_TabDashboard:
         case PCmd_TabProcessors:
         case PCmd_TabConnections:
+        case PCmd_TabStrategy:
         case PCmd_TabOrdersAudit:
         case PCmd_TabBacktester:
         case PCmd_TabWorkspace:
@@ -4164,39 +4170,39 @@ void run_palette_action(int action, int& current_tab) {
             break;
         case PCmd_ViewOverview:
             g_ws_pending_view = WsView_Overview;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewChart:
             g_ws_pending_view = WsView_Chart;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewOrders:
             g_ws_pending_view = WsView_Orders;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewDiscovery:
             g_ws_pending_view = WsView_Discovery;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewLog:
             g_ws_pending_view = WsView_Log;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewDebug:
             g_ws_pending_view = WsView_Debug;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewFeed:
             g_ws_pending_view = WsView_Feed;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewSettings:
             g_ws_pending_view = WsView_Settings;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ViewSchedule:
             g_ws_pending_view = WsView_Schedule;
-            current_tab = 5;
+            current_tab = 6;
             break;
         case PCmd_ToggleHelp:
             g_help_open = !g_help_open;
@@ -5637,7 +5643,8 @@ void tab_state_light(ImU32 color) {
 
 namespace {
 
-// The engine may start after this UI: the Connections tab launches hft_mvp
+// The engine may start after this UI: the Strategy Trading tab launches
+// hft_mvp
 // as a child process. The bridge mappings cannot be opened once at startup,
 // so retry lazily (500 ms) until they exist, without blocking the frame.
 template <typename T>
@@ -5760,10 +5767,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     bool done = false;
     auto last_frame = std::chrono::steady_clock::now();
     auto prev_frame_end = last_frame;
-    // 0 Dashboard, 1 Processors, 2 Connections, 3 Orders / Audit,
-    // 4 Backtester, 5 Processor workspace, 6 Options
+    // 0 Dashboard, 1 Processors, 2 Connections, 3 Strategy Trading,
+    // 4 Orders / Audit, 5 Backtester, 6 Processor workspace, 7 Options
     g_ws_pending_view = g_opts.ws_view;
-    int current_tab = clamp_int(g_opts.start_tab, 0, 6);
+    int current_tab = clamp_int(g_opts.start_tab, 0, 7);
     g_help_open = !g_opts.onboarding_seen || g_first_run_launch;
 
     while (!done) {
@@ -6003,22 +6010,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::BeginChild("nav", ImVec2(0, 38.0f * g_font_scale),
                           ImGuiChildFlags_Borders);
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
-                              "Orders / Audit", "Backtester", "Workspace",
-                              "Options"};
+                              "Strategy Trading", "Orders / Audit",
+                              "Backtester", "Workspace", "Options"};
 
-        float tab_nat[7] = {};
-        float tab_total = ImGui::GetStyle().ItemSpacing.x * 6.0f;
-        for (int i = 0; i < 7; ++i) {
-            tab_nat[i] = ImGui::CalcTextSize(tabs[i]).x +
-                         ImGui::GetStyle().FramePadding.x * 2.0f + 2.0f;
-            tab_total += tab_nat[i];
-        }
-        const float tab_avail =
-            ImGui::GetContentRegionAvail().x - 4.0f;
-        const float tab_extra =
-            tab_total < tab_avail ? (tab_avail - tab_total) / 7.0f
-                                     : 0.0f;
-        for (int i = 0; i < 7; ++i) {
+        const float tab_gap = ImGui::GetStyle().ItemSpacing.x;
+        const float tab_avail = ImGui::GetContentRegionAvail().x - 4.0f;
+        float tab_w = (tab_avail - tab_gap * 7.0f) / 8.0f;
+        if (tab_w < 70.0f) tab_w = 70.0f;
+        for (int i = 0; i < 8; ++i) {
             if (i) ImGui::SameLine();
             ImGui::SetCursorPosY(6.0f * g_font_scale);
             const bool sel = current_tab == i;
@@ -6026,7 +6025,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                   sel ? kColMuted : kColSecondary);
             ImGui::PushStyleColor(ImGuiCol_Text,
                                   sel ? kColForeground : kColMutedFg);
-            if (ImGui::Button(tabs[i], ImVec2(tab_nat[i] + tab_extra,
+            if (ImGui::Button(tabs[i], ImVec2(tab_w,
                                              28.0f * g_font_scale)))
                 current_tab = i;
             ImGui::PopStyleColor(2);
@@ -6943,11 +6942,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 g_conn_prefs.dirty = false;
             }
             ImGui::EndChild();
-        } else if (current_tab == 4) {
+        } else if (current_tab == 3) {
+            ImGui::BeginChild("strat", content_sz);
+            hft::ui::draw_strategy_tab(
+                s, M, live, meta_fresh, has_meta, observer, can_control,
+                can_control ? ui_controls.operator->() : nullptr,
+                ui_now, g_conn_prefs);
+            if (g_conn_prefs.dirty) {
+                save_ui_options();
+                g_conn_prefs.dirty = false;
+            }
+            ImGui::EndChild();
+        } else if (current_tab == 5) {
             ImGui::BeginChild("bt", content_sz);
             draw_backtester_tab(s, ui_now);
             ImGui::EndChild();
-        } else if (current_tab == 3) {
+        } else if (current_tab == 4) {
             ImGui::BeginChild("audit", content_sz);
             ImGui::TextUnformatted("Orders / Audit");
             ImGui::SameLine();
@@ -7202,7 +7212,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 audit_hover_pause = row_hovered;
             }
             ImGui::EndChild();
-        } else if (current_tab == 5) {
+        } else if (current_tab == 6) {
             ImGui::BeginChild("workspace", content_sz);
             if (draw_workspace(s, M, meta_fresh, has_meta, live, observer,
                                can_control, sel_engine, ui_bridge_ns, ui_now,
@@ -7211,7 +7221,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                sched_editor.operator->()))
                 current_tab = 1;
             ImGui::EndChild();
-        } else if (current_tab == 6) {
+        } else if (current_tab == 7) {
             ImGui::BeginChild("options", content_sz);
             draw_ws_options(M, has_meta, ui_bridge_ns, observer, can_control,
                             current_tab);

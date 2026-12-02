@@ -926,6 +926,13 @@ int main(int argc, char** argv) {
         option_value("--ctrade-profile");
     const std::optional<std::string> strategy_override_arg =
         option_value("--strategy-override");
+    const std::optional<std::string> symbol_arg = option_value("--symbol");
+    const std::optional<std::string> wire_a_arg = option_value("--wire-a");
+    const std::optional<std::string> wire_b_arg = option_value("--wire-b");
+    const std::optional<std::string> mt4_a_arg =
+        option_value("--mt4-profile-a");
+    const std::optional<std::string> mt4_b_arg =
+        option_value("--mt4-profile-b");
     const std::string cwd = []() -> std::string {
         std::error_code ec;
         const auto p = std::filesystem::current_path(ec);
@@ -934,6 +941,28 @@ int main(int argc, char** argv) {
     bool check_config = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-config") == 0) check_config = true;
+    }
+
+    // Desktop launcher symbol selection. `--symbol` picks one canonical entry
+    // out of the config `symbols` list (index alignment with hftfeed_symbol_key
+    // and cfix_symbol is preserved when narrowing). `--wire-a/--wire-b` name the
+    // same instrument on each broker terminal and must fit the char[12] wire
+    // field. Validate the syntax here; membership is checked after config load.
+    const auto validate_wire_arg = [](const char* flag,
+                                      const std::optional<std::string>& value) {
+        if (!value || hft::valid_wire_symbol(*value)) return true;
+        std::printf("FATAL symbol: %s must be 1..11 chars of "
+                    "[A-Za-z0-9._#-] (got '%s')\n",
+                    flag, value->c_str());
+        return false;
+    };
+    if (!validate_wire_arg("--wire-a", wire_a_arg) ||
+        !validate_wire_arg("--wire-b", wire_b_arg)) {
+        return 2;
+    }
+    if (symbol_arg && symbol_arg->empty()) {
+        std::printf("FATAL symbol: --symbol requires a name\n");
+        return 2;
     }
 
     std::string cfg_path = cfg_explicit ? *cfg_arg
@@ -1155,10 +1184,25 @@ int main(int argc, char** argv) {
     ProfileStore profile_store;
     Mt5Profile   mt5_a_profile{};
     Mt5Profile   mt5_b_profile{};
+    Mt4Profile   mt4_a_profile{};
+    Mt4Profile   mt4_b_profile{};
     CTradeProfile ctrade_profile{};
     bool         mt5_a_loaded = false;
     bool         mt5_b_loaded = false;
+    bool         mt4_a_loaded = false;
+    bool         mt4_b_loaded = false;
     bool         ctrade_loaded = false;
+
+    if (mt4_a_arg && (mt5_a_arg || mt5_leg_arg)) {
+        std::printf("FATAL profile: use either --mt5-profile-a/--mt5-profile "
+                    "or --mt4-profile-a for leg A, not both\n");
+        return 2;
+    }
+    if (mt4_b_arg && mt5_b_arg) {
+        std::printf("FATAL profile: use either --mt5-profile-b or "
+                    "--mt4-profile-b for leg B, not both\n");
+        return 2;
+    }
 
     if (mt5_a_arg && mt5_leg_arg) {
         std::printf("FATAL profile: use either --mt5-profile or "
@@ -1216,7 +1260,34 @@ int main(int argc, char** argv) {
         cfg.cfix_password       = ctrade_profile.password;
         ctrade_loaded           = true;
     }
-
+    if (mt4_a_arg) {
+        if (mt4_a_arg->empty()) {
+            std::printf("FATAL profile: --mt4-profile-a requires a name\n");
+            return 2;
+        }
+        std::string error;
+        if (!profile_store.load_mt4(*mt4_a_arg, mt4_a_profile, &error)) {
+            std::printf("FATAL profile MT4 A: %s\n", error.c_str());
+            return 2;
+        }
+        cfg.slow_tcp_port = mt4_a_profile.feeder_port;
+        cfg.ea_port       = mt4_a_profile.executor_port;
+        mt4_a_loaded      = true;
+    }
+    if (mt4_b_arg) {
+        if (mt4_b_arg->empty()) {
+            std::printf("FATAL profile: --mt4-profile-b requires a name\n");
+            return 2;
+        }
+        std::string error;
+        if (!profile_store.load_mt4(*mt4_b_arg, mt4_b_profile, &error)) {
+            std::printf("FATAL profile MT4 B: %s\n", error.c_str());
+            return 2;
+        }
+        cfg.legb_tcp_port = mt4_b_profile.feeder_port;
+        cfg.ea_port_b    = mt4_b_profile.executor_port;
+        mt4_b_loaded     = true;
+    }
     std::size_t strategy_override_count = 0;
     std::string strategy_override_path;
     std::vector<std::pair<std::string, std::string>> strategy_override_values;
@@ -1256,6 +1327,16 @@ int main(int argc, char** argv) {
                         mt5_b_profile.name.c_str(),
                         static_cast<unsigned>(mt5_b_profile.feeder_port),
                         static_cast<unsigned>(mt5_b_profile.executor_port));
+        if (mt4_a_loaded)
+            std::printf("PROFILE mt4 A '%s': feeder=%u executor=%u\n",
+                        mt4_a_profile.name.c_str(),
+                        static_cast<unsigned>(mt4_a_profile.feeder_port),
+                        static_cast<unsigned>(mt4_a_profile.executor_port));
+        if (mt4_b_loaded)
+            std::printf("PROFILE mt4 B '%s': feeder=%u executor=%u\n",
+                        mt4_b_profile.name.c_str(),
+                        static_cast<unsigned>(mt4_b_profile.feeder_port),
+                        static_cast<unsigned>(mt4_b_profile.executor_port));
         if (ctrade_loaded)
             std::printf("PROFILE cTrade '%s': host=%s port=%u sender=%s "
                         "target=%s sub=%s password=%s\n",
@@ -1312,13 +1393,109 @@ int main(int argc, char** argv) {
         if (!tls_ok) return 2;
     }
 
-    const auto symbol_names = split_list(cfg.symbols);
-    const auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
-    const auto cfix_ids     = split_list(cfg.cfix_symbol);
+    auto symbol_names = split_list(cfg.symbols);
+    auto hftfeed_keys = split_list(cfg.hftfeed_symbol_key);
+    auto cfix_ids     = split_list(cfg.cfix_symbol);
     if (symbol_names.empty()) {
         std::printf("error: config 'symbols' list is empty\n");
         return 1;
     }
+    // Strategy Trading symbol picker: narrow every index-aligned list to the
+    // one selected instrument. Failing here is safer than silently trading the
+    // first configured symbol with the wrong venue id.
+    if (symbol_arg) {
+        std::size_t symbol_index = 0;
+        std::string select_error;
+        if (!hft::select_config_symbol(symbol_names, *symbol_arg, &symbol_index,
+                                       &select_error)) {
+            std::printf("FATAL symbol: %s\n", select_error.c_str());
+            return 2;
+        }
+        if ((cfg.mode == "cfix" || cfg.mode == "cfix-demo") &&
+            !cfg.cfix_discover && symbol_index >= cfix_ids.size()) {
+            std::printf("FATAL symbol: '%s' has no cfix_symbol id (index %zu "
+                        ">= %zu)\n",
+                        symbol_names[symbol_index].c_str(), symbol_index,
+                        cfix_ids.size());
+            return 2;
+        }
+        const std::string selected = symbol_names[symbol_index];
+        if (!hftfeed_keys.empty()) {
+            const std::string key = symbol_index < hftfeed_keys.size()
+                                        ? hftfeed_keys[symbol_index]
+                                        : hftfeed_keys.back();
+            hftfeed_keys.assign(1, key);
+        }
+        if (!cfix_ids.empty()) {
+            const std::string id = symbol_index < cfix_ids.size()
+                                       ? cfix_ids[symbol_index]
+                                       : cfix_ids.back();
+            cfix_ids.assign(1, id);
+        }
+        symbol_names.assign(1, selected);
+        std::printf("SYMBOL select: %s (config index %zu)\n",
+                    selected.c_str(), symbol_index);
+    }
+
+    // Per-venue wire symbol: the name the broker terminal/chart actually quotes.
+    // CLI wins, then the venue's provider.<id>.symbol_map (FROM=TO), then the
+    // global symbol_map. Empty means the venue already speaks canonically.
+    const std::string canonical_symbol = symbol_names.front();
+    const auto resolve_wire =
+        [&](const std::optional<std::string>& cli,
+            std::uint32_t venue_id) -> std::string {
+        if (cli) return *cli;
+        const std::string key =
+            "provider." + std::to_string(venue_id) + ".symbol_map";
+        std::string map = lookup_str(cfg.raw, key, "");
+        if (map.empty()) map = lookup_str(cfg.raw, "symbol_map", "");
+        for (const auto& kv : split_list(map)) {
+            const auto eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= kv.size())
+                continue;
+            if (kv.substr(eq + 1) == canonical_symbol)
+                return kv.substr(0, eq);
+        }
+        return {};
+    };
+    const std::string wire_a =
+        resolve_wire(wire_a_arg, cfg.slow_venue_id);
+    const std::string wire_b =
+        resolve_wire(wire_b_arg, cfg.legb_venue_id);
+    if (!wire_a.empty() && !hft::valid_wire_symbol(wire_a)) {
+        std::printf("FATAL symbol: wire A '%s' is not a valid terminal "
+                    "symbol\n", wire_a.c_str());
+        return 2;
+    }
+    if (!wire_b.empty() && !hft::valid_wire_symbol(wire_b)) {
+        std::printf("FATAL symbol: wire B '%s' is not a valid terminal "
+                    "symbol\n", wire_b.c_str());
+        return 2;
+    }
+    if (!wire_a.empty())
+        std::printf("SYMBOL wire A: %s -> %s\n", wire_a.c_str(),
+                    canonical_symbol.c_str());
+    if (!wire_b.empty())
+        std::printf("SYMBOL wire B: %s -> %s\n", wire_b.c_str(),
+                    canonical_symbol.c_str());
+
+    // EA feeder for a leg: rename the terminal's wire symbol to the canonical
+    // strategy symbol at ingest, so every downstream consumer (strategy, risk,
+    // journal) keeps speaking config symbols.
+    const auto maybe_wire =
+        [&](std::unique_ptr<IMarketDataSource> source,
+            const std::string& wire) -> std::unique_ptr<IMarketDataSource> {
+        if (wire.empty() || wire == canonical_symbol) return source;
+        std::vector<std::pair<std::string, std::string>> remap;
+        remap.emplace_back(wire, canonical_symbol);
+        return std::make_unique<SymbolRemapSource>(std::move(source),
+                                                   std::move(remap));
+    };
+    const auto make_wire_source =
+        [&](std::uint16_t port, std::uint32_t venue_id,
+            const std::string& wire) -> std::unique_ptr<IMarketDataSource> {
+        return maybe_wire(std::make_unique<TcpSource>(port, venue_id), wire);
+    };
 
     if (cfg.max_instances < 1 || cfg.max_instances > 32) {
         std::printf("FATAL config: max_instances must be 1..32\n");
@@ -2043,6 +2220,10 @@ int main(int argc, char** argv) {
                     cfg.cfix_password.empty() ? "no password" : "password present");
         std::printf("  symbols    : %s | point=%.5f lot=%.2f\n",
                     cfg.symbols.c_str(), cfg.point, cfg.lot);
+        std::printf("  symbol sel : %s | wire A=%s wire B=%s\n",
+                    canonical_symbol.c_str(),
+                    wire_a.empty() ? "-" : wire_a.c_str(),
+                    wire_b.empty() ? "-" : wire_b.c_str());
         std::printf("  fast       : venue=%u %s replay=%s udp=%u group=%s dpdk=%d\n",
                     static_cast<unsigned>(cfg.fast_venue_id),
                     cfg.fast_venue_name.c_str(), cfg.fast_replay_path.c_str(),
@@ -2088,6 +2269,16 @@ int main(int argc, char** argv) {
                         mt5_b_profile.name.c_str(),
                         static_cast<unsigned>(mt5_b_profile.feeder_port),
                         static_cast<unsigned>(mt5_b_profile.executor_port));
+        if (mt4_a_loaded)
+            std::printf("  profile A  : mt4=%s feeder=%u executor=%u\n",
+                        mt4_a_profile.name.c_str(),
+                        static_cast<unsigned>(mt4_a_profile.feeder_port),
+                        static_cast<unsigned>(mt4_a_profile.executor_port));
+        if (mt4_b_loaded)
+            std::printf("  profile B  : mt4=%s feeder=%u executor=%u\n",
+                        mt4_b_profile.name.c_str(),
+                        static_cast<unsigned>(mt4_b_profile.feeder_port),
+                        static_cast<unsigned>(mt4_b_profile.executor_port));
         if (ctrade_loaded)
             std::printf("  profile FIX: ctrade=%s host=%s port=%u sender=%s "
                         "target=%s sub=%s password=%s\n",
@@ -3221,7 +3412,8 @@ int main(int argc, char** argv) {
 
     if (cfg.mode == "hftfeed") {
         add_hftfeed_fast();
-        sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port, cfg.slow_venue_id));
+        sources.push_back(make_wire_source(cfg.slow_tcp_port, cfg.slow_venue_id,
+                                           wire_a));
         std::printf("hftfeed: %s:%u (fast, %zu symbols) + tcp :%u (slow, MT5 EA)\n",
                     cfg.hftfeed_host.c_str(), static_cast<unsigned>(cfg.hftfeed_port),
                     symbol_names.size(), static_cast<unsigned>(cfg.slow_tcp_port));
@@ -3229,8 +3421,8 @@ int main(int argc, char** argv) {
     } else if (cfg.mode == "cfix" || cfg.mode == "cfix-demo") {
         if (cfg.mode == "cfix") {
             add_cfix_quote(cfg.fast_venue_id);
-            sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
-                                                          cfg.slow_venue_id));
+            sources.push_back(make_wire_source(cfg.slow_tcp_port,
+                                              cfg.slow_venue_id, wire_a));
             std::printf("cfix mode: %s:%u (fast) + tcp :%u (slow, MT5 EA)\n",
                         cfg.cfix_host.c_str(), static_cast<unsigned>(cfg.cfix_quote_port),
                         static_cast<unsigned>(cfg.slow_tcp_port));
@@ -3256,21 +3448,21 @@ int main(int argc, char** argv) {
         sources.push_back(
             std::make_unique<DpdkSource>(cfg.dpdk_port, cfg.fast_venue_id,
                                              cfg.dpdk_eal_args));
-        sources.push_back(std::make_unique<TcpSource>(cfg.slow_tcp_port,
-                                                      cfg.slow_venue_id));
+        sources.push_back(make_wire_source(cfg.slow_tcp_port,
+                                          cfg.slow_venue_id, wire_a));
         std::printf("dpdk mode: port %d (fast, zero-copy) + tcp :%u (slow, MT5 EA)\n",
                     cfg.dpdk_port, static_cast<unsigned>(cfg.slow_tcp_port));
     } else if (cfg.mode == "twoleg") {
         // Two MT5 broker legs: venue 2 = broker A feeder, venue 3 = broker B
         // feeder; executors (order_venue "ea") pair per venue below.
-        auto fa = std::make_unique<TcpSource>(cfg.slow_tcp_port,
-                                              cfg.slow_venue_id);
-        auto fb = std::make_unique<TcpSource>(cfg.legb_tcp_port,
-                                              cfg.legb_venue_id);
-        feeder_a = fa.get();
-        feeder_b = fb.get();
-        sources.push_back(std::move(fa));
-        sources.push_back(std::move(fb));
+        auto raw_a = std::make_unique<TcpSource>(cfg.slow_tcp_port,
+                                                 cfg.slow_venue_id);
+        auto raw_b = std::make_unique<TcpSource>(cfg.legb_tcp_port,
+                                                 cfg.legb_venue_id);
+        feeder_a = raw_a.get();
+        feeder_b = raw_b.get();
+        sources.push_back(maybe_wire(std::move(raw_a), wire_a));
+        sources.push_back(maybe_wire(std::move(raw_b), wire_b));
         std::printf("twoleg mode: MT5 feeder v%u :%u + v%u :%u\n",
                     cfg.slow_venue_id, static_cast<unsigned>(cfg.slow_tcp_port),
                     cfg.legb_venue_id, static_cast<unsigned>(cfg.legb_tcp_port));
@@ -3350,6 +3542,8 @@ int main(int argc, char** argv) {
         venue    = ea_venue.get();
         ea_venue->set_report_rate_limit(cfg.report_rate_limit_per_sec);
         ea_venue->set_recovery_venue(cfg.slow_venue_id);
+        if (!wire_a.empty())
+            ea_venue->set_audit_alias(canonical_symbol, wire_a);
         multi.set_route(cfg.slow_venue_id, venue);
         std::printf("ea executor A: listening :%u (venue %u)\n",
                     static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
@@ -3364,14 +3558,10 @@ int main(int argc, char** argv) {
             ea_venue_b->set_report_rate_limit(cfg.report_rate_limit_per_sec);
             ea_venue_b->set_recovery_venue(cfg.legb_venue_id);
             // The B terminal may trade a broker-native wire symbol while the
-            // strategy uses the canonical one. AUDIT must ask for the native
-            // name and normalize the answer back to canonical.
-            for (const auto& kv : split_list(lookup_str(cfg.raw, "symbol_map", ""))) {
-                const auto eq = kv.find('=');
-                if (eq == std::string::npos || eq == 0 || eq + 1 >= kv.size())
-                    continue;
-                ea_venue_b->set_audit_alias(kv.substr(eq + 1), kv.substr(0, eq));
-            }
+            // strategy uses the canonical one. AUDIT, SPEC and ORDER translate
+            // per venue and answers normalize back to canonical.
+            if (!wire_b.empty())
+                ea_venue_b->set_audit_alias(canonical_symbol, wire_b);
             std::printf("ea executor B: listening :%u (venue %u)\n",
                         static_cast<unsigned>(cfg.ea_port_b),
                         cfg.legb_venue_id);
@@ -4983,7 +5173,9 @@ int main(int argc, char** argv) {
     };
 
     TickData tick;
+    bool ui_stop_requested = false;
     while (true) {
+        if (ui_stop_requested) break;
         ui_publish();
         schedule_publish();
         drain_schedule_edits();
@@ -5241,6 +5433,13 @@ int main(int argc, char** argv) {
                     std::puts(("UI    RESUME " + target->name).c_str());
                     ui_audit(hft::UiAudit_System, target->name,
                              "RESUME (UI)");
+                    break;
+                }
+                case hft::UiCmdEngineShutdown: {
+                    ui_stop_requested = true;
+                    std::puts("UI    STOP requested (graceful engine shutdown)");
+                    ui_audit(hft::UiAudit_System, "",
+                             "STOP requested by UI - shutting down");
                     break;
                 }
                 default: break;

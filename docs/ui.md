@@ -31,7 +31,7 @@ part of this UI and have no hidden screen or command path.
 | [DEMO] hft-platform  cfix demo.cfixapi.com acct 10139618  ( ) ENGINE LIVE   |
 |                                                  bridge 41ms  20:41:02 UTC |
 +-----------------------------------------------------------------------------+
-| Dashboard | Processors | Connections | Orders/Audit | Backtester | Workspace | Options |
+| Dashboard | Processors | Connections | Strategy Trading | Orders/Audit | Backtester | Workspace | Options |
 +-----------------------------------------------------------------------------+
 | ALL SYSTEMS NOMINAL                                                         |
 +-----------------------------------------------------------------------------+
@@ -39,13 +39,14 @@ part of this UI and have no hidden screen or command path.
 |  Dashboard: metric strip, DATAFEED ANALYSE, positions, latency chart        |
 |  Processors: engine table + selection, DATAFEED ANALYSE, PROTECTION,        |
 |              Pause/Resume entries, START/STOP, FLATTEN engine, FLATTEN ALL  |
-|  Connections: MT5/cTrade profiles + Strategy Trading / START TRADING      |
+|  Connections: MT5/MT4/cTrade account profiles, catalogue, connectors        |
+|  Strategy Trading: OneLeg/TwoLeg submenus, symbol per leg, START/STOP       |
 |  Orders / Audit: newest-first trail, engine/kind/text filters, hold, copy,  |
 |                  CSV export, clear view                                     |
 |  Backtester: isolated runner, trace/model inputs, report views, compare    |
 |  Workspace: processor rail + Overview/Chart/Orders/Discovery/Log/Debug/    |
 |             Feed/Settings/Schedule                                          |
-|  Options: layout presets, startup/chart defaults, backtester paths, role    |
+|  Options: layout presets, startup/chart defaults, role                      |
 +-----------------------------------------------------------------------------+
 | CPU 12%  MEM 8%  DISK 28%  |  DEMO cfix  |  engine XAUUSDs/A  |  PID 12345    |
 | bridge 123ms  |  FAST 80ms / SLOW 120ms  |  signals 42  |  orders 7  |  UTC |
@@ -360,10 +361,10 @@ UI-only preferences, persisted outside the repo at
 
 - presets **Trade** (Processors, 30 s), **Analyse** (Workspace Chart, 120 s)
   and **Debug** (Workspace Debug, 60 s);
-- default tab on launch and default Workspace view;
+- default tab on launch and default Workspace view (the default-tab index is
+  migrated once from the earlier 7-tab layout via `tabs_v2=1`, so an old value
+  opens the intended tab instead of the adjacent one);
 - chart window and chart Hold;
-- backtester config/tick paths, S20 trace directory, and isolated execution
-  model overrides (open/close latency, max slip, zero-slip %);
 - **Appearance / accessibility**: font scale **100 / 125 / 150%** (atlas
   rebuilt at the next frame boundary, never mid-submit), **high contrast**
   (brighter disabled text/borders and yellow focus ring) and **compact
@@ -402,16 +403,21 @@ Keyboard controls live in the shortcut block, not in Options:
 
 ### Connections
 
-Profile manager plus the only engine launcher in the UI.
+Profile manager for account connections. The engine launcher lives in the
+separate **Strategy Trading** tab.
 
-- Sub-tabs: `MT5`, `cTrade`, `Catalogue (S1)`, `Connectors (S25)`,
-  `FIX 4.4 - postponed`, `Strategy Trading`.
+- Sub-tabs: `MT5`, `cTrade`, `MT4`, `Catalogue (S1)`, `Connectors (S25)`,
+  `FIX 4.4 - postponed`.
 - `+` creates a draft. **Save** writes it, **Delete** removes it after
   confirmation. Delete is disabled for a draft that was never saved.
 - MT5: Profile name, Feeder port (MqlPriceFeeder), Executor port
   (MqlTradeExecutor), Login, Password, Server. The EA bridge uses the two
   ports; login/password/server are terminal reference fields and are never
   sent to the engine.
+- MT4: the same form and semantics as MT5 (`profiles\mt4\`), defaults
+  feeder 20004 / executor 21004. An MT4 profile selectable for START uses the
+  same EA bridge; the MT4 executor is compile-verified but has not been
+  live-attached yet, and the Strategy Trading summary says so.
 - cTrade (the cFIX quote session): Profile name, Host name, Port,
   Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
   in `cfix_username` in the engine config; the port is the plain-TCP quote
@@ -444,7 +450,7 @@ Profile manager plus the only engine launcher in the UI.
     `127.0.0.1` only. The catalogue is stored outside the repo at
     `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt`; it contains no
     account, login, password, token or DPAPI value.
-  - The saved MT5/cTrade lists share a case-insensitive name filter.
+  - The saved MT5/MT4/cTrade lists share a case-insensitive name filter.
 - **Connectors (S25)** is an offline connector-SDK catalogue, not a second
   launcher. It covers all 41 WP7 connector pages plus the native adapters and
   labels each row `native` (adapter exists in this repository), `template`
@@ -492,35 +498,73 @@ Profile manager plus the only engine launcher in the UI.
   stop the child and press START TRADING again, and the engine-first case to
   restart `hft_mvp` manually and re-attach. The marker clears on a successful
   START or when no engine is live; it is not persisted across a UI restart.
-- **Strategy Trading** picks `OneLeg` (cTrade quote + MT5 A execution) or
-  `TwoLeg` (MT5 A + MT5 B; cTrade not used), the profile names, and the engine
-  config path.
+- Launching, symbol selection and STOP live in the **Strategy Trading** tab
+  (next section). Connections owns accounts only.
+- Store: `%LOCALAPPDATA%\hft-platform\profiles\mt5\<name>.json`,
+  `...\mt4\<name>.json` and `...\ctrade\<name>.json`, outside the repo.
+  Password fields are DPAPI-encrypted (current Windows user). UI preferences
+  contain names only, never secrets.
+- Closing the UI detaches; the child engine keeps running.
+
+### Strategy Trading
+
+The only engine launcher. Sub-tabs `OneLeg` and `TwoLeg` select the topology;
+switching a sub-tab rewrites the persisted `strategy` value, so Connections
+never has to carry a trading mode.
+
+- **OneLeg**: cTrade quote profile + one EA executor (MT5 or MT4). **TwoLeg**:
+  two EA executors, broker A and broker B; cTrade is not used. The executor
+  dropdown lists both stores as `MT5 / <name>` and `MT4 / <name>`; TwoLeg
+  rejects two identical `(store, name)` pairs.
+- **Strategy symbol**: dropdown over the selected config's `symbols` list plus
+  a free-text field (hint `XAUUSD`). Empty means the first configured symbol.
+  The selection is fail-closed at START: a symbol outside the config blocks the
+  launch with the configured alternatives in the message. On a cFIX config
+  the same index selects the numeric `cfix_symbol` id, shown read-only as
+  `cFIX id <n>` on the cTrade row.
+- **Venue symbol** per leg: the name the broker terminal/chart actually quotes.
+  Empty means the canonical strategy symbol. It must be 1..11 chars of
+  `[A-Za-z0-9._#-]` (the `char[12]` wire field), otherwise START is blocked.
+  The engine maps the A/B feeders `venue -> strategy` at ingest, sends the
+  venue name in `AUDIT|`, `SPEC|` and the `ORDER|` symbol field, and normalizes
+  AUDIT answers back to the canonical symbol. This is required by the MT4 EA,
+  which rejects an ORDER whose symbol differs from its chart; the MT5 EA
+  ignores the field.
 - **STRATEGY BASELINE** shows the effective per-symbol `min_gap_points`,
   `max_spread_points`, `lot`, `exit_mode`, `combined_target_points`,
   `leg_tp_points` and `leg_sl_points` loaded from the selected config and its
-  sibling `risk_limits.json`. `Edit baseline parameters` exposes the fields;
-  `Reload from config` discards edits. With `Apply baseline at START` checked,
-  **START TRADING** writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini`
-  (outside the repo) and appends `--strategy-override=<path>`. The engine
-  validates that allow-list and the lot against
-  `max_position_per_symbol`, then prepends it to its in-memory config. Repo
-  config files are never modified and the override contains no ports or
-  passwords.
-- **START TRADING** requires saved selection(s), a cTrade password for
-  OneLeg, two different MT5 names for TwoLeg, and an existing config. It
-  inherits the UI process environment; the selected cTrade profile supplies
-  the cFIX password. It runs `hft_mvp.exe` from the UI directory as a hidden
-  child, stdout+stderr in
-  `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`.
-- Engine argv carries an absolute config path and profile **names**; it never
-  carries a password. The engine decrypts DPAPI at startup. Profile arguments
-  override the legacy `connections.json` store and the repo config.
-- Store: `%LOCALAPPDATA%\hft-platform\profiles\mt5\<name>.json` and
-  `...\ctrade\<name>.json`, outside the repo. Password fields are
-  DPAPI-encrypted (current Windows user). UI preferences contain names only,
-  never secrets.
-- Closing the UI detaches; the child engine keeps running. There is no UI
-  stop button.
+  sibling `risk_limits.json`. The fields are editable; `Reload from config`
+  discards edits. With `Apply baseline at START` checked, **START TRADING**
+  writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini` (outside the repo)
+  and appends `--strategy-override=<path>`. The engine validates that allow-list
+  and the lot against `max_position_per_symbol`, then prepends it to its
+  in-memory config. Repo config files are never modified and the override
+  contains no ports or passwords.
+- **START TRADING** requires saved selection(s), a cTrade password for OneLeg,
+  two different account profiles for TwoLeg, a config symbol present in the
+  config, a valid venue symbol and an existing config. It inherits the UI
+  process environment; the selected cTrade profile supplies the cFIX password.
+  It runs `hft_mvp.exe` from the UI directory as a hidden child, stdout+stderr
+  in `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`, with `--symbol=<canonical>`
+  and only the non-redundant `--wire-a` / `--wire-b` arguments.
+- **STOP TRADING** (hold 0.8 s) sits to the right of START and is enabled only
+  while this UI can write commands and an engine is live (v2 snapshot or a UI
+  child). It pushes `UiCmdEngineShutdown`; the engine prints `STOP requested by
+  UI - shutting down`, audits it, and leaves its main loop through the normal
+  shutdown path (save venue stats, preset autosave, join feeds, flush tick/
+  trace/compliance writers). **It never flattens**: positions stay open at the
+  broker and exits stop with the engine, and the panel says so in red while net
+  lots or open tickets are non-zero. If nothing exits within 8 s:
+  - a UI-launched child offers **FORCE TERMINATE (UI child)** (hold 0.8 s,
+    `TerminateProcess`), explicitly warning that preset and venue-stat saves
+    are skipped;
+  - an engine-first process is not touched by the UI; the panel asks the
+    operator to stop it externally (Ctrl+C).
+- Engine argv carries an absolute config path, the selected canonical symbol and
+  profile **names**; it never carries a password. The engine decrypts DPAPI at
+  startup.
+  Profile arguments override the legacy `connections.json` store and the repo
+  config.
 
 ### Orders / Audit
 
@@ -558,7 +602,9 @@ snapshot and cannot write the command ring.
   `.ticks`, or directories of them, separated by `;`. Both are validated
   before spawn; relative paths resolve from the UI working directory and are
   passed to the child as absolute paths. Trace inputs share the host receive
-  clock, so the CLI merges them chronologically.
+  clock, so the CLI merges them chronologically. These inputs (and the trace
+  directory below) live **only here**; Options no longer duplicates them, and
+  the persisted keys are unchanged.
 - **TRACE INPUTS**: `SCAN TRACE DIR` lists `.ticks`/`.tfx` files under the
   configured trace directory (default `state/trace`); checked files are
   appended to the tick list for that run. The directory is persisted with the
@@ -608,7 +654,15 @@ Named mapping `hft_ui_bridge_v2` — one allocation, three zones:
    `UiCommand` (ts, kind, target engine), UI writes, engine drains one command
    per loop iteration. A UI restart rewinds the cursor; the engine re-syncs.
    Commands: `StrategyStart`, `StrategyStop`, `FlattenAll`,
-   `PauseEntries`, `ResumeEntries`. Empty target = all engines.
+   `PauseEntries`, `ResumeEntries`, `EngineShutdown`. Empty target = all
+   engines.
+
+`EngineShutdown` (kind 6, additive) is a graceful stop request issued by the
+Strategy Trading **STOP TRADING** button. The engine audits it, then leaves its
+main loop through the same path as a Stop-flag exit and flushes its journals,
+venue stats and preset autosave. It does **not** flatten, cancel orders or send
+a broker order; engines older than the kind simply ignore it, and the UI falls
+back to a force-terminate of its own child after 8 s.
 
 The engine never blocks on any of these; a UI crash has zero trading impact.
 The UI may start **before** the engine: bridge readers retry every 500 ms and
@@ -719,12 +773,19 @@ and similar ASCII are expected (the name is appended verbatim).
 - `hft_tests` (ALL TESTS PASSED) and `hft_tests_roadmap` (ALL ROADMAP TESTS
   PASSED). Run from the **repo root** — model fixtures load from `models/`
   relative to CWD. The bridge is not on the hot path.
-- Smoke: start `hft_ui.exe` alone, save an MT5 and a cTrade profile, then press
-  **START TRADING**. The child `hft_mvp.exe` appears with profile names (never
-  passwords) in argv; the same UI flips to ENGINE LIVE, `bridge <n>ms` counts
-  up, feeds show FRESH/STALE/NEVER, positions/audit populate, and START locks.
+- Smoke: start `hft_ui.exe` alone, save an MT5 and a cTrade profile (MT4
+  optional), open **Strategy Trading**, pick OneLeg/TwoLeg and the executor(s),
+  leave the symbol and venue symbol as the config defaults (or type matching
+  values), then press **START TRADING**. The child `hft_mvp.exe` appears with
+  `--symbol`, profile names and no passwords in argv; the same UI flips to
+  ENGINE LIVE, `bridge <n>ms` counts up, feeds show FRESH/STALE/NEVER,
+  positions/audit populate, and START locks. With no position open, hold
+  **STOP TRADING** 0.8 s: the log shows `STOP requested by UI`, the engine exits
+  `0`, the UI returns to ENGINE OFFLINE, and venue stats/preset files were
+  written. A symbol outside the config or a malformed venue symbol keeps START
+  disabled with a red reason.
 - Screenshots: `tools/cap_ui.ps1` (window) and
-  `tools/cap_ui_tab.ps1 -Tab <0..6> -Out <png>` (click nav tab, then capture).
+  `tools/cap_ui_tab.ps1 -Tab <0..7> -Out <png>` (click nav tab, then capture).
 - Isolated metadata check:
   ```
   set HFT_UI_BRIDGE=replay1
@@ -823,9 +884,11 @@ and similar ASCII are expected (the name is appended verbatim).
 - The UI retries a missing bridge mapping every 500 ms until it attaches.
   It does not detect an engine restart by name; the restarted engine reuses the
   section while a UI handle keeps it alive.
-- START TRADING is the only launcher in the UI. Opening `hft_mvp.exe` directly still
-  starts a headless engine. Closing the UI does not stop a running engine,
-  and the Connections tab has no Stop button.
+- START TRADING is the only launcher in the UI. Opening `hft_mvp.exe` directly
+  still starts a headless engine. Closing the UI does not stop a running
+  engine; **STOP TRADING** on the Strategy Trading tab requests a graceful
+  shutdown and never flattens. A UI child that misses the 8 s window can be
+  force-terminated from that tab (that path skips preset/venue-stat saves).
 - Metadata is one blob per namespace: an engine and its UI share it, but two
   engines with the same namespace are not supported (they would fight over
   the mapping) — use `HFT_UI_BRIDGE` for the second engine.

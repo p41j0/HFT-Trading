@@ -54,14 +54,20 @@ Two supported paths. Never run two engines on the same bridge namespace.
    `EA_AUTH_TOKEN` / `METRICS_TOKEN` (optional), run `hft_ui.exe`. The child
    inherits that environment. Do not start `hft_mvp.exe`.
 3. **Connections -> MT5 -> `+`**: Profile name, Feeder port, Executor port,
-   Login/Password/Server (terminal reference), **Save**.
+   Login/Password/Server (terminal reference), **Save**. Repeat under
+   **Connections -> MT4** only if leg A/B is an MT4 terminal; the MT4 executor
+   is compile-verified, not live-attached yet.
 4. **Connections -> cTrade -> `+`**: Profile name, Host name, Port,
    Password, SenderCompID, TargetCompID, SenderSubID, **Save**.
-5. **Connections -> Strategy Trading**: `OneLeg` (MT5 A + cTrade) or
-   `TwoLeg` (MT5 A + MT5 B), select the saved profiles, config JSON, then
+5. **Strategy Trading** (top-level tab, no longer under Connections):
+   sub-tab `OneLeg` (one EA + cTrade) or `TwoLeg` (EA A + EA B), select the
+   saved executor profile(s) (`MT5 / <name>` or `MT4 / <name>`), the config
+   JSON, the strategy symbol and the venue symbol each terminal quotes, then
    **START TRADING**.
 6. Verify (same list as B below). The UI attaches to the child engine within
-   ~500 ms; closing the UI does not stop that engine.
+   ~500 ms; closing the UI does not stop that engine, while
+   **Strategy Trading -> STOP TRADING** (hold 0.8 s) requests a graceful stop
+   and never flattens.
 
 ### B. Engine-first CLI
 
@@ -96,12 +102,20 @@ empty):
 
 ```bat
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
-  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
+  --symbol=XAUUSDs --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
 `--mt5-profile` is an alias for A; TwoLeg uses `--mt5-profile-a`
-and `--mt5-profile-b`. `--check-config` prints the selected profile lines
-with `password=present|missing`, never the value.
+and `--mt5-profile-b`, or `--mt4-profile-a` / `--mt4-profile-b` for the MT4
+store (do not mix MT5 and MT4 flags for one leg). `--check-config` prints the
+selected profile lines with `password=present|missing`, never the value.
+`--symbol` narrows the index-aligned `symbols` / `hftfeed_symbol_key` /
+`cfix_symbol` lists to one instrument (unknown symbol or missing cFIX id =
+exit 2). `--wire-a` / `--wire-b` are the broker-terminal names for that
+instrument; they must be 1..11 chars of `[A-Za-z0-9._#-]` and are applied to
+the leg feed remap, `AUDIT|`, `SPEC|` and the `ORDER|` symbol field (the MT4
+EA rejects a chart-symbol mismatch). If absent, the venue
+`provider.<id>.symbol_map` is used, then the global `symbol_map`.
 
 Relative paths resolve against the **CWD**, not the exe:
 
@@ -181,17 +195,28 @@ un_supervisor.ps1 ^
 
 ## 5. Daily operation (UI)
 
-- **Connections -> MT5 / cTrade** - named profile manager. `+` creates a
-  draft, **Save** writes it, **Delete** (confirmed) removes it. Saved names
+- **Connections -> MT5 / MT4 / cTrade** - named profile manager. `+` creates
+  a draft, **Save** writes it, **Delete** (confirmed) removes it. Saved names
   are listed on the right and load with one click. Password fields are DPAPI
   outside the repo; FIX 4.4 is read-only and postponed.
-- **Strategy Trading -> START TRADING** - choose OneLeg (cTrade + MT5 A) or
-  TwoLeg (MT5 A + B), the saved profile names, the config JSON, then start.
-  The UI launches `hft_mvp.exe` hidden as its child; engine argv carries an
-  absolute config path and profile names, never a password. Output goes to
+- **Strategy Trading -> START TRADING** - OneLeg (cTrade + one EA) or TwoLeg
+  (two EA legs A/B), each executor pickable from the MT5 or MT4 store. Choose
+  the strategy symbol (the config `symbols` list, or type it manually) and the
+  venue symbol each terminal quotes; START is fail-closed: a symbol outside
+  the config or an invalid venue symbol blocks it. The UI launches
+  `hft_mvp.exe` hidden as its child; engine argv carries an absolute config
+  path, `--symbol`, the venue symbol when it differs, and profile names, never
+  a password. Output goes to
   `%LOCALAPPDATA%\hft-platform\engine_ui_last.log`. START locks while a child
-  or fresh snapshot exists. Closing the UI does not stop the engine; there is
-  no Stop-engine button.
+  or fresh snapshot exists.
+- **STOP TRADING** (hold 0.8 s) - the UI shutdown path. It sends an additive
+  `EngineShutdown` command; the engine audits it and leaves its loop through
+  the normal shutdown (venue stats, preset autosave, feed join, tick/trace/
+  compliance flush). It NEVER flattens: positions and broker exits stay live,
+  so flatten first if that is the intent. If the engine is still alive after
+  8 s and this UI launched it, **FORCE TERMINATE (UI child)** appears (hold
+  0.8 s, skips preset/venue-stat saves). An engine-first process is not killed
+  by the UI. Closing the UI still only detaches.
 - **STOP <engine>** — stop new entries for that engine; exits continue.
   **START** resumes. Every command is echoed in the Audit tab.
 - **Pause entries / Resume entries** — global entry gate.
@@ -316,12 +341,16 @@ offline check is a replay with one provider feed withheld (no `OPEN` line).
 ## 9. Shutdown
 
 1. UI: **FLATTEN ALL** if positions are open (double-confirm), or STOP the
-   engines and let exits run.
+   processors and let exits run.
 2. Verify `ea audit` count 0 in both terminals.
 3. If the S5 external probe is enabled, verify the separate test account is
    flat too. After an `AMBIGUOUS` probe, check that account manually before
    restarting the engine.
-4. Stop the engine (Ctrl-C / taskkill), then close the UI and terminals.
+4. Only with the book flat: **Strategy Trading -> STOP TRADING** (hold 0.8 s)
+   for a UI child, else Ctrl-C / taskkill for engine-first. STOP is a
+   graceful shutdown, not a flatten: skipping step 1 leaves positions open at
+   the broker with no engine managing them. If it misses the 8 s window, the
+   UI child can be force-terminated (skips preset/venue-stat saves).
 5. Keep `state/positions.journal` — it is empty (all closed) or will be
    reconciled on the next start.
 

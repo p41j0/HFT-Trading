@@ -1,6 +1,6 @@
-# Capture hft_ui after clicking nav tab N (0..6).
+# Capture hft_ui after clicking nav tab N (0..7).
 # Usage: powershell -File tools\cap_ui_tab.ps1 <tab_index> <out_png> [process_id]
-# Nav geometry: window padding 12, buttons 160x26 @ y=42 (client), 8 spacing.
+# Nav geometry: root padding 12, 8 equal buttons, 8 spacing, y=42 (client).
 # ClickX/ClickY (>0) add a second click relative to the window top-left, for
 # capturing a sub-tab inside the selected tab.
 param(
@@ -11,8 +11,8 @@ param(
   [int]$ClickY = 0
 )
 
-if ($Tab -lt 0 -or $Tab -gt 6) {
-  Write-Output 'TAB OUT OF RANGE (0..6)'
+if ($Tab -lt 0 -or $Tab -gt 7) {
+  Write-Output 'TAB OUT OF RANGE (0..7)'
   exit 1
 }
 
@@ -23,6 +23,7 @@ using System.Runtime.InteropServices;
 public class CapTabUI {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
@@ -47,10 +48,17 @@ Start-Sleep -Milliseconds 900
 
 $r = New-Object CapTabUI+RECT
 [CapTabUI]::GetWindowRect($h, [ref]$r) | Out-Null
+$cr = New-Object CapTabUI+RECT
+[CapTabUI]::GetClientRect($h, [ref]$cr) | Out-Null
 
 # client offset for WS_OVERLAPPEDWINDOW at 100% DPI ~ (8, 31); root window
-# padding pushes children down 8px; nav button center y = 8 + 36 + 6 + 13
-$cx = $r.L + 8 + 12 + $Tab * 168 + 80
+# padding pushes children down 8px; nav button center y = 8 + 36 + 6 + 13.
+# The nav row is 8 equal-width buttons: content width = client width - 24
+# (root padding), minus 8 borders/spacing, minus 7 inter-button gaps.
+$gap = 8
+$tab_w = ($cr.R - 40 - 7 * $gap) / 8
+if ($tab_w -lt 70) { $tab_w = 70 }
+$cx = $r.L + 8 + 12 + 8 + [int]($Tab * ($tab_w + $gap) + $tab_w / 2)
 $cy = $r.T + 31 + 63 + 8
 [CapTabUI]::SetCursorPos($cx, $cy) | Out-Null
 Start-Sleep -Milliseconds 150

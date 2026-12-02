@@ -3,12 +3,14 @@
 //
 // Profiles live OUTSIDE the repository:
 //   %LOCALAPPDATA%\hft-platform\profiles\mt5\<name>.json
+//   %LOCALAPPDATA%\hft-platform\profiles\mt4\<name>.json
 //   %LOCALAPPDATA%\hft-platform\profiles\ctrade\<name>.json
 //
 // Passwords are DPAPI-encrypted (current Windows user) before they touch
 // disk. The engine accepts a profile by name on its command line:
 //   --mt5-profile=<name>      --ctrade-profile=<name>
 //   --mt5-profile-a=<name>    --mt5-profile-b=<name>
+//   --mt4-profile-a=<name>    --mt4-profile-b=<name>
 // so a password never appears in argv, a shortcut, or the repo config.
 
 #include <cstdint>
@@ -22,6 +24,15 @@ struct Mt5Profile {
     std::string   name;
     std::uint16_t feeder_port = 20003;   // MqlPriceFeeder listener
     std::uint16_t executor_port = 21003; // MqlTradeExecutor listener
+    std::string   login;                 // terminal reference only
+    std::string   password;              // terminal reference only (DPAPI)
+    std::string   server;                // terminal reference only
+};
+
+struct Mt4Profile {
+    std::string   name;
+    std::uint16_t feeder_port = 20004;   // MqlPriceFeeder listener (MT4)
+    std::uint16_t executor_port = 21004; // MqlTradeExecutor listener (MT4)
     std::string   login;                 // terminal reference only
     std::string   password;              // terminal reference only (DPAPI)
     std::string   server;                // terminal reference only
@@ -55,17 +66,22 @@ public:
     bool available() const noexcept; // Windows + non-empty root
 
     std::vector<Mt5Profile>   mt5_profiles(std::string* error = nullptr) const;
+    std::vector<Mt4Profile>   mt4_profiles(std::string* error = nullptr) const;
     std::vector<CTradeProfile> ctrade_profiles(std::string* error = nullptr) const;
 
     bool load_mt5(std::string_view name, Mt5Profile& out,
+                  std::string* error = nullptr) const;
+    bool load_mt4(std::string_view name, Mt4Profile& out,
                   std::string* error = nullptr) const;
     bool load_ctrade(std::string_view name, CTradeProfile& out,
                      std::string* error = nullptr) const;
 
     bool save_mt5(const Mt5Profile& p, std::string* error = nullptr) const;
+    bool save_mt4(const Mt4Profile& p, std::string* error = nullptr) const;
     bool save_ctrade(const CTradeProfile& p, std::string* error = nullptr) const;
 
     bool delete_mt5(std::string_view name, std::string* error = nullptr) const;
+    bool delete_mt4(std::string_view name, std::string* error = nullptr) const;
     bool delete_ctrade(std::string_view name,
                        std::string* error = nullptr) const;
 
@@ -75,6 +91,7 @@ private:
 
 // Suggested unique display names for the "+" action.
 std::string next_mt5_name(const std::vector<Mt5Profile>& existing);
+std::string next_mt4_name(const std::vector<Mt4Profile>& existing);
 std::string next_ctrade_name(const std::vector<CTradeProfile>& existing);
 
 } // namespace hft

@@ -646,8 +646,9 @@ Kebijakan repo: **tidak ada secret di file config**.
 | Env `EA_AUTH_TOKEN` | token bridge EA (harus sama dengan `InpAuthToken` di EA) |
 | Env `METRICS_TOKEN` | bearer `/metrics` & dashboard |
 | Env `HFT_ANCHOR_PRIVATE_KEY` | path PEM privat penandatangan anchor (bukan isi key; di luar repo) |
-| UI **Connections** → profil bernama | MT5 dan cTrade/cFIX; password DPAPI di `%LOCALAPPDATA%\hft-platform\profiles\{mt5,ctrade}\<nama>.json` (di luar repo) |
-| UI **Connections** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
+| UI **Connections** → profil bernama | MT5, MT4 dan cTrade/cFIX; password DPAPI di `%LOCALAPPDATA%\hft-platform\profiles\{mt5,mt4,ctrade}\<nama>.json` (di luar repo) |
+| UI **Strategy Trading** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
+| UI **Strategy Trading** → STOP TRADING | hold 0,8 dtk: command shutdown graceful; tidak pernah flatten |
 | UI **Connections** → **Catalogue (S1)** | routing metadata dari `servers.dat`/INI atau input manual di `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` (di luar repo; tanpa login/password/token/latency) |
 | UI **Connections** → **Connectors (S25)** | template routing di memori/clipboard saja; hanya **nama env** password/API key/token; tanpa file, socket, login, latency atau secret value |
 
@@ -662,12 +663,22 @@ Prosedur profil bernama (UI saja):
 2. Tab **cTrade** -> tombol `+`. Isi Profile name, Host name, Port,
    Password, SenderCompID, TargetCompID, SenderSubID. **Save**.
    Username (553) tetap dari `cfix_username` di config engine.
-3. Tab **Strategy Trading** -> pilih **OneLeg** (cTrade + MT5 A) atau
-   **TwoLeg** (MT5 A + MT5 B), pilih nama profil, cek path config.
-4. **START TRADING**. UI menjalankan `hft_mvp.exe` (hidden, proses
-   terpisah) dengan `--mt5-profile-a=<nama>` dan
-   `--ctrade-profile=<nama>` / `--mt5-profile-b=<nama>`. Password tidak
-   pernah ditulis ke argv; engine mendekripsi DPAPI saat start.
+3. Opsional: tab **MT4** -> tombol `+` untuk profil MT4 (default feeder
+   `20004`, executor `21004`). Profil MT4 dapat dipilih sebagai executor A/B
+   pada START; EA MT4 masih **compile-verified**, belum live-attach.
+4. Tab **Strategy Trading** -> sub-tab **OneLeg** (cTrade + satu EA) atau
+   **TwoLeg** (dua EA A/B). Pilih profil pada dropdown executor gabungan
+   (`MT5 / <nama>` atau `MT4 / <nama>`), isi **Strategy symbol** dari daftar
+   `symbols` config (atau ketik manual), lalu **Venue symbol** per leg bila
+   nama di terminal broker berbeda. Baris cTrade menampilkan `cFIX id <n>`
+   read-only dari `cfix_symbol`.
+5. **START TRADING**. UI menjalankan `hft_mvp.exe` (hidden, proses
+   terpisah) dengan `--symbol=<kanonik>`, `--mt5-profile-a`/`--mt4-profile-a`,
+   dan (TwoLeg) `--mt5-profile-b`/`--mt4-profile-b`; `--wire-a`/`--wire-b`
+   hanya dikirim bila berbeda dari kanonik. Password tidak pernah ditulis ke
+   argv; engine mendekripsi DPAPI saat start. **STOP TRADING** (hold 0,8 dtk)
+   meminta shutdown graceful tanpa flatten.
+
 
 UI boleh dibuka sebelum engine. Setelah engine hidup, reader UI mencoba
 attach tiap 500 ms; tidak perlu menutup UI. Profil FIX 4.4 sengaja
@@ -676,15 +687,24 @@ attach tiap 500 ms; tidak perlu menutup UI. Profil FIX 4.4 sengaja
 Argumen engine ekuivalen (tanpa UI):
 
 ```bat
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --symbol=XAUUSDs ^
   --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
-`--mt5-profile=<nama>` adalah alias untuk profil A. Profil bernama menimpa
-`connections.json` legacy dan nilai config. Untuk CLI, env `CFIXAPI_PASSWORD`
-dipakai bila password profil kosong; **START TRADING** memblokir profil cTrade
-tanpa password (UI tidak membaca env sebagai secret). Port cTrade adalah quote
-session plain TCP, demo cFIX `5201`.
+`--mt5-profile=<nama>` adalah alias untuk profil A. `--mt4-profile-a=` /
+`--mt4-profile-b=` memakai store MT4 dengan semantik port yang sama; memakai
+keduanya untuk leg yang sama dengan varian MT5 adalah FATAL (exit 2).
+`--symbol=<kanonik>` menyempitkan daftar `symbols` config secara indeks agar
+`hftfeed_symbol_key` dan `cfix_symbol` tetap sejajar; simbol di luar config
+= FATAL, dan pada mode cFIX indeks tanpa id juga FATAL. `--wire-a`/`--wire-b`
+adalah nama simbol di terminal broker (1..11 karakter `[A-Za-z0-9._#-]`):
+feed leg dipetakan `wire -> kanonik`, `AUDIT|`/`SPEC|`/`ORDER|` memakai nama
+wire, dan jawaban AUDIT dinormalisasi kembali ke kanonik. Bila tidak diisi,
+engine memakai `provider.<venue>.symbol_map` (fallback `symbol_map` global).
+Profil bernama menimpa `connections.json` legacy dan nilai config. Untuk CLI,
+env `CFIXAPI_PASSWORD` dipakai bila password profil kosong; **START TRADING**
+memblokir profil cTrade tanpa password (UI tidak membaca env sebagai secret).
+Port cTrade adalah quote session plain TCP, demo cFIX `5201`.
 
 ---
 
@@ -703,7 +723,10 @@ session plain TCP, demo cFIX `5201`.
    `connectors/mt5/MqlTradeExecutor.mq5` (executor, default `21003` /
    `21004`). Untuk **MT4**, sumber ada di `connectors/mt4/`
    (`MqlPriceFeeder.mq4`, `MqlTradeExecutor.mq4`): compile di MetaEditor 4
-   dengan **Allow DLL imports** aktif, lalu attach. Jalur MT4 baru
+   dengan **Allow DLL imports** aktif, lalu attach. Simpan pasangan port-nya
+   sebagai profil di **Connections -> MT4** (default `20004`/`21004`, boleh
+   berbeda; jangan memakai port yang sama dengan MT5) dan pilih
+   `MT4 / <nama>` di dropdown executor Strategy Trading. Jalur MT4 baru
    compile-verified; attach dan live fill belum diuji.
 6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
    value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
@@ -757,8 +780,9 @@ Di jendela UI:
    tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
    MQL4 native ada di `connectors/mt4/`; compile-verified, attach/live fill
    tetap deferred.
-5. **Connections -> Strategy Trading**. Pilih **OneLeg** (MT5 A + cTrade)
-   atau **TwoLeg** (MT5 A + MT5 B), profil, dan path config engine.
+5. **Strategy Trading**. Sub-tab **OneLeg** (cTrade + satu EA) atau
+   **TwoLeg** (EA A + EA B), profil executor, **Strategy symbol** dan
+   **Venue symbol** per leg, serta path config engine.
 6. Tekan **START TRADING**.
 
 UI menjalankan `hft_mvp.exe` sebagai child process hidden (bukan dirinya
@@ -810,8 +834,14 @@ password tidak disentuh. Nilai efektif juga terlihat di
 - UI-first juga sah: UI hidup tanpa snapshot, lalu START TRADING (atau engine
   manual) memunculkan mapping. Reader UI retry tiap 500 ms.
 - Satu UI controller per namespace; UI kedua = **OBSERVER** read-only.
-- Tutup UI tidak mematikan engine. Tidak ada tombol Stop engine di UI; hentikan
-  proses `hft_mvp.exe` dari terminal/supervisor bila perlu.
+- Tutup UI tidak mematikan engine. **STOP TRADING** di tab Strategy Trading
+  (hold 0,8 dtk) meminta shutdown graceful ke engine: preset/venue stats
+  disimpan, feed di-join, jurnal di-flush, lalu proses keluar. STOP tidak
+  pernah flatten; posisi tetap terbuka di broker dan exit berhenti bersama
+  engine. Bila engine tidak keluar dalam 8 dtk dan ia adalah child UI,
+  tersedia **FORCE TERMINATE (UI child)** (hold 0,8 dtk) yang melewati
+  penyimpanan preset/venue stats. Engine-first tidak disentuh paksa oleh UI;
+  hentikan dari terminal/supervisor.
 
 Tanda hidup:
 - log engine: `SYSTEM ready — cooldown Ns` lalu `SYSTEM entries ENABLED`;
@@ -831,13 +861,14 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 |---|---|
 | Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, lalu grup **EMERGENCY CLOSE** terpisah: FLATTEN PAIR / FLATTEN engine / FLATTEN ALL dengan press-and-hold 0,8 dtk |
-| Connections | profil bernama MT5 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, **Test ports** (listener IPv4 lokal; tidak membuka koneksi ke port EA) / **Test TCP** (TCP polos ke host quote, tanpa logon/kredensial), daftar profil di kanan; password di-mask, indikator stored/empty; banner **RESTART REQUIRED** bila profil disimpan/dihapus saat engine hidup (UI-child: stop lalu START lagi; engine-first: restart `hft_mvp` manual); FIX 4.4 read-only **postponed**; sub-tab **Catalogue (S1)** untuk impor `servers.dat`/INI MT5, filter/sort latency, prefill form dengan guard editor, dan readiness offline; sub-tab **Connectors (S25)** untuk katalog 41 halaman connector WP7 + adapter native (label native/template/catalogued/deferred) dan template routing offline FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA, cTrader Open API tanpa socket atau kredensial; sub-tab **Strategy Trading** (OneLeg = cTrade + MT5 A, TwoLeg = MT5 A + B) + **START TRADING** yang menjalankan `hft_mvp.exe` terpisah |
+| Connections | profil bernama MT5, MT4 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, **Test ports** (listener IPv4 lokal; tidak membuka koneksi ke port EA) / **Test TCP** (TCP polos ke host quote, tanpa logon/kredensial), daftar profil di kanan; password di-mask, indikator stored/empty; banner **RESTART REQUIRED** bila profil disimpan/dihapus saat engine hidup (UI-child: stop lalu START lagi; engine-first: restart `hft_mvp` manual); FIX 4.4 read-only **postponed**; sub-tab **Catalogue (S1)** untuk impor `servers.dat`/INI MT5, filter/sort latency, prefill form dengan guard editor, dan readiness offline; sub-tab **Connectors (S25)** untuk katalog 41 halaman connector WP7 + adapter native (label native/template/catalogued/deferred) dan template routing offline FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA, cTrader Open API tanpa socket atau kredensial |
+| Strategy Trading | sub-tab **OneLeg** (cTrade quote + satu executor EA) dan **TwoLeg** (dua executor EA A/B; cTrade tidak dipakai); dropdown executor gabungan `MT5 / <nama>` atau `MT4 / <nama>`; **Strategy symbol** dari daftar `symbols` config (default entri pertama, bisa manual, fail-closed saat START) + **Venue symbol** per leg yang dikirim ke `AUDIT`/`SPEC`/`ORDER`; baris cTrade menampilkan `cFIX id` read-only; **START TRADING** meluncurkan `hft_mvp.exe` proses terpisah; **STOP TRADING** hold 0,8 dtk = shutdown graceful tanpa flatten |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; baris `REJECT` juga memuat `RISK <gate>: <alasan>` untuk risk manager, session/drawdown, execution/slippage guard, margin/notional, daily loss, twin/pair, stale feed, dan risk-manager (satu baris per engine+gate per 30 dtk); tooltip baris berisi timestamp/engine/kind/teks penuh dan hover menjeda daftar; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |
-| Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP, pause dan flatten tetap hanya di Processors |
-| Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, path config/tick input backtester, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
+| Workspace (UI-P1/P2) | rail per-processor (state, net, realized, open, signals) + **Overview** (KPI, FAST vs SLOW comparator, guard, 7 event terakhir), **Chart** (bid fast/slow + gap, 30/60/120 s, 10 Hz in-memory, Hold/Reset), **Orders** (250 event lifecycle dari audit ring), **Log** (300 event, filter + All engines), **Debug** (nilai bridge mentah), **Settings** (chart + identitas), **Schedule** (state gate entry UTC, window, hari, next change, news blackout — read-only). **Read-only**: START/STOP engine ada di Strategy Trading, pause dan flatten tetap hanya di Processors |
+| Options | preset layout **Trade / Analyse / Debug**, default tab & Workspace view saat start, window chart, dan identitas engine read-only. Preferensi UI disimpan di `%LOCALAPPDATA%\hft-platform\ui_prefs.ini` (bukan repo; tanpa password) |
 
-**Connections / START TRADING**: profil di `%LOCALAPPDATA%\hft-platform\profiles\` (di luar repo).
+**Strategy Trading / START TRADING**: profil di `%LOCALAPPDATA%\hft-platform\profiles\` (di luar repo).
 Engine membaca profil saat start; mengubah profil tidak mengubah engine yang sedang hidup. START
 dikunci bila sudah ada snapshot live atau child engine aktif, jadi hentikan engine dulu untuk ganti
 profil. Child engine memperoleh namespace `HFT_UI_BRIDGE` yang sama dan tetap hidup bila UI ditutup.
@@ -869,6 +900,10 @@ Hover `hft-platform` = build UI + build engine + mode/host/account. Engine tanpa
 ditampilkan **META OFF** — UI tidak mengarang angka nol untuk feed/guard.
 
 **Tombol**:
+- **START TRADING / STOP TRADING** = siklus proses engine, hanya di tab
+  Strategy Trading. START meluncurkan child `hft_mvp.exe`; STOP (hold 0,8 dtk)
+  meminta shutdown graceful. STOP **bukan** flatten dan **bukan** pengganti
+  STOP processor: exit/TP/SL berhenti bersama proses, posisi tetap di broker.
 - **STOP/START processor** = entry engine terpilih saja; exit tetap dikelola engine.
 - **Pause/Resume entries** = gate entry **global**; exit tetap jalan, child TWAP/VWAP dibatalkan.
 - **FLATTEN PAIR** (engine twoleg) = tutup **kedua kaki** simbol yang sama — engine memperluas target

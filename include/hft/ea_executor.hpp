@@ -102,6 +102,9 @@ public:
     void set_recovery_venue(std::uint32_t venue_id) noexcept {
         venue_id_ = venue_id;
     }
+    // Also applied to SPEC| and to the symbol field of ORDER|: a broker
+    // terminal may know the instrument by a different native name than the
+    // config. AUDIT/SPEC answers are normalized back to canonical.
     void set_audit_alias(std::string canonical, std::string wire) {
         if (canonical.empty() || wire.empty() || canonical == wire) return;
         canonical_to_wire_[canonical] = std::move(wire);

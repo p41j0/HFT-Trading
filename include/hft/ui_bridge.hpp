@@ -132,6 +132,10 @@ enum UiCommandKind : std::uint32_t {
     UiCmdFlattenAll = 3,
     UiCmdPauseEntries = 4,
     UiCmdResumeEntries = 5,
+    // Graceful engine stop requested by the desktop launcher. Additive on
+    // purpose: the UiCommand record layout is unchanged, and engines built
+    // before this kind ignore it. The engine never auto-flattens on stop.
+    UiCmdEngineShutdown = 6,
 };
 
 // Shared-memory layout (offsets computed, single allocation)

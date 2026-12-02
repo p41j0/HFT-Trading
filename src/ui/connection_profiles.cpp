@@ -301,6 +301,27 @@ std::string serialize_mt5(const Mt5Profile& p, bool& ok) {
     return out.str();
 }
 
+std::string serialize_mt4(const Mt4Profile& p, bool& ok) {
+    ok = true;
+    const std::string encrypted = dpapi_protect(p.password);
+    if (!p.password.empty() && encrypted.empty()) {
+        ok = false;
+        return {};
+    }
+    std::ostringstream out;
+    out << "{\n"
+        << "  \"schema\": " << kSchema << ",\n"
+        << "  \"kind\": \"mt4\",\n"
+        << "  \"name\": \"" << json_escape(p.name) << "\",\n"
+        << "  \"feeder_port\": " << p.feeder_port << ",\n"
+        << "  \"executor_port\": " << p.executor_port << ",\n"
+        << "  \"login\": \"" << json_escape(p.login) << "\",\n"
+        << "  \"password\": \"" << json_escape(encrypted) << "\",\n"
+        << "  \"server\": \"" << json_escape(p.server) << "\"\n"
+        << "}\n";
+    return out.str();
+}
+
 std::string serialize_ctrade(const CTradeProfile& p, bool& ok) {
     ok = true;
     const std::string encrypted = dpapi_protect(p.password);
@@ -353,6 +374,38 @@ bool parse_mt5(const std::string& body, Mt5Profile& out, std::string* error) {
     if (read_string_field(body, "password", stored) &&
         !decode_password(stored, out.password)) {
         set_error(error, "cannot decrypt MT5 password");
+        return false;
+    }
+    return true;
+}
+
+bool parse_mt4(const std::string& body, Mt4Profile& out, std::string* error) {
+    std::uint16_t schema = 0;
+    if (!read_u16_field(body, "schema", 0, schema) || schema != kSchema) {
+        set_error(error, "unsupported MT4 profile schema");
+        return false;
+    }
+    std::string kind;
+    if (!read_string_field(body, "kind", kind) || !ieq(kind, "mt4")) {
+        set_error(error, "not an MT4 profile");
+        return false;
+    }
+    if (!read_string_field(body, "name", out.name) ||
+        !profile_name_valid(out.name, error)) {
+        return false;
+    }
+    if (!read_u16_field(body, "feeder_port", 20004, out.feeder_port) ||
+        !read_u16_field(body, "executor_port", 21004, out.executor_port) ||
+        out.feeder_port == 0 || out.executor_port == 0) {
+        set_error(error, "invalid MT4 ports");
+        return false;
+    }
+    read_string_field(body, "login", out.login);
+    read_string_field(body, "server", out.server);
+    std::string stored;
+    if (read_string_field(body, "password", stored) &&
+        !decode_password(stored, out.password)) {
+        set_error(error, "cannot decrypt MT4 password");
         return false;
     }
     return true;
@@ -519,6 +572,38 @@ std::vector<Mt5Profile> ProfileStore::mt5_profiles(std::string* error) const {
     return out;
 }
 
+std::vector<Mt4Profile> ProfileStore::mt4_profiles(std::string* error) const {
+    std::vector<Mt4Profile> out;
+#ifdef _WIN32
+    if (error != nullptr) error->clear();
+    if (!available()) {
+        set_error(error, "profile store unavailable");
+        return out;
+    }
+    std::error_code ec;
+    const Path dir = kind_dir(root_, "mt4");
+    for (std::filesystem::directory_iterator it(dir, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file() || it->path().extension() != ".json")
+            continue;
+        std::string body;
+        std::string parse_error;
+        Mt4Profile profile;
+        if (!read_file(it->path(), body, &parse_error) ||
+            !parse_mt4(body, profile, &parse_error)) {
+            set_error(error, parse_error + " (" +
+                               it->path().filename().string() + ")");
+            continue;
+        }
+        out.push_back(std::move(profile));
+    }
+    sort_profiles(out);
+#else
+    (void)error;
+#endif
+    return out;
+}
+
 std::vector<CTradeProfile> ProfileStore::ctrade_profiles(
     std::string* error) const {
     std::vector<CTradeProfile> out;
@@ -578,6 +663,32 @@ bool ProfileStore::load_mt5(std::string_view name, Mt5Profile& out,
     return true;
 }
 
+bool ProfileStore::load_mt4(std::string_view name, Mt4Profile& out,
+                            std::string* error) const {
+    if (error != nullptr) error->clear();
+    std::string name_error;
+    if (!profile_name_valid(name, &name_error)) {
+        set_error(error, "invalid MT4 profile name: " + name_error);
+        return false;
+    }
+    if (!available()) {
+        set_error(error, "profile store unavailable");
+        return false;
+    }
+    std::string body;
+    std::string read_error;
+    if (!read_file(profile_file(root_, "mt4", name), body, &read_error) ||
+        !parse_mt4(body, out, &read_error)) {
+        set_error(error, load_label("MT4", name) + ": " + read_error);
+        return false;
+    }
+    if (!ieq(out.name, name)) {
+        set_error(error, load_label("MT4", name) + ": name mismatch");
+        return false;
+    }
+    return true;
+}
+
 bool ProfileStore::load_ctrade(std::string_view name, CTradeProfile& out,
                                std::string* error) const {
     if (error != nullptr) error->clear();
@@ -626,6 +737,30 @@ bool ProfileStore::save_mt5(const Mt5Profile& p, std::string* error) const {
         return false;
     }
     return write_profile(root_, "mt5", p.name, body, error);
+}
+
+bool ProfileStore::save_mt4(const Mt4Profile& p, std::string* error) const {
+    if (error != nullptr) error->clear();
+    std::string name_error;
+    if (!profile_name_valid(p.name, &name_error)) {
+        set_error(error, "invalid MT4 profile name: " + name_error);
+        return false;
+    }
+    if (p.feeder_port == 0 || p.executor_port == 0) {
+        set_error(error, "MT4 ports must be 1-65535");
+        return false;
+    }
+    if (!available()) {
+        set_error(error, "profile store unavailable");
+        return false;
+    }
+    bool ok = false;
+    const std::string body = serialize_mt4(p, ok);
+    if (!ok) {
+        set_error(error, "could not DPAPI-encrypt MT4 password");
+        return false;
+    }
+    return write_profile(root_, "mt4", p.name, body, error);
 }
 
 bool ProfileStore::save_ctrade(const CTradeProfile& p,
@@ -683,6 +818,28 @@ bool ProfileStore::delete_mt5(std::string_view name,
     return true;
 }
 
+bool ProfileStore::delete_mt4(std::string_view name,
+                              std::string* error) const {
+    if (error != nullptr) error->clear();
+    std::string name_error;
+    if (!profile_name_valid(name, &name_error)) {
+        set_error(error, "invalid MT4 profile name: " + name_error);
+        return false;
+    }
+    if (!available()) {
+        set_error(error, "profile store unavailable");
+        return false;
+    }
+    std::error_code ec;
+    const bool removed = std::filesystem::remove(
+        profile_file(root_, "mt4", name), ec);
+    if (!removed || ec) {
+        set_error(error, "MT4 profile could not be deleted");
+        return false;
+    }
+    return true;
+}
+
 bool ProfileStore::delete_ctrade(std::string_view name,
                                  std::string* error) const {
     if (error != nullptr) error->clear();
@@ -718,6 +875,21 @@ std::string next_mt5_name(const std::vector<Mt5Profile>& existing) {
         if (!used) return candidate;
     }
     return "MT5";
+}
+
+std::string next_mt4_name(const std::vector<Mt4Profile>& existing) {
+    for (int n = 1; n < 1000; ++n) {
+        const std::string candidate = "MT4 " + std::to_string(n);
+        bool used = false;
+        for (const auto& p : existing) {
+            if (ieq(p.name, candidate)) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) return candidate;
+    }
+    return "MT4";
 }
 
 std::string next_ctrade_name(const std::vector<CTradeProfile>& existing) {

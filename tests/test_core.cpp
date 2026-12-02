@@ -2908,9 +2908,43 @@ int main() {
         const std::vector<CTradeProfile> ctrade_list =
             store.ctrade_profiles(&error);
         CHECK(ctrade_list.size() == 1);
+
+        Mt4Profile mt4;
+        mt4.name = "MT4 Demo A";
+        mt4.feeder_port = 20004;
+        mt4.executor_port = 21004;
+        mt4.login = "880011";
+        const std::string mt4_secret = "r" + std::to_string(now_ns());
+        mt4.password = mt4_secret;
+        mt4.server = "Broker-Demo";
+        CHECK(store.save_mt4(mt4, &error));
+
+        Mt4Profile mt4_loaded;
+        CHECK(store.load_mt4("MT4 Demo A", mt4_loaded, &error));
+        CHECK(mt4_loaded.login == "880011");
+        CHECK(mt4_loaded.password == mt4_secret);
+        CHECK(mt4_loaded.feeder_port == 20004);
+        CHECK(mt4_loaded.executor_port == 21004);
+        const std::vector<Mt4Profile> mt4_list = store.mt4_profiles(&error);
+        CHECK(mt4_list.size() == 1);
+        CHECK(mt4_list[0].name == "MT4 Demo A");
+
+        std::ifstream mt4_raw(root / "mt4" / "MT4 Demo A.json",
+                              std::ios::binary);
+        const std::string mt4_body(
+            (std::istreambuf_iterator<char>(mt4_raw)),
+            std::istreambuf_iterator<char>());
+        mt4_raw.close();
+        CHECK(mt4_body.find("DPAPI|") != std::string::npos);
+        CHECK(mt4_body.find(mt4_secret) == std::string::npos);
+        Mt4Profile wrong_kind;
+        CHECK(!store.load_mt4("MT5 Demo A", wrong_kind, &error));
+
         CHECK(store.delete_mt5("MT5 Demo A", &error));
+        CHECK(store.delete_mt4("MT4 Demo A", &error));
         CHECK(store.delete_ctrade("ICM Demo", &error));
         CHECK(store.ctrade_profiles(&error).empty());
+        CHECK(store.mt4_profiles(&error).empty());
 
         std::error_code cleanup_error;
         std::filesystem::remove_all(root, cleanup_error);
@@ -2946,6 +2980,12 @@ int main() {
             if (c.kind == UiCmdPauseEntries) ++seen;
         });
         CHECK(seen == 1);
+
+        ui.push_command(UiCmdEngineShutdown);
+        second.drain_commands([&](const UiCommand& c) {
+            if (c.kind == UiCmdEngineShutdown) ++seen;
+        });
+        CHECK(seen == 2);
     }
 #endif
 
@@ -4255,6 +4295,38 @@ int main() {
         CHECK(blob.rows[hft::kUiTradesRing - 1].close_ns == 300);
     }
 #endif
+
+    // 44. Strategy Trading wire symbols: syntax bounds and fail-closed config
+    // symbol selection (the dropdown and the manual field share this path).
+    {
+        CHECK(valid_wire_symbol("XAUUSD"));
+        CHECK(valid_wire_symbol("XAUUSDs"));
+        CHECK(valid_wire_symbol("BTCUSD.m"));
+        CHECK(valid_wire_symbol("EUR_USD"));
+        CHECK(valid_wire_symbol("XAUUSD#"));
+        CHECK(valid_wire_symbol("XAU-USD"));
+        CHECK(valid_wire_symbol("A"));
+        CHECK(valid_wire_symbol("XAUUSD1234"));
+        CHECK(!valid_wire_symbol(""));
+        CHECK(!valid_wire_symbol("XAUUSD|bad"));
+        CHECK(!valid_wire_symbol("XAU USD"));
+        CHECK(!valid_wire_symbol("XAUUSD123456"));
+
+        const std::vector<std::string> symbols = {"XAUUSDs", "BTCUSD"};
+        std::size_t index = 99;
+        std::string error = "stale";
+        CHECK(select_config_symbol(symbols, "", &index, &error));
+        CHECK(index == 0);
+        CHECK(select_config_symbol(symbols, "BTCUSD", &index, &error));
+        CHECK(index == 1);
+        CHECK(!select_config_symbol(symbols, "NOPE", &index, &error));
+        CHECK(error.find("NOPE") != std::string::npos);
+        CHECK(error.find("XAUUSDs") != std::string::npos);
+        CHECK(error.find("BTCUSD") != std::string::npos);
+
+        const std::vector<std::string> none;
+        CHECK(!select_config_symbol(none, "", &index, &error));
+    }
 
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");

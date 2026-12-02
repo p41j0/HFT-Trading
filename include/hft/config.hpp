@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hft {
@@ -355,6 +356,54 @@ inline std::vector<std::string> split_list(const std::string& csv) {
         start = comma + 1;
     }
     return out;
+}
+
+// Wire symbol = the broker/terminal-native name of an instrument. A strategy
+// trades one canonical config symbol, but each venue may quote it under a
+// different name (e.g. "GOLD" vs "XAUUSDs"); the EA bridge carries the venue
+// name end to end. OrderRequest/TickData store the symbol in a char[12], so a
+// wire symbol is 1..11 printable chars from [A-Za-z0-9._#-].
+inline bool valid_wire_symbol(std::string_view symbol) {
+    if (symbol.empty() || symbol.size() > 11) return false;
+    for (const char c : symbol) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                        c == '#' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Pick one canonical symbol out of the config `symbols` list. An empty `want`
+// selects the first entry; a non-empty `want` must match exactly (fail-closed,
+// no case folding: config keys are raw substrings). On failure `error` receives
+// the configured alternatives so the caller can print them.
+inline bool select_config_symbol(const std::vector<std::string>& symbols,
+                                 const std::string& want, std::size_t* index,
+                                 std::string* error) {
+    if (symbols.empty()) {
+        if (error != nullptr) *error = "config has no symbols";
+        return false;
+    }
+    if (want.empty()) {
+        if (index != nullptr) *index = 0;
+        return true;
+    }
+    for (std::size_t i = 0; i < symbols.size(); ++i) {
+        if (symbols[i] == want) {
+            if (index != nullptr) *index = i;
+            return true;
+        }
+    }
+    if (error != nullptr) {
+        std::string joined;
+        for (const auto& s : symbols) {
+            if (!joined.empty()) joined += ", ";
+            joined += s;
+        }
+        *error = "symbol '" + want + "' not in config symbols (" + joined + ")";
+    }
+    return false;
 }
 
 } // namespace hft

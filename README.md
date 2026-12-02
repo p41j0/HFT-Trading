@@ -17,9 +17,10 @@ Live-verified on demo accounts (2026-11-21..23):
   execution on TradeQuo MT5 EA. Full cycles logged:
   OPEN SELL -> FILLED -> CLOSE (tpsl) -> FILLED -> **realized +$1.67** exact
   (fixed-point P&L), second cycle +$1.83.
-- **hft_ui**: 7 tabs (Dashboard / Processors / Connections / Orders-Audit /
-  Backtester / Workspace / Options), UI-P0 identity (DEMO/LIVE/REPLAY + account,
-  second window `[OBSERVER]`), Datafeed Analyse (age/TPS/FRESH-STALE-NEVER),
+- **hft_ui**: 8 tabs (Dashboard / Processors / Connections / Strategy Trading /
+  Orders-Audit / Backtester / Workspace / Options), UI-P0 identity
+  (DEMO/LIVE/REPLAY + account, second window `[OBSERVER]`), Datafeed Analyse
+  (age/TPS/FRESH-STALE-NEVER),
   per-engine Protection panel (execution/slippage guards), engine audit trail
   with filters/CSV, UI-P1/P2 per-processor workspace (rail, per-provider
   Datafeed Analyse with average spread and TPS peak, 10 Hz price/gap chart
@@ -31,8 +32,10 @@ Live-verified on demo accounts (2026-11-21..23):
   isolated `hft_backtest` runner (separate process, captured output, trace
   selection, all-venue execution-model overrides, Orders/Equity/Gap report
   views, baseline compare, CSV exports; no second `hft_mvp`). Commands remain
-  one path in Processors:
-  START/STOP, Pause/Resume entries, and press-and-hold FLATTEN engine/PAIR/ALL.
+  two paths: Strategy Trading owns engine START TRADING / STOP TRADING (STOP
+  is a graceful shutdown, never a flatten); Processors owns per-engine
+  START/STOP, Pause/Resume entries, and press-and-hold FLATTEN
+  engine/PAIR/ALL.
   S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-
   encrypted connection profiles are stored OUTSIDE the repo. Connections also carries
   **Catalogue (S1)**: analyze MT5 `servers.dat` / INI exports, filter and
@@ -60,15 +63,20 @@ cd /d C:\workspace\hft-platform\build_release\Release
 hft_ui.exe
 ```
 
-In **Connections**, create an MT5 profile and a cTrade profile with `+`,
-fill the fields, press **Save**, then choose the strategy and profiles under
-**Strategy Trading** and press **START TRADING**. The UI launches
-`hft_mvp.exe` hidden as its child, writes `engine_ui_last.log`, and attaches to
-the bridge within ~500 ms. Engine argv carries the absolute config path and
-profile names only, never passwords. Closing the UI does not stop the engine.
+In **Connections**, create an MT5 and/or MT4 executor profile and a cTrade
+quote profile with `+`, fill the fields, press **Save**. Then open
+**Strategy Trading**, choose the **OneLeg** or **TwoLeg** sub-tab, the executor
+profile(s), the strategy symbol (from the config list, or typed manually) and
+the venue symbol each broker terminal quotes, and press **START TRADING**. The
+UI launches `hft_mvp.exe` hidden as its child, writes `engine_ui_last.log`, and
+attaches to the bridge within ~500 ms. Engine argv carries the absolute config
+path, the selected symbol and profile names only, never passwords. Closing the
+UI does not stop the engine; **STOP TRADING** (hold 0.8 s) requests a graceful
+shutdown and never flattens. A UI-launched child that misses the 8 s window can
+be force-terminated from the same tab (that path skips preset/venue-stat saves).
 
 The same panel exposes **STRATEGY BASELINE** (min gap, max spread, lot, exit
-mode, combined target, leg TP/SL of the first symbol in the selected config).
+mode, combined target, leg TP/SL of the selected symbol in the config).
 When `Apply baseline at START` is checked, the UI writes the values to
 `%LOCALAPPDATA%\hft-platform\strategy_override.ini`, outside the repo, and adds
 `--strategy-override=<path>`. The engine validates the allow-list and the risk
@@ -114,8 +122,14 @@ Named profiles can be selected by argument instead of the legacy DPAPI store:
 
 ```bat
 hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
-  --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
+  --symbol=XAUUSDs --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
+
+`--mt4-profile-a=` / `--mt4-profile-b=` select MT4 executor profiles from the
+same store (mutually exclusive with the MT5 variant for that leg).
+`--wire-a=` / `--wire-b=` override the broker-terminal symbol per leg when it
+differs from the config symbol; without them the engine uses
+`provider.<venue>.symbol_map`, then the global `symbol_map`.
 
 From `build` use `..\config\...`; from `build\Release` or
 `build_release\Release` use `..\..\config\...`. If the path is wrong the engine
@@ -129,7 +143,7 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
 - `docs/runbook.md` — build, startup order, EA attach, tokens, incident
   playbooks, recovery procedures.
 - `docs/ui.md` — desktop UI (UI-P0 + UI-P1/P2): layout, tokens,
-  identity/observer, named connections + START TRADING, catalogue analyzer,
+  identity/observer, named connections + Strategy Trading START/STOP, catalogue analyzer,
   connector SDK, feed & guard panels, flatten safety, workspace/Schedule,
   Options, isolated Backtester, bridge v2 + meta/schedule v1, verification.
 - `docs/colocation.md` — VPS/co-location decision matrix & latency budget.
@@ -536,13 +550,16 @@ Processors table with Protection (execution/slippage counters, spacing and open
 positions); Pause/Resume entries, START/STOP, FLATTEN engine / PAIR (twoleg expands
 to the sibling leg) / ALL with a 5 s arm, a 0.8 s press-and-hold on both the arm and
 the confirm click, countdown and Esc cancel; Connections is a
-named-profile manager (`+`, Save, Delete with confirmation, saved list) for MT5 and
-cTrade/cFIX; **Test ports** reports loopback EA listeners without connecting,
+named-profile manager (`+`, Save, Delete with confirmation, saved list) for MT5,
+MT4 and cTrade/cFIX; **Test ports** reports loopback EA listeners without connecting,
 **Test TCP** probes the cFIX quote endpoint without logon, and a profile save
-while an engine is live raises **RESTART REQUIRED**. Strategy Trading
-(OneLeg/TwoLeg) selects the mode; START TRADING launches
-`hft_mvp.exe` as a hidden child with profile **names** only; the password stays DPAPI,
-outside argv and the repo. FIX 4.4 is shown read-only and postponed. Orders/Audit is
+while an engine is live raises **RESTART REQUIRED**. Strategy Trading is its own
+top-level tab (OneLeg / TwoLeg submenus, one strategy symbol plus a venue symbol
+per leg, MT5 or MT4 executor); START TRADING launches
+`hft_mvp.exe` as a hidden child with `--symbol` and profile **names** only; the
+password stays DPAPI, outside argv and the repo. STOP TRADING (hold 0.8 s) pushes
+an additive `EngineShutdown` command: graceful journal/venue-stats/preset flush,
+never a flatten. FIX 4.4 is shown read-only and postponed. Orders/Audit is
 newest-first with engine/kind/text filters, hold, copy, CSV export and clear view;
 risk-reject and guard-trip rows use the `REJECT` kind with a `RISK` prefix and are
 throttled to one row per engine/gate per 30 s while the gate keeps rejecting;

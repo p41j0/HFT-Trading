@@ -52,6 +52,13 @@ struct CTradeEditor {
     bool          active = false;
 };
 
+struct Mt4Editor {
+    Mt4Profile  p{};
+    std::string original;
+    bool        is_new = true;
+    bool        active = false;
+};
+
 struct EngineChild {
     HANDLE        process = nullptr;
     DWORD         pid = 0;
@@ -65,8 +72,10 @@ struct EngineChild {
 
 ProfileStore                g_store;
 std::vector<Mt5Profile>     g_mt5;
+std::vector<Mt4Profile>     g_mt4;
 std::vector<CTradeProfile>  g_ctrade;
 Mt5Editor                   g_mt5_edit;
+Mt4Editor                   g_mt4_edit;
 CTradeEditor                g_ctrade_edit;
 EngineChild                 g_child;
 bool                        g_ready = false;
@@ -74,8 +83,11 @@ std::string                 g_notice;
 Nanos                       g_notice_ns = 0;
 bool                        g_engine_active = false;
 bool                        g_restart_required = false;
+Nanos                       g_stop_requested_ns = 0;
 int                         g_mt5_probe_state = 0; // 1 ok, 2 partial, 3 fail
 std::string                 g_mt5_probe_text;
+int                         g_mt4_probe_state = 0;
+std::string                 g_mt4_probe_text;
 int                         g_ct_probe_state = 0;
 std::string                 g_ct_probe_text;
 
@@ -232,6 +244,7 @@ bool baseline_values_ok(const StrategyBaseline& b, std::string* error) {
 }
 
 bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
+                            const std::string& want_symbol,
                             std::string* error) {
     const bool enabled = b.enabled;
     b.loaded = false;
@@ -251,7 +264,15 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         if (error != nullptr) *error = b.error;
         return false;
     }
-    const std::string symbol = symbols.front();
+    std::size_t symbol_index = 0;
+    std::string symbol_error;
+    if (!select_config_symbol(symbols, want_symbol, &symbol_index,
+                              &symbol_error)) {
+        b.error = symbol_error;
+        if (error != nullptr) *error = b.error;
+        return false;
+    }
+    const std::string symbol = symbols[symbol_index];
     const std::string prefix = symbol + ".";
 
     const std::filesystem::path risk_path =
@@ -503,6 +524,19 @@ void select_mt5(const std::string& name) {
     g_mt5_edit.active = false;
 }
 
+void select_mt4(const std::string& name) {
+    for (const auto& p : g_mt4) {
+        if (p.name == name) {
+            g_mt4_edit.p = p;
+            g_mt4_edit.original = p.name;
+            g_mt4_edit.is_new = false;
+            g_mt4_edit.active = true;
+            return;
+        }
+    }
+    g_mt4_edit.active = false;
+}
+
 void select_ctrade(const std::string& name) {
     g_ct_probe_state = 0;
     g_ct_probe_text.clear();
@@ -528,6 +562,14 @@ void new_mt5() {
     g_mt5_edit.active = true;
 }
 
+void new_mt4() {
+    g_mt4_edit.p = Mt4Profile{};
+    g_mt4_edit.p.name = next_mt4_name(g_mt4);
+    g_mt4_edit.original.clear();
+    g_mt4_edit.is_new = true;
+    g_mt4_edit.active = true;
+}
+
 void new_ctrade() {
     g_ct_probe_state = 0;
     g_ct_probe_text.clear();
@@ -542,6 +584,12 @@ void ensure_strategy_names(ConnectionsPrefs& prefs) {
     const auto has_mt5 = [&](const std::string& name) {
         return std::any_of(g_mt5.begin(), g_mt5.end(),
                            [&](const Mt5Profile& p) {
+                               return p.name == name;
+                           });
+    };
+    const auto has_mt4 = [&](const std::string& name) {
+        return std::any_of(g_mt4.begin(), g_mt4.end(),
+                           [&](const Mt4Profile& p) {
                                return p.name == name;
                            });
     };
@@ -574,6 +622,23 @@ void ensure_strategy_names(ConnectionsPrefs& prefs) {
         prefs.ctrade_profile = first_ctrade;
         prefs.dirty = true;
     }
+
+    const std::string first_mt4 =
+        g_mt4.empty() ? std::string() : g_mt4.front().name;
+    std::string second_mt4 = first_mt4;
+    for (const auto& p : g_mt4)
+        if (p.name != first_mt4) {
+            second_mt4 = p.name;
+            break;
+        }
+    if (!has_mt4(prefs.mt4_profile_a)) {
+        prefs.mt4_profile_a = first_mt4;
+        prefs.dirty = true;
+    }
+    if (!has_mt4(prefs.mt4_profile_b)) {
+        prefs.mt4_profile_b = second_mt4;
+        prefs.dirty = true;
+    }
 }
 
 bool mt5_dirty() {
@@ -582,6 +647,20 @@ bool mt5_dirty() {
     for (const auto& p : g_mt5) {
         if (p.name != g_mt5_edit.original) continue;
         const auto& d = g_mt5_edit.p;
+        return p.name != d.name || p.login != d.login ||
+               p.password != d.password || p.server != d.server ||
+               p.feeder_port != d.feeder_port ||
+               p.executor_port != d.executor_port;
+    }
+    return true;
+}
+
+bool mt4_dirty() {
+    if (!g_mt4_edit.active) return false;
+    if (g_mt4_edit.is_new) return true;
+    for (const auto& p : g_mt4) {
+        if (p.name != g_mt4_edit.original) continue;
+        const auto& d = g_mt4_edit.p;
         return p.name != d.name || p.login != d.login ||
                p.password != d.password || p.server != d.server ||
                p.feeder_port != d.feeder_port ||
@@ -607,6 +686,12 @@ bool ctrade_dirty() {
 
 const Mt5Profile* find_mt5(const std::string& name) {
     for (const auto& p : g_mt5)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+
+const Mt4Profile* find_mt4(const std::string& name) {
+    for (const auto& p : g_mt4)
         if (p.name == name) return &p;
     return nullptr;
 }
@@ -713,6 +798,15 @@ bool mt5_editor_has_work() {
              p.name == next_mt5_name(g_mt5));
 }
 
+bool mt4_editor_has_work() {
+    if (!g_mt4_edit.active) return false;
+    if (!g_mt4_edit.is_new) return mt4_dirty();
+    const Mt4Profile& p = g_mt4_edit.p;
+    return !(p.login.empty() && p.password.empty() && p.server.empty() &&
+             p.feeder_port == 20004 && p.executor_port == 21004 &&
+             p.name == next_mt4_name(g_mt4));
+}
+
 bool ctrade_editor_has_work() {
     if (!g_ctrade_edit.active) return false;
     if (!g_ctrade_edit.is_new) return ctrade_dirty();
@@ -745,12 +839,15 @@ const CTradeProfile* matching_ctrade(const DiscoveredServer& entry) {
 
 void reload_lists(ConnectionsPrefs& prefs) {
     std::string err_mt5;
+    std::string err_mt4;
     std::string err_ctrade;
     g_mt5 = g_store.mt5_profiles(&err_mt5);
+    g_mt4 = g_store.mt4_profiles(&err_mt4);
     g_ctrade = g_store.ctrade_profiles(&err_ctrade);
     ensure_strategy_names(prefs);
-    if (!err_mt5.empty() || !err_ctrade.empty())
-        notice(err_mt5.empty() ? err_ctrade : err_mt5);
+    if (!err_mt5.empty()) notice(err_mt5);
+    else if (!err_mt4.empty()) notice(err_mt4);
+    else if (!err_ctrade.empty()) notice(err_ctrade);
 }
 
 void init_state(ConnectionsPrefs& prefs) {
@@ -765,6 +862,11 @@ void init_state(ConnectionsPrefs& prefs) {
     if (!g_ctrade_edit.active) {
         if (g_ctrade.empty()) new_ctrade();
         else select_ctrade(g_ctrade.front().name);
+    }
+    if (!prefs.mt4_profile_a.empty()) select_mt4(prefs.mt4_profile_a);
+    if (!g_mt4_edit.active) {
+        if (g_mt4.empty()) new_mt4();
+        else select_mt4(g_mt4.front().name);
     }
     load_catalogue_state();
     g_ready = true;
@@ -1873,6 +1975,20 @@ void save_mt5(ConnectionsPrefs& prefs) {
     notice("MT5 profile saved: " + saved);
 }
 
+void save_mt4(ConnectionsPrefs& prefs) {
+    g_mt4_edit.p.name = trim_copy(g_mt4_edit.p.name);
+    std::string error;
+    if (!g_store.save_mt4(g_mt4_edit.p, &error)) {
+        notice("MT4 save failed: " + error);
+        return;
+    }
+    const std::string saved = g_mt4_edit.p.name;
+    reload_lists(prefs);
+    select_mt4(saved);
+    profiles_changed();
+    notice("MT4 profile saved: " + saved);
+}
+
 void save_ctrade(ConnectionsPrefs& prefs) {
     g_ctrade_edit.p.name = trim_copy(g_ctrade_edit.p.name);
     g_ctrade_edit.p.host = trim_copy(g_ctrade_edit.p.host);
@@ -2008,6 +2124,118 @@ void draw_mt5_editor(ConnectionsPrefs& prefs, bool observer) {
     }
 }
 
+void draw_mt4_editor(ConnectionsPrefs& prefs, bool observer) {
+    Mt4Profile& p = g_mt4_edit.p;
+    ImGui::BeginDisabled(observer);
+    section_label("MT4 ACCOUNT");
+    ImGui::SameLine();
+    if (ImGui::Button("+##mt4_new", ImVec2(28.0f, 26.0f))) new_mt4();
+    ImGui::SameLine();
+    ImGui::TextDisabled("new profile");
+    ImGui::Spacing();
+    input_text_field("Profile name", "##mt4_name", p.name);
+    input_port_field("Feeder port - MqlPriceFeeder", "##mt4_feeder",
+                     p.feeder_port);
+    input_port_field("Executor port - MqlTradeExecutor", "##mt4_executor",
+                     p.executor_port);
+
+    ImGui::SeparatorText("Terminal reference");
+    ImGui::TextDisabled("The EA bridge uses the two ports only.");
+    input_text_field("Login (MT4 account)", "##mt4_login", p.login);
+    field_label("Password (terminal login)");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputText("##mt4_password", &p.password,
+                     ImGuiInputTextFlags_Password);
+    if (p.password.empty())
+        text_colored(kWarn, "empty - not stored on this PC");
+    else
+        text_colored(kPositive, "stored (DPAPI, masked)");
+    if (!p.password.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear##mt4_pw")) p.password.clear();
+    }
+    ImGui::Spacing();
+    input_text_field("Server", "##mt4_server", p.server);
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          ImGui::ColorConvertU32ToFloat4(kAccent));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                          ImGui::ColorConvertU32ToFloat4(kAccent));
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImGui::ColorConvertU32ToFloat4(kBackground));
+    if (ImGui::Button(g_mt4_edit.is_new ? "Save new profile##mt4_save"
+                                        : "Save changes##mt4_save",
+                      ImVec2(180.0f, 30.0f)))
+        save_mt4(prefs);
+    ImGui::PopStyleColor(3);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(g_mt4_edit.is_new);
+    if (ImGui::Button("Delete##mt4_delete", ImVec2(100.0f, 30.0f)))
+        ImGui::OpenPopup("Delete MT4 profile");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Test ports##mt4_test", ImVec2(110.0f, 30.0f))) {
+        const bool feed = tcp_v4_listener(p.feeder_port);
+        const bool exec = tcp_v4_listener(p.executor_port);
+        char probe[160];
+        std::snprintf(probe, sizeof(probe),
+                      "feeder %u %s  |  executor %u %s",
+                      static_cast<unsigned>(p.feeder_port),
+                      feed ? "LISTENING" : "closed",
+                      static_cast<unsigned>(p.executor_port),
+                      exec ? "LISTENING" : "closed");
+        g_mt4_probe_state = feed && exec ? 1 : (feed || exec ? 2 : 3);
+        g_mt4_probe_text = probe;
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    if (!g_mt4_probe_text.empty())
+        text_colored(g_mt4_probe_state == 1
+                         ? kPositive
+                         : (g_mt4_probe_state == 2 ? kWarn : kNegative),
+                     g_mt4_probe_text);
+    if (!g_mt4_edit.is_new) {
+        text_colored(kMuted, "Editing: " + g_mt4_edit.original);
+        if (mt4_dirty()) {
+            ImGui::SameLine();
+            text_colored(kWarn, "UNSAVED");
+        }
+    } else {
+        text_colored(kWarn, "NEW - not saved yet");
+    }
+    if (observer)
+        ImGui::TextDisabled("Observer UI: editing is disabled.");
+
+    ImGui::SetNextWindowSize(ImVec2(390.0f, 0.0f),
+                             ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Delete MT4 profile", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Delete saved profile '%s'?",
+                    g_mt4_edit.original.c_str());
+        ImGui::TextDisabled("The MT4 terminal login itself is not touched.");
+        ImGui::Spacing();
+        if (ImGui::Button("Delete", ImVec2(110.0f, 30.0f))) {
+            std::string error;
+            if (g_store.delete_mt4(g_mt4_edit.original, &error)) {
+                const std::string gone = g_mt4_edit.original;
+                reload_lists(prefs);
+                if (!g_mt4.empty()) select_mt4(g_mt4.front().name);
+                else new_mt4();
+                profiles_changed();
+                notice("MT4 profile deleted: " + gone);
+            } else {
+                notice("MT4 delete failed: " + error);
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100.0f, 30.0f)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     CTradeProfile& p = g_ctrade_edit.p;
     ImGui::BeginDisabled(observer);
@@ -2103,40 +2331,88 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     }
 }
 
+// Cached symbol metadata for the selected engine config. load_app_config is
+// file I/O, so it runs once per resolved path, not once per frame.
+struct ConfigSymbolInfo {
+    std::string path;
+    bool        loaded = false;
+    std::string mode;
+    bool        discover = false;
+    std::vector<std::string> symbols;
+    std::vector<std::string> cfix_ids;
+};
+
+const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
+    static const ConfigSymbolInfo empty;
+    static ConfigSymbolInfo cached;
+    if (path.empty()) return empty;
+    if (cached.path == path) return cached;
+    bool loaded = false;
+    const AppConfig cfg = load_app_config(path, &loaded);
+    cached = ConfigSymbolInfo{};
+    cached.path = path;
+    if (loaded) {
+        cached.loaded = true;
+        cached.mode = cfg.mode;
+        cached.discover = cfg.cfix_discover;
+        cached.symbols = split_list(cfg.symbols);
+        cached.cfix_ids = split_list(cfg.cfix_symbol);
+    }
+    return cached;
+}
+
 bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     poll_child();
     if (g_child.process != nullptr) {
         if (error != nullptr) *error = "an engine process is already active";
         return false;
     }
-    if (prefs.mt5_profile_a.empty()) {
-        if (error != nullptr) *error = "select a saved MT5 profile first";
-        return false;
-    }
-    const Mt5Profile* mt5_a = find_mt5(prefs.mt5_profile_a);
-    if (mt5_a == nullptr) {
-        if (error != nullptr) *error = "MT5 profile A is not saved";
-        return false;
+    const Mt5Profile* mt5_a = nullptr;
+    const Mt4Profile* mt4_a = nullptr;
+    if (prefs.exec_kind_a == 0) {
+        mt5_a = find_mt5(prefs.mt5_profile_a);
+        if (mt5_a == nullptr) {
+            if (error != nullptr) *error = "MT5 executor A is not saved";
+            return false;
+        }
+    } else {
+        mt4_a = find_mt4(prefs.mt4_profile_a);
+        if (mt4_a == nullptr) {
+            if (error != nullptr) *error = "MT4 executor A is not saved";
+            return false;
+        }
     }
     const Mt5Profile* mt5_b = nullptr;
+    const Mt4Profile* mt4_b = nullptr;
     const CTradeProfile* ctrade = nullptr;
     const std::string raw_cfg =
         prefs.strategy == 0 ? prefs.engine_cfg_one : prefs.engine_cfg_two;
     if (prefs.strategy == 1) {
-        if (prefs.mt5_profile_b.empty()) {
-            if (error != nullptr)
-                *error = "select a second MT5 profile for TwoLeg";
-            return false;
+        if (prefs.exec_kind_b == 0) {
+            mt5_b = find_mt5(prefs.mt5_profile_b);
+            if (mt5_b == nullptr) {
+                if (error != nullptr) *error = "MT5 executor B is not saved";
+                return false;
+            }
+        } else {
+            mt4_b = find_mt4(prefs.mt4_profile_b);
+            if (mt4_b == nullptr) {
+                if (error != nullptr) *error = "MT4 executor B is not saved";
+                return false;
+            }
         }
-        if (prefs.mt5_profile_b == prefs.mt5_profile_a) {
-            if (error != nullptr)
-                *error = "TwoLeg needs two different MT5 profiles";
-            return false;
-        }
-        mt5_b = find_mt5(prefs.mt5_profile_b);
-        if (mt5_b == nullptr) {
-            if (error != nullptr) *error = "MT5 profile B is not saved";
-            return false;
+        if (prefs.exec_kind_a == prefs.exec_kind_b) {
+            const std::string& a_name =
+                prefs.exec_kind_a == 0 ? prefs.mt5_profile_a
+                                       : prefs.mt4_profile_a;
+            const std::string& b_name =
+                prefs.exec_kind_a == 0 ? prefs.mt5_profile_b
+                                       : prefs.mt4_profile_b;
+            if (b_name.empty() || a_name == b_name) {
+                if (error != nullptr)
+                    *error = "TwoLeg needs two different account profiles";
+                return false;
+            }
         }
     } else {
         if (prefs.ctrade_profile.empty()) {
@@ -2162,6 +2438,36 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
             *error = "engine config not found: " + trim_copy(raw_cfg);
         return false;
     }
+
+    const ConfigSymbolInfo& sym_info = config_symbol_info(cfg);
+    std::string symbol_error;
+    std::size_t symbol_index = 0;
+    if (!select_config_symbol(sym_info.symbols, prefs.symbol, &symbol_index,
+                              &symbol_error)) {
+        if (error != nullptr) *error = symbol_error;
+        return false;
+    }
+    const std::string canonical = sym_info.symbols[symbol_index];
+    const bool cfix_mode =
+        sym_info.mode == "cfix" || sym_info.mode == "cfix-demo";
+    if (prefs.strategy == 0 && cfix_mode && !sym_info.discover &&
+        symbol_index >= sym_info.cfix_ids.size()) {
+        if (error != nullptr)
+            *error = "config cfix_symbol has no id for " + canonical;
+        return false;
+    }
+    const std::string wire_a =
+        prefs.wire_a.empty() ? canonical : prefs.wire_a;
+    const std::string wire_b =
+        prefs.wire_b.empty() ? canonical : prefs.wire_b;
+    if (!valid_wire_symbol(wire_a)) {
+        if (error != nullptr) *error = "invalid venue symbol A: " + wire_a;
+        return false;
+    }
+    if (prefs.strategy == 1 && !valid_wire_symbol(wire_b)) {
+        if (error != nullptr) *error = "invalid venue symbol B: " + wire_b;
+        return false;
+    }
     const std::filesystem::path engine = find_engine_exe();
     if (engine.empty()) {
         if (error != nullptr)
@@ -2171,9 +2477,11 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
 
     std::string override_path;
     if (prefs.baseline.enabled) {
-        if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg) {
+        if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg ||
+            prefs.baseline.symbol != canonical) {
             std::string load_error;
-            if (!load_strategy_baseline(cfg, prefs.baseline, &load_error)) {
+            if (!load_strategy_baseline(cfg, prefs.baseline, canonical,
+                                        &load_error)) {
                 if (error != nullptr)
                     *error = "strategy baseline: " + load_error;
                 return false;
@@ -2189,13 +2497,24 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     }
 
     std::string command = quote_arg(engine.string()) + " --config=" +
-                          quote_arg(cfg) + " --mt5-profile-a=" +
-                          quote_arg(mt5_a->name);
+                          quote_arg(cfg) + " --symbol=" +
+                          quote_arg(canonical);
+    if (prefs.exec_kind_a == 0)
+        command += " --mt5-profile-a=" + quote_arg(mt5_a->name);
+    else
+        command += " --mt4-profile-a=" + quote_arg(mt4_a->name);
     if (prefs.strategy == 0) {
         command += " --ctrade-profile=" + quote_arg(ctrade->name);
-    } else {
+    } else if (prefs.exec_kind_b == 0) {
         command += " --mt5-profile-b=" + quote_arg(mt5_b->name);
+    } else {
+        command += " --mt4-profile-b=" + quote_arg(mt4_b->name);
     }
+    if (!prefs.wire_a.empty() && prefs.wire_a != canonical)
+        command += " --wire-a=" + quote_arg(wire_a);
+    if (prefs.strategy == 1 && !prefs.wire_b.empty() &&
+        prefs.wire_b != canonical)
+        command += " --wire-b=" + quote_arg(wire_b);
     if (!override_path.empty())
         command += " --strategy-override=" + quote_arg(override_path);
 
@@ -2257,12 +2576,66 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     g_child.log_path = log_path;
     g_child.command = command;
     g_child.status = "starting ...";
+    g_stop_requested_ns = 0;
     return true;
 }
 
 bool engine_snapshot_fresh(const UiSnapshot& s, Nanos ui_now) {
     return s.ts_ns > 0 && ui_now >= static_cast<Nanos>(s.ts_ns) &&
            ui_now - static_cast<Nanos>(s.ts_ns) < 2000000000LL;
+}
+
+struct StrategyHoldState {
+    ImGuiID id = 0;
+    Nanos  started_ns = 0;
+    bool   fired = false;
+};
+
+bool strategy_hold_button(const char* label, const ImVec2& size, float hold_s,
+                          ImU32 base, ImU32 hover, ImU32 text,
+                          StrategyHoldState& st) {
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          ImGui::ColorConvertU32ToFloat4(base));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                          ImGui::ColorConvertU32ToFloat4(hover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                          ImGui::ColorConvertU32ToFloat4(hover));
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImGui::ColorConvertU32ToFloat4(text));
+    ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+
+    const ImGuiID id = ImGui::GetItemID();
+    bool fired = false;
+    if (ImGui::IsItemActive()) {
+        if (st.id != id) {
+            st.id = id;
+            st.started_ns = hft::now_ns();
+            st.fired = false;
+        }
+        const double elapsed =
+            static_cast<double>(hft::now_ns() - st.started_ns);
+        const double need = static_cast<double>(hold_s) * 1e9;
+        const float progress =
+            need > 0.0
+                ? static_cast<float>((std::min)(1.0, elapsed / need))
+                : 1.0f;
+        if (!st.fired && progress >= 1.0f) {
+            st.fired = true;
+            fired = true;
+        }
+        const ImVec2 mn = ImGui::GetItemRectMin();
+        const ImVec2 mx = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(mn.x, mx.y - 3.0f),
+            ImVec2(mn.x + (mx.x - mn.x) * progress, mx.y),
+            IM_COL32(0xF8, 0xFA, 0xFC, 200));
+    } else if (st.id == id) {
+        st.id = 0;
+        st.started_ns = 0;
+        st.fired = false;
+    }
+    return fired;
 }
 
 void draw_saved_list() {
@@ -2294,6 +2667,34 @@ void draw_saved_list() {
                                   p.name == g_mt5_edit.original;
             if (ImGui::Selectable(p.name.c_str(), selected))
                 select_mt5(p.name);
+            ImGui::TextDisabled("  feeder %u  executor %u",
+                                static_cast<unsigned>(p.feeder_port),
+                                static_cast<unsigned>(p.executor_port));
+            ImGui::PopID();
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    std::size_t mt4_shown = 0;
+    for (const auto& p : g_mt4)
+        if (icontains(p.name, g_saved_filter)) ++mt4_shown;
+    ImGui::TextDisabled("SAVED MT4 (%zu/%zu)", mt4_shown, g_mt4.size());
+    ImGui::Separator();
+    if (g_mt4.empty()) {
+        ImGui::TextDisabled("None yet. Press + New and Save.");
+    } else if (mt4_shown == 0) {
+        ImGui::TextDisabled("No saved MT4 profile matches the filter.");
+    } else {
+        for (std::size_t i = 0; i < g_mt4.size(); ++i) {
+            const auto& p = g_mt4[i];
+            if (!icontains(p.name, g_saved_filter)) continue;
+            ImGui::PushID(static_cast<int>(i) + 20000);
+            const bool selected = !g_mt4_edit.is_new &&
+                                  p.name == g_mt4_edit.original;
+            if (ImGui::Selectable(p.name.c_str(), selected))
+                select_mt4(p.name);
             ImGui::TextDisabled("  feeder %u  executor %u",
                                 static_cast<unsigned>(p.feeder_port),
                                 static_cast<unsigned>(p.executor_port));
@@ -2403,6 +2804,20 @@ void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
     ImGui::EndChild();
 }
 
+void draw_mt4_section(ConnectionsPrefs& prefs, bool observer) {
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
+    ImGui::BeginChild("mt4_editor_pane", ImVec2(editor_w, 0),
+                      ImGuiChildFlags_Borders);
+    draw_mt4_editor(prefs, observer);
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("mt4_saved_pane", ImVec2(0, 0),
+                      ImGuiChildFlags_Borders);
+    draw_saved_list();
+    ImGui::EndChild();
+}
+
 void draw_ctrade_section(ConnectionsPrefs& prefs, bool observer) {
     const float avail = ImGui::GetContentRegionAvail().x;
     const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
@@ -2440,7 +2855,8 @@ bool mt5_combo(const char* label, const char* id, std::string& selected) {
 
 bool ctrade_combo(const char* label, const char* id,
                   std::string& selected) {
-    ImGui::TextDisabled("%s", label);
+    if (label != nullptr && label[0] != '\0')
+        ImGui::TextDisabled("%s", label);
     ImGui::SetNextItemWidth(380.0f);
     const char* preview =
         selected.empty() ? "select a saved cTrade profile" : selected.c_str();
@@ -2460,44 +2876,60 @@ bool ctrade_combo(const char* label, const char* id,
     return changed;
 }
 
+bool executor_combo(const char* id, int& kind, std::string& name_a,
+                    std::string& name_b) {
+    const std::string* cur = kind == 0 ? &name_a : &name_b;
+    const std::string preview =
+        cur->empty()
+            ? std::string("select a saved profile")
+            : std::string(kind == 0 ? "MT5 / " : "MT4 / ") + *cur;
+    bool changed = false;
+    ImGui::SetNextItemWidth(300.0f);
+    if (ImGui::BeginCombo(id, preview.c_str())) {
+        ImGui::TextDisabled("MT5");
+        for (const auto& p : g_mt5) {
+            const bool active = kind == 0 && p.name == *cur;
+            if (ImGui::Selectable(("MT5 / " + p.name).c_str(), active)) {
+                kind = 0;
+                name_a = p.name;
+                changed = true;
+            }
+            if (active) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("MT4");
+        for (const auto& p : g_mt4) {
+            const bool active = kind == 1 && p.name == *cur;
+            if (ImGui::Selectable(("MT4 / " + p.name).c_str(), active)) {
+                kind = 1;
+                name_b = p.name;
+                changed = true;
+            }
+            if (active) ImGui::SetItemDefaultFocus();
+        }
+        if (g_mt5.empty() && g_mt4.empty())
+            ImGui::TextDisabled("No saved MT5/MT4 profiles");
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
 void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                          bool live, bool meta_fresh, bool has_meta,
-                         bool observer, bool can_control, Nanos ui_now,
+                         bool observer, bool can_control,
+                         hft::UiControls* controls, Nanos ui_now,
                          ConnectionsPrefs& prefs) {
-    (void)can_control;
+    (void)has_meta;
+
     section_label("STRATEGY TRADING");
-    ImGui::TextDisabled(
-        "Choose one saved account set, then start exactly one engine process.");
+    if (prefs.strategy == 0)
+        ImGui::TextDisabled("OneLeg: cTrade quote feed + one EA execution leg.");
+    else
+        ImGui::TextDisabled("TwoLeg: two broker legs, A and B. cTrade is not used.");
 
     const bool engine_live = live && engine_snapshot_fresh(snapshot, ui_now);
     const bool locked = observer || engine_live || g_child.process != nullptr;
     ImGui::BeginDisabled(locked);
-    if (ImGui::RadioButton("OneLeg", &prefs.strategy, 0))
-        prefs.dirty = true;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("TwoLeg", &prefs.strategy, 1))
-        prefs.dirty = true;
-    ImGui::Spacing();
-
-    if (prefs.strategy == 0) {
-        ImGui::TextDisabled("OneLeg: cTrade quote feed + MT5 EA execution");
-        if (mt5_combo("MT5 executor profile", "##strat_mt5_a",
-                     prefs.mt5_profile_a))
-            prefs.dirty = true;
-        if (ctrade_combo("cTrade quote profile", "##strat_ctrade",
-                        prefs.ctrade_profile))
-            prefs.dirty = true;
-    } else {
-        ImGui::TextDisabled(
-            "TwoLeg: two MT5 brokers; cTrade is not used by this mode.");
-        if (mt5_combo("MT5 broker A profile", "##strat_mt5_a",
-                     prefs.mt5_profile_a))
-            prefs.dirty = true;
-        if (mt5_combo("MT5 broker B profile", "##strat_mt5_b",
-                     prefs.mt5_profile_b))
-            prefs.dirty = true;
-    }
-
     ImGui::Spacing();
     field_label("Engine config path");
     ImGui::SetNextItemWidth(-1.0f);
@@ -2511,36 +2943,200 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     else
         text_colored(kPositive, "config: " + resolved);
 
-    if (!resolved.empty() &&
-        prefs.baseline.source_config != resolved) {
-        std::string load_error;
-        if (!load_strategy_baseline(resolved, prefs.baseline, &load_error))
-            prefs.baseline.error = load_error;
+    const ConfigSymbolInfo& sym_info = config_symbol_info(resolved);
+    const bool one_leg = prefs.strategy == 0;
+    const bool cfix_mode =
+        sym_info.mode == "cfix" || sym_info.mode == "cfix-demo";
+    std::string symbol_error;
+    std::size_t symbol_index = 0;
+    std::string canonical;
+    if (!resolved.empty() && sym_info.loaded) {
+        std::string select_error;
+        if (!hft::select_config_symbol(sym_info.symbols, prefs.symbol,
+                                       &symbol_index, &select_error))
+            symbol_error = select_error;
+        else
+            canonical = sym_info.symbols[symbol_index];
+        if (symbol_error.empty() && one_leg && cfix_mode &&
+            !sym_info.discover && symbol_index >= sym_info.cfix_ids.size())
+            symbol_error = "config cfix_symbol has no id for " + canonical;
+        if (!symbol_error.empty()) canonical.clear();
     }
 
     ImGui::Spacing();
+    ImGui::BeginDisabled(locked);
+    if (sym_info.loaded) {
+        field_label("Strategy symbol");
+        const std::string preview =
+            prefs.symbol.empty()
+                ? (sym_info.symbols.empty()
+                       ? "(none)"
+                       : sym_info.symbols.front() + "  (config default)")
+                : prefs.symbol;
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::BeginCombo("##strategy_symbol", preview.c_str())) {
+            for (const auto& name : sym_info.symbols) {
+                const bool active = (prefs.symbol == name);
+                if (ImGui::Selectable(name.c_str(), active)) {
+                    prefs.symbol = name;
+                    prefs.dirty = true;
+                }
+                if (active) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::InputTextWithHint("##strategy_symbol_manual", "XAUUSD",
+                                     &prefs.symbol))
+            prefs.dirty = true;
+        ImGui::SameLine();
+        ImGui::TextDisabled("dropdown from config symbols, or type one");
+    }
+    ImGui::EndDisabled();
+    if (!symbol_error.empty()) text_colored(kNegative, symbol_error);
 
-    const Mt5Profile* a = find_mt5(prefs.mt5_profile_a);
-    const Mt5Profile* b = find_mt5(prefs.mt5_profile_b);
+    section_label("ACCOUNT PROFILES");
+    if (ImGui::BeginTable("##strategy_legs", 3,
+                          ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("leg", ImGuiTableColumnFlags_WidthFixed,
+                                110.0f);
+        ImGui::TableSetupColumn("account profile",
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("venue symbol",
+                                ImGuiTableColumnFlags_WidthFixed, 230.0f);
+        ImGui::TableHeadersRow();
+
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Broker A");
+        ImGui::TableNextColumn();
+        ImGui::BeginDisabled(locked);
+        if (executor_combo("##exec_a", prefs.exec_kind_a,
+                           prefs.mt5_profile_a, prefs.mt4_profile_a))
+            prefs.dirty = true;
+        ImGui::EndDisabled();
+        ImGui::TableNextColumn();
+        ImGui::BeginDisabled(locked);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputTextWithHint(
+                "##wire_a",
+                canonical.empty() ? "XAUUSD" : canonical.c_str(),
+                &prefs.wire_a))
+            prefs.dirty = true;
+        ImGui::EndDisabled();
+
+        if (!one_leg) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Broker B");
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(locked);
+            if (executor_combo("##exec_b", prefs.exec_kind_b,
+                               prefs.mt5_profile_b, prefs.mt4_profile_b))
+                prefs.dirty = true;
+            ImGui::EndDisabled();
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(locked);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::InputTextWithHint(
+                    "##wire_b",
+                    canonical.empty() ? "XAUUSD" : canonical.c_str(),
+                    &prefs.wire_b))
+                prefs.dirty = true;
+            ImGui::EndDisabled();
+        } else {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("cTrade");
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(locked);
+            if (ctrade_combo("", "##strat_ctrade", prefs.ctrade_profile))
+                prefs.dirty = true;
+            ImGui::EndDisabled();
+            ImGui::TableNextColumn();
+            if (cfix_mode && symbol_error.empty() &&
+                symbol_index < sym_info.cfix_ids.size())
+                ImGui::TextDisabled("cFIX id %s (config)",
+                                    sym_info.cfix_ids[symbol_index].c_str());
+            else
+                ImGui::TextDisabled("cFIX id n/a");
+        }
+        ImGui::EndTable();
+    }
+
+    const Mt5Profile* a5 =
+        prefs.exec_kind_a == 0 ? find_mt5(prefs.mt5_profile_a) : nullptr;
+    const Mt4Profile* a4 =
+        prefs.exec_kind_a == 1 ? find_mt4(prefs.mt4_profile_a) : nullptr;
+    const Mt5Profile* b5 =
+        prefs.exec_kind_b == 0 ? find_mt5(prefs.mt5_profile_b) : nullptr;
+    const Mt4Profile* b4 =
+        prefs.exec_kind_b == 1 ? find_mt4(prefs.mt4_profile_b) : nullptr;
     const CTradeProfile* c = find_ctrade(prefs.ctrade_profile);
-    if (a != nullptr)
-        ImGui::Text("MT5 A : %s  |  feeder %u  |  executor %u",
-                    a->name.c_str(), static_cast<unsigned>(a->feeder_port),
-                    static_cast<unsigned>(a->executor_port));
-    if (prefs.strategy == 1 && b != nullptr)
-        ImGui::Text("MT5 B : %s  |  feeder %u  |  executor %u",
-                    b->name.c_str(), static_cast<unsigned>(b->feeder_port),
-                    static_cast<unsigned>(b->executor_port));
-    if (prefs.strategy == 0 && c != nullptr)
-        ImGui::Text("cTrade: %s  |  %s:%u  |  %s -> %s  |  %s",
-                    c->name.c_str(), c->host.c_str(),
-                    static_cast<unsigned>(c->port), c->sender_sub_id.c_str(),
-                    c->sender_comp_id.c_str(), c->target_comp_id.c_str());
-    if (prefs.strategy == 0 && c != nullptr && c->password.empty())
+    if (a5 != nullptr)
+        ImGui::Text("A: MT5 %s | feeder %u | executor %u", a5->name.c_str(),
+                    static_cast<unsigned>(a5->feeder_port),
+                    static_cast<unsigned>(a5->executor_port));
+    else if (a4 != nullptr)
+        ImGui::Text("A: MT4 %s | feeder %u | executor %u | EA "
+                    "compile-verified, not live-attached yet",
+                    a4->name.c_str(),
+                    static_cast<unsigned>(a4->feeder_port),
+                    static_cast<unsigned>(a4->executor_port));
+    if (!one_leg) {
+        if (b5 != nullptr)
+            ImGui::Text("B: MT5 %s | feeder %u | executor %u",
+                        b5->name.c_str(),
+                        static_cast<unsigned>(b5->feeder_port),
+                        static_cast<unsigned>(b5->executor_port));
+        else if (b4 != nullptr)
+            ImGui::Text("B: MT4 %s | feeder %u | executor %u | EA "
+                        "compile-verified, not live-attached yet",
+                        b4->name.c_str(),
+                        static_cast<unsigned>(b4->feeder_port),
+                        static_cast<unsigned>(b4->executor_port));
+    }
+    if (one_leg && c != nullptr)
+        ImGui::Text("cTrade: %s | %s:%u | %s -> %s | %s", c->name.c_str(),
+                    c->host.c_str(), static_cast<unsigned>(c->port),
+                    c->sender_sub_id.c_str(), c->sender_comp_id.c_str(),
+                    c->target_comp_id.c_str());
+    if (one_leg && c != nullptr && c->password.empty())
         text_colored(kNegative, "cTrade password is empty - Start is blocked.");
-    if (prefs.strategy == 1 && !prefs.mt5_profile_a.empty() &&
-        prefs.mt5_profile_a == prefs.mt5_profile_b)
-        text_colored(kNegative, "TwoLeg needs two different MT5 profiles.");
+    if (!one_leg && prefs.exec_kind_a == prefs.exec_kind_b &&
+        prefs.exec_kind_a == 0 && prefs.mt5_profile_a == prefs.mt5_profile_b)
+        text_colored(kNegative,
+                     "TwoLeg needs two different account profiles.");
+    if (!one_leg && prefs.exec_kind_a == prefs.exec_kind_b &&
+        prefs.exec_kind_a == 1 && prefs.mt4_profile_a == prefs.mt4_profile_b)
+        text_colored(kNegative,
+                     "TwoLeg needs two different account profiles.");
+    const std::string wire_a_out =
+        prefs.wire_a.empty() ? canonical : prefs.wire_a;
+    const std::string wire_b_out =
+        prefs.wire_b.empty() ? canonical : prefs.wire_b;
+    std::string wire_error;
+    if (!wire_a_out.empty() && !hft::valid_wire_symbol(wire_a_out))
+        wire_error = "venue symbol A must be 1..11 chars of [A-Za-z0-9._#-]";
+    if (!one_leg && wire_error.empty() && !wire_b_out.empty() &&
+        !hft::valid_wire_symbol(wire_b_out))
+        wire_error = "venue symbol B must be 1..11 chars of [A-Za-z0-9._#-]";
+    if (!wire_error.empty()) text_colored(kNegative, wire_error);
+
+    if (!resolved.empty() &&
+        (prefs.baseline.source_config != resolved ||
+         (symbol_error.empty() && !canonical.empty() &&
+          prefs.baseline.symbol != canonical))) {
+        std::string load_error;
+        if (!load_strategy_baseline(resolved, prefs.baseline, canonical,
+                                    &load_error))
+            prefs.baseline.error = load_error;
+    }
 
     ImGui::Spacing();
     if (engine_live) {
@@ -2572,16 +3168,23 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         block = "An engine is already live. Stop it before starting a profile.";
     else if (g_child.process != nullptr)
         block = "The engine process launched by this UI is still active.";
-    else if (prefs.mt5_profile_a.empty())
-        block = "Select and Save an MT5 profile first.";
-    else if (prefs.strategy == 0 && prefs.ctrade_profile.empty())
+    else if (!resolved.empty() && !symbol_error.empty())
+        block = symbol_error;
+    else if (!wire_error.empty())
+        block = wire_error;
+    else if (a5 == nullptr && a4 == nullptr)
+        block = "Select and Save an account profile for broker A first.";
+    else if (!one_leg && b5 == nullptr && b4 == nullptr)
+        block = "TwoLeg needs an account profile for broker B.";
+    else if (!one_leg && prefs.exec_kind_a == prefs.exec_kind_b &&
+             ((prefs.exec_kind_a == 0 &&
+               prefs.mt5_profile_a == prefs.mt5_profile_b) ||
+              (prefs.exec_kind_a == 1 &&
+               prefs.mt4_profile_a == prefs.mt4_profile_b)))
+        block = "TwoLeg needs two different account profiles.";
+    else if (one_leg && prefs.ctrade_profile.empty())
         block = "Select and Save a cTrade profile first.";
-    else if (prefs.strategy == 1 && prefs.mt5_profile_b.empty())
-        block = "TwoLeg needs MT5 broker B.";
-    else if (prefs.strategy == 1 &&
-             prefs.mt5_profile_a == prefs.mt5_profile_b)
-        block = "TwoLeg needs two different MT5 profiles.";
-    else if (prefs.strategy == 0 && c != nullptr && c->password.empty())
+    else if (one_leg && c != nullptr && c->password.empty())
         block = "cTrade password is empty; edit the profile and Save.";
     else if (!baseline_block.empty())
         block = baseline_block;
@@ -2611,8 +3214,70 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
     ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
+    const bool stop_ready =
+        can_control && !observer && controls != nullptr &&
+        (engine_live || g_child.running);
+    std::int64_t net_micro = 0;
+    for (std::size_t i = 0; i < hft::kUiSymSlots; ++i)
+        if (snapshot.sym[i].active != 0)
+            net_micro += snapshot.sym[i].net_lots;
+    const bool flat_now =
+        net_micro == 0 && snapshot.proc_open_tickets == 0;
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!stop_ready);
+    static StrategyHoldState stop_hold;
+    if (strategy_hold_button("STOP TRADING##stop_trading",
+                             ImVec2(240.0f, 42.0f), 0.8f, kNegative,
+                             IM_COL32(0xB9, 0x1C, 0x1C, 255), kForeground,
+                             stop_hold)) {
+        controls->push_command(hft::UiCmdEngineShutdown);
+        g_stop_requested_ns = now_ns();
+        notice("STOP requested - positions stay open at the broker");
+    }
+    ImGui::EndDisabled();
+    if (!stop_ready)
+        text_colored(kMuted, "STOP is available while an engine is live.");
+
+    if (g_stop_requested_ns != 0) {
+        const Nanos age = now_ns() - g_stop_requested_ns;
+        if (age >= 0 && age < 8000000000LL) {
+            ImGui::SameLine();
+            text_colored(kWarn, "waiting for engine exit ...");
+            if (!flat_now)
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(kWarn),
+                    "positions stay open at the broker - exits stop with "
+                    "the engine");
+        } else if (g_child.process != nullptr) {
+            ImGui::TextDisabled("Engine child did not exit within 8 s.");
+            static StrategyHoldState force_hold;
+            if (strategy_hold_button(
+                    "FORCE TERMINATE (UI child)##force_term",
+                    ImVec2(240.0f, 34.0f), 0.8f, kNegative,
+                    IM_COL32(0xB9, 0x1C, 0x1C, 255), kForeground,
+                    force_hold)) {
+                TerminateProcess(g_child.process, 1);
+                CloseHandle(g_child.process);
+                g_child.process = nullptr;
+                g_child.running = false;
+                g_child.status = "force terminated by UI";
+                g_stop_requested_ns = 0;
+                notice("engine child force terminated");
+            }
+            text_colored(kMuted,
+                         "This path skips preset and venue-stat saves.");
+        } else if (engine_live) {
+            ImGui::SameLine();
+            text_colored(kWarn,
+                         "STOP not acknowledged yet; stop the engine process "
+                         "manually (Ctrl+C).");
+        } else {
+            g_stop_requested_ns = 0;
+        }
+    }
+
     if (!block.empty()) {
-        ImGui::SameLine();
         text_colored(kWarn, block);
     } else if (!resolved.empty() && prefs.baseline.loaded) {
         ImGui::SameLine();
@@ -2746,7 +3411,8 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         ImGui::SameLine();
         if (ImGui::Button("Reload from config##bl_reload")) {
             std::string load_error;
-            if (!load_strategy_baseline(resolved, prefs.baseline, &load_error))
+            if (!load_strategy_baseline(resolved, prefs.baseline, canonical,
+                                        &load_error))
                 notice("baseline reload failed: " + load_error);
             else
                 notice("baseline reloaded from " + resolved);
@@ -2800,10 +3466,10 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     if (observer)
         ImGui::TextDisabled("- OBSERVER (editing disabled)");
     else
-        ImGui::TextDisabled("- account profiles and strategy launch");
+        ImGui::TextDisabled("- MT5 / MT4 / cTrade account profiles");
     ImGui::TextDisabled(
-        "Open hft_ui.exe only. START TRADING launches hft_mvp.exe as a "
-        "separate process; this UI never becomes the trading engine.");
+        "Open hft_ui.exe only. Engine START/STOP lives in Strategy Trading; "
+        "this UI never becomes the trading engine.");
     ImGui::TextDisabled(
         "Passwords are DPAPI-encrypted outside the repo. The engine receives "
         "profile names, never secrets in argv.");
@@ -2825,10 +3491,12 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     "engine is running.");
         ImGui::TextDisabled(
             g_child.process != nullptr
-                ? "Stop this engine, then press START TRADING again to load "
-                  "the new profile and ports."
+                ? "Stop this engine from Strategy Trading (STOP TRADING), "
+                  "then press START TRADING there to load the new profile "
+                  "and ports."
                 : "Engine-first workflow: restart hft_mvp manually, then "
-                  "attach this UI or START TRADING with the new profile.");
+                  "attach this UI or START TRADING from Strategy Trading "
+                  "with the new profile.");
     }
     ImGui::Spacing();
     ImGui::Separator();
@@ -2852,6 +3520,13 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             draw_ctrade_section(prefs, observer);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(
+                "MT4", nullptr, requested_tab == 3
+                                  ? ImGuiTabItemFlags_SetSelected
+                                  : 0)) {
+            draw_mt4_section(prefs, observer);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Catalogue (S1)")) {
             draw_catalogue_tab(observer);
             ImGui::EndTabItem();
@@ -2862,11 +3537,6 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         }
         if (ImGui::BeginTabItem("FIX 4.4 - postponed")) {
             draw_fix44_placeholder();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Strategy Trading")) {
-            draw_strategy_panel(snapshot, meta, live, meta_fresh, has_meta,
-                                observer, can_control, ui_now, prefs);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -2882,6 +3552,72 @@ void draw_connections_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     draw_connections_impl(snapshot, meta, live, meta_fresh, has_meta,
                           observer, can_control,
                           static_cast<Nanos>(ui_now), prefs);
+}
+
+void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
+                       bool live, bool meta_fresh, bool has_meta,
+                       bool observer, bool can_control,
+                       hft::UiControls* controls, std::uint64_t ui_now,
+                       ConnectionsPrefs& prefs) {
+    init_state(prefs);
+    poll_child();
+    g_engine_active = live || g_child.process != nullptr;
+    if (!g_engine_active) g_restart_required = false;
+    if (!live && g_child.process == nullptr) g_stop_requested_ns = 0;
+
+    ImGui::TextUnformatted("Strategy Trading");
+    ImGui::SameLine();
+    if (observer)
+        ImGui::TextDisabled("- OBSERVER (read-only)");
+    else
+        ImGui::TextDisabled("- OneLeg / TwoLeg execution");
+    ImGui::TextDisabled(
+        "One symbol per leg: the strategy symbol is a config `symbols` entry, "
+        "the venue symbol is what the broker terminal quotes.");
+    ImGui::TextDisabled(
+        "STOP TRADING asks the engine to shut down gracefully. It never "
+        "flattens positions and never sends a broker order.");
+    if (!g_notice.empty() && ui_now >= g_notice_ns &&
+        ui_now - g_notice_ns < 9000000000LL) {
+        ImGui::Spacing();
+        text_colored(kInfo, g_notice);
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTabBar("strategy_tabs",
+                           ImGuiTabBarFlags_FittingPolicyScroll)) {
+        static bool strategy_tab_synced = false;
+        ImGuiTabItemFlags one_flags = 0;
+        ImGuiTabItemFlags two_flags = 0;
+        if (!strategy_tab_synced) {
+            if (prefs.strategy == 0)
+                one_flags = ImGuiTabItemFlags_SetSelected;
+            else
+                two_flags = ImGuiTabItemFlags_SetSelected;
+            strategy_tab_synced = true;
+        }
+        if (ImGui::BeginTabItem("OneLeg", nullptr, one_flags)) {
+            if (prefs.strategy != 0) {
+                prefs.strategy = 0;
+                prefs.dirty = true;
+            }
+            draw_strategy_panel(snapshot, meta, live, meta_fresh, has_meta,
+                                observer, can_control, controls,
+                                static_cast<Nanos>(ui_now), prefs);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("TwoLeg", nullptr, two_flags)) {
+            if (prefs.strategy != 1) {
+                prefs.strategy = 1;
+                prefs.dirty = true;
+            }
+            draw_strategy_panel(snapshot, meta, live, meta_fresh, has_meta,
+                                observer, can_control, controls,
+                                static_cast<Nanos>(ui_now), prefs);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
 }
 
 void close_engine_child() {

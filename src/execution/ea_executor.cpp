@@ -657,7 +657,16 @@ std::uint64_t EaOrderVenue::send_order(const OrderRequest& req) {
         return id;
     }
     // R-04: using AUTH token-only (HMAC rejected - local EA can read secrets)
-    const std::string cmd = build_ea_command(req, id);
+    // Broker terminals quote the instrument under their own wire name. The
+    // ORDER frame must carry it too: MT4 rejects a chart-symbol mismatch,
+    // MT5 ignores the field. Engine bookkeeping stays canonical.
+    OrderRequest wire_req = req;
+    const std::string wire = audit_wire_symbol(std::string(req.symbol));
+    if (!wire.empty() && wire != req.symbol) {
+        std::snprintf(wire_req.symbol, sizeof(wire_req.symbol), "%s",
+                      wire.c_str());
+    }
+    const std::string cmd = build_ea_command(wire_req, id);
     if (!send_all(client_fd_, cmd)) {
         // Peer vanished mid-send: disconnect; reject to keep books consistent.
         close_socket(client_fd_);
