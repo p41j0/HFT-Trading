@@ -13,6 +13,8 @@
 //   --mt4-profile-a=<name>    --mt4-profile-b=<name>
 // so a password never appears in argv, a shortcut, or the repo config.
 
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -48,6 +50,27 @@ struct CTradeProfile {
     std::string   target_comp_id = "cServer";
     std::string   sender_sub_id = "QUOTE";
 };
+
+// Two named MT5/MT4 profiles can point at the same broker account. The engine
+// must not run both TwoLeg legs on one account even when the display names
+// differ, so identity is login + server (server is case-insensitive). Empty
+// fields cannot prove identity and return false.
+inline bool same_broker_account(std::string_view login_a,
+                                std::string_view server_a,
+                                std::string_view login_b,
+                                std::string_view server_b) {
+    if (login_a.empty() || login_b.empty() || server_a.empty() ||
+        server_b.empty())
+        return false;
+    if (login_a != login_b) return false;
+    if (server_a.size() != server_b.size()) return false;
+    for (std::size_t i = 0; i < server_a.size(); ++i) {
+        const int ca = std::tolower(static_cast<unsigned char>(server_a[i]));
+        const int cb = std::tolower(static_cast<unsigned char>(server_b[i]));
+        if (ca != cb) return false;
+    }
+    return true;
+}
 
 // A profile name becomes a file name, so it must stay portable and free of
 // path separators. Leading/trailing spaces, trailing dots, device names

@@ -4328,6 +4328,23 @@ int main() {
         CHECK(!select_config_symbol(none, "", &index, &error));
     }
 
+    // 45. TwoLeg account identity: login + server, server case-insensitive.
+    // Empty fields cannot prove identity, so they must not block a leg.
+    {
+        CHECK(hft::same_broker_account("500123", "ICMarkets-Demo",
+                                       "500123", "icmarkets-demo"));
+        CHECK(hft::same_broker_account("500123", "ICMarkets-Demo",
+                                       "500123", "ICMARKETS-DEMO"));
+        CHECK(!hft::same_broker_account("500123", "ICMarkets-Demo",
+                                        "500124", "ICMarkets-Demo"));
+        CHECK(!hft::same_broker_account("500123", "ICMarkets-Demo",
+                                        "500123", "ICMarkets-Live"));
+        CHECK(!hft::same_broker_account("", "ICMarkets-Demo", "",
+                                        "ICMarkets-Demo"));
+        CHECK(!hft::same_broker_account("500123", "", "500123", ""));
+        CHECK(!hft::same_broker_account("", "", "", ""));
+    }
+
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");
         return 0;

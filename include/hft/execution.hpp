@@ -28,7 +28,7 @@ enum class TimeInForce : std::uint8_t { IOC, FOK, Day, GTC };
 // mode it chose at OnInit; the others are sent to MT5 verbatim.
 enum class FillPolicy : std::uint8_t { Auto = 0, Fok, Ioc, Return };
 
-// S12: broker symbol contract spec, fetched from the MT5 EA on attach.
+// S12: broker symbol contract spec, fetched from the EA bridge on attach.
 // Volumes are exact micro-lots (0.01 lot); prices are exact Px. `fill_modes`
 // is a bitmask of the fill modes the terminal reports for this symbol.
 enum class FillModeBit : std::uint32_t {
@@ -132,8 +132,8 @@ public:
         return false;
     }
     // S8: broker-side protective bracket (absolute SL/TP prices). 0 leaves
-    // that side without a broker level. Only the MT5 EA bridge implements it;
-    // other venues return false and the engine exits stay authoritative.
+    // that side without a broker level. The MT5 and MT4 EA bridges implement
+    // it; other venues return false and the engine exits stay authoritative.
     virtual bool protect_position(std::uint32_t /*venue_id*/,
                                   std::uint64_t /*ticket*/,
                                   Px /*sl_px*/, Px /*tp_px*/) {

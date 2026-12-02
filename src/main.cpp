@@ -104,7 +104,7 @@ struct SymbolEngine {
     double        contract_size = 100000.0;      // S14: broker units per 1.00 lot
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
     hft::ExecutionPolicy exec_policy;            // S11: magic/comment/fill/ttl
-    // S12: last broker contract spec reported by this engine's MT5 EA. The
+    // S12: last broker contract spec reported by this engine's EA bridge. The
     // spec is per terminal/account, so keep it on the engine, keyed by venue.
     bool          spec_known          = false;
     int           spec_digits         = 0;
@@ -1287,6 +1287,38 @@ int main(int argc, char** argv) {
         cfg.legb_tcp_port = mt4_b_profile.feeder_port;
         cfg.ea_port_b    = mt4_b_profile.executor_port;
         mt4_b_loaded     = true;
+    }
+
+    // TwoLeg identity is the broker account, not the profile label. Refuse a
+    // CLI launch that names two profiles for the same login/server, including
+    // an MT5/MT4 cross-kind pair, before any socket or journal opens.
+    if (cfg.mode == "twoleg") {
+        const std::string* a_login = nullptr;
+        const std::string* a_server = nullptr;
+        const std::string* b_login = nullptr;
+        const std::string* b_server = nullptr;
+        if (mt5_a_loaded) {
+            a_login = &mt5_a_profile.login;
+            a_server = &mt5_a_profile.server;
+        } else if (mt4_a_loaded) {
+            a_login = &mt4_a_profile.login;
+            a_server = &mt4_a_profile.server;
+        }
+        if (mt5_b_loaded) {
+            b_login = &mt5_b_profile.login;
+            b_server = &mt5_b_profile.server;
+        } else if (mt4_b_loaded) {
+            b_login = &mt4_b_profile.login;
+            b_server = &mt4_b_profile.server;
+        }
+        if (a_login != nullptr && b_login != nullptr &&
+            hft::same_broker_account(*a_login, *a_server, *b_login,
+                                     *b_server)) {
+            std::printf("FATAL profile: legs A and B use the same broker "
+                        "account (login/server match); TwoLeg needs two "
+                        "accounts\n");
+            return 2;
+        }
     }
     std::size_t strategy_override_count = 0;
     std::string strategy_override_path;
@@ -3414,7 +3446,7 @@ int main(int argc, char** argv) {
         add_hftfeed_fast();
         sources.push_back(make_wire_source(cfg.slow_tcp_port, cfg.slow_venue_id,
                                            wire_a));
-        std::printf("hftfeed: %s:%u (fast, %zu symbols) + tcp :%u (slow, MT5 EA)\n",
+        std::printf("hftfeed: %s:%u (fast, %zu symbols) + tcp :%u (slow, EA)\n",
                     cfg.hftfeed_host.c_str(), static_cast<unsigned>(cfg.hftfeed_port),
                     symbol_names.size(), static_cast<unsigned>(cfg.slow_tcp_port));
         std::printf("hftfeed: TRIAL POSTPONED (ditunda) — mode kept for later activation\n");
@@ -3423,7 +3455,7 @@ int main(int argc, char** argv) {
             add_cfix_quote(cfg.fast_venue_id);
             sources.push_back(make_wire_source(cfg.slow_tcp_port,
                                               cfg.slow_venue_id, wire_a));
-            std::printf("cfix mode: %s:%u (fast) + tcp :%u (slow, MT5 EA)\n",
+            std::printf("cfix mode: %s:%u (fast) + tcp :%u (slow, EA)\n",
                         cfg.cfix_host.c_str(), static_cast<unsigned>(cfg.cfix_quote_port),
                         static_cast<unsigned>(cfg.slow_tcp_port));
         } else {
@@ -3450,10 +3482,10 @@ int main(int argc, char** argv) {
                                              cfg.dpdk_eal_args));
         sources.push_back(make_wire_source(cfg.slow_tcp_port,
                                           cfg.slow_venue_id, wire_a));
-        std::printf("dpdk mode: port %d (fast, zero-copy) + tcp :%u (slow, MT5 EA)\n",
+        std::printf("dpdk mode: port %d (fast, zero-copy) + tcp :%u (slow, EA)\n",
                     cfg.dpdk_port, static_cast<unsigned>(cfg.slow_tcp_port));
     } else if (cfg.mode == "twoleg") {
-        // Two MT5 broker legs: venue 2 = broker A feeder, venue 3 = broker B
+        // Two EA broker legs: venue 2 = broker A feeder, venue 3 = broker B
         // feeder; executors (order_venue "ea") pair per venue below.
         auto raw_a = std::make_unique<TcpSource>(cfg.slow_tcp_port,
                                                  cfg.slow_venue_id);
@@ -3463,7 +3495,7 @@ int main(int argc, char** argv) {
         feeder_b = raw_b.get();
         sources.push_back(maybe_wire(std::move(raw_a), wire_a));
         sources.push_back(maybe_wire(std::move(raw_b), wire_b));
-        std::printf("twoleg mode: MT5 feeder v%u :%u + v%u :%u\n",
+        std::printf("twoleg mode: EA feeder v%u :%u + v%u :%u\n",
                     cfg.slow_venue_id, static_cast<unsigned>(cfg.slow_tcp_port),
                     cfg.legb_venue_id, static_cast<unsigned>(cfg.legb_tcp_port));
     } else {
@@ -3529,7 +3561,8 @@ int main(int argc, char** argv) {
         fix_venue = std::make_unique<FixOrderSession>(fc);
         venue     = fix_venue.get();
     } else if (cfg.order_venue == "ea") {
-        // MT5 EA executors (connectors/mt5/MqlTradeExecutor.mq5): each EA
+        // EA executors (connectors/mt5/MqlTradeExecutor.mq5 and
+        // connectors/mt4/MqlTradeExecutor.mq4): each EA
         // connects to its listener and trades on ORDER|... commands.
         // Venue 2 = broker A (:ea_port), venue 3 = broker B (:ea_port_b,
         // created in twoleg mode). Per-venue id spaces avoid collisions.
@@ -4047,25 +4080,25 @@ int main(int argc, char** argv) {
     } else if (cfg.mode == "replay") {
         meta_host = "fixtures";
     } else if (cfg.mode == "twoleg") {
-        meta_host = "MT5 brokers A/B";
+        meta_host = "EA brokers A/B";
     } else if (cfg.mode == "udp" || cfg.mode == "dpdk") {
         meta_host = cfg.mode + " feed";
     }
     std::string meta_fast_src = cfg.fast_venue_name;
     std::string meta_slow_src =
-        cfg.order_venue == "ea" ? "MT5 EA" : cfg.slow_venue_name;
+        cfg.order_venue == "ea" ? "EA bridge" : cfg.slow_venue_name;
     if (cfg.mode == "cfix" || cfg.mode == "cfix-demo") {
         meta_fast_src = "cFIX quotes";
-        meta_slow_src = cfg.order_venue == "ea" ? "MT5 EA" : "cFIX trade";
+        meta_slow_src = cfg.order_venue == "ea" ? "EA bridge" : "cFIX trade";
     } else if (cfg.mode == "replay") {
         meta_fast_src = "replay fast";
         meta_slow_src = "replay slow";
     } else if (cfg.mode == "twoleg") {
-        meta_fast_src = "MT5 EA broker A";
-        meta_slow_src = "MT5 EA broker B";
+        meta_fast_src = "EA broker A";
+        meta_slow_src = "EA broker B";
     } else if (cfg.mode == "hftfeed") {
         meta_fast_src = "hftfeed FIX";
-        meta_slow_src = "MT5 EA";
+        meta_slow_src = "EA bridge";
     }
     const auto ui_publish = [&]() {
         const Nanos nowp = now_ns();
@@ -4356,9 +4389,9 @@ int main(int argc, char** argv) {
             d.spacing_remain_ms = static_cast<std::int32_t>(
                 e.risk.spacing_remaining_ns(nowp) / 1000000LL);
             if (d.kind == 2) {
-                fill_feed(d.fast, cfg.slow_venue_id, "MT5 EA broker A",
+                fill_feed(d.fast, cfg.slow_venue_id, "EA broker A",
                           hft::UiFeed_Fast);
-                fill_feed(d.slow, cfg.legb_venue_id, "MT5 EA broker B",
+                fill_feed(d.slow, cfg.legb_venue_id, "EA broker B",
                           hft::UiFeed_Slow);
             } else {
                 fill_feed(d.fast, cfg.fast_venue_id, meta_fast_src.c_str(),
@@ -5177,6 +5210,10 @@ int main(int argc, char** argv) {
     while (true) {
         if (ui_stop_requested) break;
         ui_publish();
+        // STOP is drained inside ui_publish(). Break before any schedule,
+        // tick or entry processing so a stop request can never be followed
+        // by one more order in the same loop iteration.
+        if (ui_stop_requested) break;
         schedule_publish();
         drain_schedule_edits();
         if (trace) {
@@ -5437,9 +5474,14 @@ int main(int argc, char** argv) {
                 }
                 case hft::UiCmdEngineShutdown: {
                     ui_stop_requested = true;
-                    std::puts("UI    STOP requested (graceful engine shutdown)");
+                    // Defense in depth: even if a future edit moves the loop
+                    // break, no new entry may be evaluated after this point.
+                    entries_paused = true;
+                    std::puts("UI    STOP requested (graceful engine "
+                              "shutdown; entries blocked)");
                     ui_audit(hft::UiAudit_System, "",
-                             "STOP requested by UI - shutting down");
+                             "STOP requested by UI - shutting down; "
+                             "entries blocked");
                     break;
                 }
                 default: break;

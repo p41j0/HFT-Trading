@@ -134,7 +134,9 @@ enum UiCommandKind : std::uint32_t {
     UiCmdResumeEntries = 5,
     // Graceful engine stop requested by the desktop launcher. Additive on
     // purpose: the UiCommand record layout is unchanged, and engines built
-    // before this kind ignore it. The engine never auto-flattens on stop.
+    // before this kind ignore it. The engine blocks new entries when it
+    // drains this command, breaks before the next trading step, and never
+    // auto-flattens on stop.
     UiCmdEngineShutdown = 6,
 };
 

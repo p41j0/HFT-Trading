@@ -189,6 +189,17 @@ add_executable(hft_tests_roadmap tests/test_roadmap.cpp)
 target_link_libraries(hft_tests_roadmap PRIVATE hft_core)
 add_test(NAME roadmap COMMAND hft_tests_roadmap WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+if(WIN32)
+    # Acceptance: launch the real engine, push UiCmdEngineShutdown through the
+    # v2 command ring, and require a graceful exit before max_runtime_sec.
+    add_executable(hft_tests_stop tests/test_stop_acceptance.cpp)
+    target_link_libraries(hft_tests_stop PRIVATE hft_core)
+    add_test(NAME stop_acceptance COMMAND hft_tests_stop
+             $<TARGET_FILE:hft_mvp> ${CMAKE_SOURCE_DIR}/config/chaos_replay.json
+             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(stop_acceptance PROPERTIES TIMEOUT 40)
+endif()
+
 add_executable(hft_backtest apps/backtest/main.cpp)
 target_link_libraries(hft_backtest PRIVATE hft_core)
 
