@@ -1150,6 +1150,8 @@ void load_ui_options() {
         else if (key == "symbol") g_conn_prefs.symbol = val;
         else if (key == "wire_a") g_conn_prefs.wire_a = val;
         else if (key == "wire_b") g_conn_prefs.wire_b = val;
+        else if (key == "wire_base")
+            g_conn_prefs.wire_base_symbol = val;
         else if (key == "tabs_v2")
             tabs_v2 = std::atoi(val.c_str()) != 0;
         else if (key == "bt_config") std::snprintf(g_opts.bt_config,
@@ -1226,6 +1228,7 @@ bool save_ui_options() {
     out << "symbol=" << g_conn_prefs.symbol << "\n";
     out << "wire_a=" << g_conn_prefs.wire_a << "\n";
     out << "wire_b=" << g_conn_prefs.wire_b << "\n";
+    out << "wire_base=" << g_conn_prefs.wire_base_symbol << "\n";
     out << "tabs_v2=1\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";

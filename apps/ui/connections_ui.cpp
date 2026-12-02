@@ -2335,6 +2335,9 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
 // file I/O, so it runs once per resolved path, not once per frame.
 struct ConfigSymbolInfo {
     std::string path;
+    bool        stat_ok = false;
+    std::filesystem::file_time_type mtime{};
+    std::uintmax_t size = 0;
     bool        loaded = false;
     std::string mode;
     bool        discover = false;
@@ -2346,11 +2349,21 @@ const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
     static const ConfigSymbolInfo empty;
     static ConfigSymbolInfo cached;
     if (path.empty()) return empty;
-    if (cached.path == path) return cached;
+    std::error_code time_ec;
+    std::error_code size_ec;
+    const auto mtime = std::filesystem::last_write_time(path, time_ec);
+    const auto size = std::filesystem::file_size(path, size_ec);
+    const bool stat_ok = !time_ec && !size_ec;
+    if (cached.path == path && cached.stat_ok == stat_ok &&
+        (!stat_ok || (cached.mtime == mtime && cached.size == size)))
+        return cached;
     bool loaded = false;
     const AppConfig cfg = load_app_config(path, &loaded);
     cached = ConfigSymbolInfo{};
     cached.path = path;
+    cached.stat_ok = stat_ok;
+    cached.mtime = mtime;
+    cached.size = size;
     if (loaded) {
         cached.loaded = true;
         cached.mode = cfg.mode;
@@ -2413,6 +2426,21 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
                     *error = "TwoLeg needs two different account profiles";
                 return false;
             }
+        }
+        const std::string* a_login =
+            mt5_a != nullptr ? &mt5_a->login : &mt4_a->login;
+        const std::string* a_server =
+            mt5_a != nullptr ? &mt5_a->server : &mt4_a->server;
+        const std::string* b_login =
+            mt5_b != nullptr ? &mt5_b->login : &mt4_b->login;
+        const std::string* b_server =
+            mt5_b != nullptr ? &mt5_b->server : &mt4_b->server;
+        if (hft::same_broker_account(*a_login, *a_server, *b_login,
+                                     *b_server)) {
+            if (error != nullptr)
+                *error = "legs A and B point at the same broker account "
+                         "(login/server)";
+            return false;
         }
     } else {
         if (prefs.ctrade_profile.empty()) {
@@ -2510,10 +2538,11 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     } else {
         command += " --mt4-profile-b=" + quote_arg(mt4_b->name);
     }
-    if (!prefs.wire_a.empty() && prefs.wire_a != canonical)
-        command += " --wire-a=" + quote_arg(wire_a);
-    if (prefs.strategy == 1 && !prefs.wire_b.empty() &&
-        prefs.wire_b != canonical)
+    // Always pass the effective wire symbol. An empty field means canonical,
+    // and passing it explicitly prevents provider/global symbol_map entries
+    // from overriding the symbol shown in this panel.
+    command += " --wire-a=" + quote_arg(wire_a);
+    if (prefs.strategy == 1)
         command += " --wire-b=" + quote_arg(wire_b);
     if (!override_path.empty())
         command += " --strategy-override=" + quote_arg(override_path);
@@ -2962,6 +2991,20 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             symbol_error = "config cfix_symbol has no id for " + canonical;
         if (!symbol_error.empty()) canonical.clear();
     }
+    // A venue symbol belongs to the instrument, not to the strategy. When the
+    // canonical symbol changes, clear both wire fields so the old terminal
+    // name cannot remap ticks or orders for the new instrument.
+    if (!canonical.empty()) {
+        if (!prefs.wire_base_symbol.empty() &&
+            prefs.wire_base_symbol != canonical &&
+            (!prefs.wire_a.empty() || !prefs.wire_b.empty())) {
+            prefs.wire_a.clear();
+            prefs.wire_b.clear();
+            prefs.dirty = true;
+            notice("venue symbols reset for " + canonical);
+        }
+        prefs.wire_base_symbol = canonical;
+    }
 
     ImGui::Spacing();
     ImGui::BeginDisabled(locked);
@@ -3078,6 +3121,21 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     const Mt4Profile* b4 =
         prefs.exec_kind_b == 1 ? find_mt4(prefs.mt4_profile_b) : nullptr;
     const CTradeProfile* c = find_ctrade(prefs.ctrade_profile);
+    const std::string* a_login = a5 != nullptr ? &a5->login
+                               : a4 != nullptr ? &a4->login
+                                               : nullptr;
+    const std::string* a_server = a5 != nullptr ? &a5->server
+                                : a4 != nullptr ? &a4->server
+                                                : nullptr;
+    const std::string* b_login = b5 != nullptr ? &b5->login
+                               : b4 != nullptr ? &b4->login
+                                               : nullptr;
+    const std::string* b_server = b5 != nullptr ? &b5->server
+                                : b4 != nullptr ? &b4->server
+                                                : nullptr;
+    const bool same_account =
+        !one_leg && a_login != nullptr && b_login != nullptr &&
+        hft::same_broker_account(*a_login, *a_server, *b_login, *b_server);
     if (a5 != nullptr)
         ImGui::Text("A: MT5 %s | feeder %u | executor %u", a5->name.c_str(),
                     static_cast<unsigned>(a5->feeder_port),
@@ -3116,6 +3174,10 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         prefs.exec_kind_a == 1 && prefs.mt4_profile_a == prefs.mt4_profile_b)
         text_colored(kNegative,
                      "TwoLeg needs two different account profiles.");
+    if (same_account)
+        text_colored(kNegative,
+                     "TwoLeg legs A and B point at the same broker account "
+                     "(login/server).");
     const std::string wire_a_out =
         prefs.wire_a.empty() ? canonical : prefs.wire_a;
     const std::string wire_b_out =
@@ -3128,10 +3190,11 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         wire_error = "venue symbol B must be 1..11 chars of [A-Za-z0-9._#-]";
     if (!wire_error.empty()) text_colored(kNegative, wire_error);
 
-    if (!resolved.empty() &&
+    // Never reload the baseline from an empty/unknown symbol: a manual typo
+    // must leave the last valid baseline untouched.
+    if (!resolved.empty() && !canonical.empty() &&
         (prefs.baseline.source_config != resolved ||
-         (symbol_error.empty() && !canonical.empty() &&
-          prefs.baseline.symbol != canonical))) {
+         prefs.baseline.symbol != canonical)) {
         std::string load_error;
         if (!load_strategy_baseline(resolved, prefs.baseline, canonical,
                                     &load_error))
@@ -3182,6 +3245,9 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
               (prefs.exec_kind_a == 1 &&
                prefs.mt4_profile_a == prefs.mt4_profile_b)))
         block = "TwoLeg needs two different account profiles.";
+    else if (same_account)
+        block = "TwoLeg legs A and B point at the same broker account "
+                "(login/server).";
     else if (one_leg && prefs.ctrade_profile.empty())
         block = "Select and Save a cTrade profile first.";
     else if (one_leg && c != nullptr && c->password.empty())
@@ -3458,7 +3524,8 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                            ConnectionsPrefs& prefs) {
     init_state(prefs);
     poll_child();
-    g_engine_active = live || g_child.process != nullptr;
+    const bool engine_fresh = live && engine_snapshot_fresh(snapshot, ui_now);
+    g_engine_active = engine_fresh || g_child.process != nullptr;
     if (!g_engine_active) g_restart_required = false;
 
     ImGui::TextUnformatted("Connections");
@@ -3561,9 +3628,11 @@ void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                        ConnectionsPrefs& prefs) {
     init_state(prefs);
     poll_child();
-    g_engine_active = live || g_child.process != nullptr;
+    const bool engine_fresh = live &&
+        engine_snapshot_fresh(snapshot, static_cast<Nanos>(ui_now));
+    g_engine_active = engine_fresh || g_child.process != nullptr;
     if (!g_engine_active) g_restart_required = false;
-    if (!live && g_child.process == nullptr) g_stop_requested_ns = 0;
+    if (!engine_fresh && g_child.process == nullptr) g_stop_requested_ns = 0;
 
     ImGui::TextUnformatted("Strategy Trading");
     ImGui::SameLine();

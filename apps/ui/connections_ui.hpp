@@ -42,6 +42,10 @@ struct ConnectionsPrefs {
     std::string symbol;
     std::string wire_a;
     std::string wire_b;
+    // Last canonical symbol the wire fields were shown for. UI-only state:
+    // changing the strategy symbol clears A/B so an old venue name cannot
+    // silently remap the new instrument.
+    std::string wire_base_symbol;
     std::string engine_cfg_one = "config/oneleg_xauusd.json";
     std::string engine_cfg_two = "config/twoleg_live.json";
     bool        dirty = false;
