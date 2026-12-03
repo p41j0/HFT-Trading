@@ -43,6 +43,12 @@ public:
     bool cancel_order(std::uint64_t id) override;
     bool protect_position(std::uint32_t venue_id, std::uint64_t ticket,
                           Px sl_px, Px tp_px) override;
+    // The bracket is placed on the primary only, so its outcome is the one
+    // that matters. Without this forward the primary's ProtectResult queue
+    // would fill up and the engine would never log a bracket rejection.
+    bool take_protect_result(ProtectResult& out) override {
+        return primary_->take_protect_result(out);
+    }
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
     // S12: the primary owns sizing; followers still receive SPEC requests so
