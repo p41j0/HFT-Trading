@@ -371,6 +371,17 @@ void HandleCommand(string line)
    if(n >= 2 && parts[0] == "SPEC")  { SendSymbolSpec(parts[1]); return; }
    if(n >= 2 && parts[0] == "CANCEL")
      { HandleCancel((ulong)StringToInteger(parts[1])); return; }
+   // PROTECT|<ticket>|<sl>|<tp> - the S8 broker bracket. This dispatch was
+   // missing: HandleProtect existed but no incoming PROTECT line ever reached
+   // it, so the engine never received PROTECTED/PROTECTFAIL and treated every
+   // bracket as fire-and-forget.
+   if(n >= 4 && parts[0] == "PROTECT")
+     {
+      HandleProtect((ulong)StringToInteger(parts[1]),
+                    StringToDouble(parts[2]),
+                    StringToDouble(parts[3]));
+      return;
+     }
    if(n < 6 || parts[0] != "ORDER")
      {
       ulong now = GetTickCount64();

@@ -59,7 +59,10 @@ jobs:
         run: |
           gcovr --json-summary build_cov/coverage.json -r . \
             --exclude 'third_party/' --exclude 'tests/' --exclude 'build_cov/'
-          python3 tools/coverage_gate.py build_cov/coverage.json --min 30
+          # Measured baseline on this tree is ~66.7% (tools/measure_coverage.py,
+          # 2026-12-03). The floor sits below it so a toolchain/gcovr change
+          # does not fail the job, while a real regression still does.
+          python3 tools/coverage_gate.py build_cov/coverage.json --min 60
 
   chaos-ea:
     runs-on: ubuntu-latest
@@ -86,3 +89,36 @@ jobs:
         run: cmake --build build_fuzz --target hft_fuzz_fix -j
       - name: Fuzz (30 s smoke)
         run: ./build_fuzz/hft_fuzz_fix -max_total_time=30 -rss_limit_mb=2048 fuzz/corpus
+  onnx-backend:
+    # S26 deployment gate: compile and test the HFT_ENABLE_ONNX branch. The
+    # default CI build intentionally runs without ONNX (JSON fallback), so this
+    # is the only job that compiles HFT_HAS_ONNX code.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ONNX Runtime
+        run: |
+          set -euo pipefail
+          ORT_VER=1.17.3
+          curl -fsSL -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+          tar -xzf /tmp/ort.tgz -C /tmp
+          sudo mv "/tmp/onnxruntime-linux-x64-${ORT_VER}" /opt/onnxruntime
+      - name: Configure with ONNX
+        run: |
+          set -euo pipefail
+          # CMakeLists uses find_path/find_library, so the prefix path is what
+          # points it at the extracted SDK.
+          # Redirect (not a pipe) so a failing configure cannot be masked by tee.
+          cmake -S . -B build_onnx -DCMAKE_BUILD_TYPE=Release \
+              -DHFT_ENABLE_ONNX=ON \
+              -DCMAKE_PREFIX_PATH=/opt/onnxruntime > /tmp/onnx_configure.log 2>&1 \
+              || { cat /tmp/onnx_configure.log; exit 1; }
+          cat /tmp/onnx_configure.log
+          # A missing runtime only prints a warning and falls back to JSON;
+          # fail here instead of passing a job that tested nothing.
+          grep -q "ONNX Runtime:" /tmp/onnx_configure.log \
+            || (echo "HFT_ENABLE_ONNX requested but onnxruntime was not found" && exit 1)
+      - name: Build
+        run: cmake --build build_onnx -j
+      - name: Tests
+        run: ctest --test-dir build_onnx --output-on-failure

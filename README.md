@@ -197,7 +197,8 @@ See [`docs/runbook.md`](docs/runbook.md) §3/§7.
     apps/ui/schedule_ui.cpp        S22 live scheduler editor (additive mapping)
     src/ui/ui_schedule_v2.cpp      S22 profile diagnostics + edit ring shm
     src/ui/ui_trades.cpp           UI-P1 confirmed-close journal shm
-    connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5
+    connectors/mt5/                MqlPriceFeeder.mq5, MqlTradeExecutor.mq5 (demo-accepted)
+    connectors/mt5/README.md       MQL5 attach, protocol and demo acceptance
     connectors/mt4/                MqlPriceFeeder.mq4, MqlTradeExecutor.mq4 (demo-accepted)
     connectors/mt4/README.md       MQL4 DLL-import, protocol and demo acceptance caveats
     connectors/ctrader/README.md   cTrader connector notes
@@ -622,7 +623,7 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 16 | MiFID II (best-ex/RTS/audit chain) | DONE — ComplianceLog SHA-256 hash chain + ECDSA P-256 signed anchor ledger (`--anchor-keygen/--verify-anchor/--anchor-head`), hft_compliance exporter (RTS-style CSV + best-ex), surveillance, clock guard gate/alert, retention; XML ARM submission + LEI registry still external |
 | 17 | Security hardening | DONE — loopback EA/metrics, bearer + EA token (constant-time compare + report rate limit), tick log AES-256-CTR/HMAC (DPAPI key). TLS on EA N/A: MQL5 sockets cannot TLS; compensating controls documented |
 | 18 | CI/CD | DONE — .github/workflows/ci.yml (Win MSVC + Linux, ASan/UBSan, coverage, chaos, fuzz) |
-| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + tools/coverage_gate.py (floor 30 (gcov baseline 39.3%), ratchet toward 95) |
+| 19 | Coverage gate + sanitizers | DONE — HFT_SANITIZE/HFT_COVERAGE + `tools/coverage_gate.py` (CI floor 60% against a measured 66.7% line-coverage baseline on 2026-12-03 via `tools/measure_coverage.py`; ratchet toward 95 as tests grow) |
 | 20 | Chaos/fault injection | DONE — tools/chaos_test.py: lost REPORT → watchdog probe/no-fill (CI job) |
 | 21 | Tick archive reader | DONE — `tools/read_tfx.cpp` (`hft_read_tfx`): TFW1/TFWE v2 → CSV, per-record HMAC verification |
 | 22 | Latency benchmarks vs KPI | DONE — `hft_bench` (host-dependent: parse 24ns, lots 33ns, strategy 40ns, risk 230ns, EA order 510ns; all CPU KPIs within budget) |
@@ -631,13 +632,24 @@ The engine never blocks on the UI; a UI crash has zero trading impact.
 | 25 | Fuzz FIX parser/parse_px | DONE — fuzz/fuzz_fix.cpp libFuzzer + corpus; hostile-input corpus test in roadmap suite |
 | 26 | README current | DONE |
 | 27 | Runbook + architecture docs | DONE |
-| 28 | §6 residual-risk fixes | DONE — pair journal/recovery, follower audit warnings, resting-order sweep, signed anchor, FIX gap re-subscribe, algo plan journal, venue-stat persistence, OrderBook depth template, TFX reader, report rate limit, clock gate/alert; ONNX CI + 95% coverage remain deployment gates |
+| 28 | §6 residual-risk fixes | DONE — pair journal/recovery, follower audit warnings, resting-order sweep, signed anchor, FIX gap re-subscribe, algo plan journal, venue-stat persistence, OrderBook depth template, TFX reader, report rate limit, clock gate/alert. Deployment gates now have machinery: `onnx-backend` CI job compiles the `HFT_ENABLE_ONNX` branch, the coverage floor is 60% against a measured 66.7% baseline (`tools/measure_coverage.py`), and every venue promotion needs a completed `docs/venue-cert/<venue>.md` record |
 
 **Scope note:** operational provisioning (FPGA firmware, co-location
 contracts/fiber, UPS/redundant power, DR site, SOC 2, MiFID reporting
 infrastructure, VPS provisioning, physical NIC/hardware timestamping) is OUT
 OF SCOPE for this repository and its roadmap; those items are
 deployment/business tasks, not code deliverables.
+
+**Deployment gates (machinery in place, activation is ops):**
+- *ONNX backend*: the `onnx-backend` CI job downloads ONNX Runtime, configures
+  with `-DHFT_ENABLE_ONNX=ON`, fails if the runtime is not found (no silent
+  JSON fallback), then builds and runs the suite.
+- *Coverage*: CI floor is 60% against a measured 66.7% baseline; raise the
+  number in `.github/workflows/ci.yml` and `tools/coverage_gate.py` as tests
+  land.
+- *Venue certification*: a promotion from `template` to `native` requires a
+  filled `docs/venue-cert/<venue>.md` (six staged gates with exit codes and
+  residual risks), not just a passing manual run.
 
 Tracks keep commits local until each stage completes; push policy is
 user-controlled.

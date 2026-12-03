@@ -85,9 +85,9 @@ scenario, dan libFuzzer 30 dtk.
 | `twoleg` | MT5 feeder broker A | MT5 feeder broker B + 2 EA executor |
 
 Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
-`ea` (MetaTrader EA bridge; MT5 live path, MT4 demo-accepted untuk
-attach/quote/fill/PROTECT/STOP, partial close, pending expiry dan hasil
-PROTECT (accept/reject); loopback).
+`ea` (MetaTrader EA bridge; MT5 dan MT4 demo-accepted untuk
+attach/quote/fill/PROTECT/STOP, serta hasil PROTECT accept/reject; MT4 juga
+partial close dan pending expiry; loopback).
 
 Contoh config siap pakai:
 - `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
@@ -574,6 +574,16 @@ Sertifikasi live S24/S25 (2026-12-02):
   (FIX 4.4 lain, crypto, ITCH, cTrader OpenAPI) tetap `template`/offline dan
   belum disertifikasi.
 
+Sertifikasi MT5 EA (2026-12-03, dua terminal demo, protokol langsung tanpa
+engine): ICMarketsSC-Demo `53078608` (`21004`, XAUUSD) dan TradeQuo-Demo
+`105762` (`21003`, XAUUSDs) menjawab `SPEC` dengan spec terminal asli,
+menolak bracket mustahil dengan `PROTECTFAIL ... 10016`, menerima bracket
+wajar dengan `PROTECTED`, menjawab ulang request identik, dan menutup posisi
+dengan `FILLED`. Defect yang ditemukan dan diperbaiki: `HandleCommand()` MT5
+tidak pernah men-dispatch baris `PROTECT`, sehingga `HandleProtect()` tidak
+terjangkau dan engine tidak pernah menerima outcome. Detail ada di
+`connectors/mt5/README.md`.
+
 Runbook sertifikasi venue non-native (jalankan bila venue benar-benar
 diadopsi; setiap tahap punya gate exit-code yang jelas):
 1. **Template → wire adapter**: implementasikan
@@ -594,8 +604,10 @@ diadopsi; setiap tahap punya gate exit-code yang jelas):
    akun demo dengan jurnal order ber-hash + `summary_trades.csv` 13 kolom
    terisi; parity Orders-vs-journal 1:1 seperti prosedur 2026-12-02.
 6. **Promosi label**: pindahkan baris Connectors (S25) dari `template` ke
-   `native` hanya setelah tahap 1-5 lulus; hasil tiap tahap dicatat di
-   `docs/usage.md` bagian ini.
+   `native` hanya setelah tahap 1-5 lulus. Hasil tiap tahap dicatat pada satu
+   file bukti per venue: salin `docs/venue-cert/TEMPLATE.md` menjadi
+   `docs/venue-cert/<venue>.md` dan isi gate exit-code, akun demo, tanggal,
+   serta residual risk. Tanpa file itu, promosi label belum lengkap.
 
 FIX TLS + log sesi (S24): `cfix_quote_ssl`, `cfix_trade_ssl`, `hftfeed_ssl`,
 `orderfix_ssl` membungkus sesi FIX terkait dengan implicit TLS pada port
