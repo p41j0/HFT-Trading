@@ -165,11 +165,12 @@ Follow-up protocol test on the same demo account (raw wire, no engine):
   `MODE_TRADES`, so a plain `recv`-driven poll never saw a state change. The
   executor now also checks `OrderExpiration()` on every tracked pending order,
   deletes the expired ticket and reports `CANCELLED` (delete retry throttled
-  to 1 s). Verified on the demo account: a pending order placed before a
-  terminal restart expired at 13:49:58 and the live session received
-  `REPORT|<id>|CANCELLED`, which the engine maps to a dead order. If the
-  terminal removes the ticket before the sweep sees it, the 30 s watchdog still
-  reports `REJECTED`.
+  to 1 s). Verified twice on the demo account: one order expired at 13:49:58
+  and a fresh one at 13:52:59, both times the terminal journal logged
+  `delete pending order` / `expired` / `was deleted` and the live session
+  received `REPORT|<id>|CANCELLED`, which the engine maps to a dead order. If
+  the terminal removes the ticket before the sweep sees it, the 30 s watchdog
+  still reports `REJECTED`.
 - A `CANCEL` for a pending order also failed after the EA had lost its
   tracking slot (terminal restart between place and cancel); the EA log has no
   `CANCEL` output and the order stayed at the broker until manual cleanup.
