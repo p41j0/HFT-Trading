@@ -305,6 +305,16 @@ void HandleProtect(ulong ticket, double sl, double tp)
                 "|4108|0|0\n");
       return;
      }
+   // A repeated identical request must still answer, or the engine waits for
+   // an outcome that never comes.
+   if(sl > 0 && PositionGetDouble(POSITION_SL) == sl &&
+      (tp <= 0 || PositionGetDouble(POSITION_TP) == tp))
+     {
+      SendFrame("PROTECTED|" + IntegerToString(ticket) + "|" +
+                DoubleToString(PositionGetDouble(POSITION_SL), 8) + "|" +
+                DoubleToString(PositionGetDouble(POSITION_TP), 8) + "\n");
+      return;
+     }
    MqlTradeRequest req = {};
    MqlTradeResult  res = {};
    const string sym  = PositionGetString(POSITION_SYMBOL);
