@@ -592,7 +592,7 @@ momentum/meanrev one-leg books plus `twoleg`, `oneleghidden` and S14
 per-leg trade CSV.
 The engine never blocks on the UI; a UI crash has zero trading impact.
 
-## Roadmap status (27-item plan)
+## Roadmap status (28-item plan)
 
 | # | Item | Status |
 |---|---|---|
