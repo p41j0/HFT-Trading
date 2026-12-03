@@ -85,8 +85,9 @@ is the default.
   POLICY fill of `auto` is accepted. Explicit `fok`, `ioc` or `return` is
   rejected fail-closed instead of being silently ignored.
 - Pending orders are reported as `NEW` and then polled. A fill is reported
-  `FILLED`; a server-side cancel is reported `CANCELLED`; a ticket that
-  disappears for 30 s is reported `REJECTED`.
+  `FILLED`; a server-side cancel is reported `CANCELLED`; an expired ticket
+  (checked via `OrderExpiration()`) is deleted and reported `CANCELLED`; a
+  ticket that disappears for 30 s is reported `REJECTED`.
 - Close uses `OrderClose` on the ticket. Some MT4 brokers do not support
   partial close; if the broker rejects it, the engine receives `REJECTED`, not
   a fabricated fill. If it accepts, the report contains the re-read remaining
@@ -159,11 +160,14 @@ Follow-up protocol test on the same demo account (raw wire, no engine):
 - Pending LIMIT with TTL `0` (GTC) returned `NEW` and `CANCEL` returned
   `CANCELLED`. TTL 60 s and 600 s were rejected by the server (`err=3`,
   invalid expiration); TTL 660 s (11 min) was accepted.
-- Server-side expiry of an 11-minute pending order was still not reported as
-  `REJECTED`/`CANCELLED` after the deadline; the EA's 30 s watchdog only
-  covers tickets it can no longer see, and MT4 keeps reporting the expired
-  ticket as `MODE_TRADES` until the terminal refreshes. Treat pending expiry
-  as unverified and always `CANCEL` explicitly.
+- Server-side expiry is visible in the terminal journal
+  (`pending order #... expired`) but MT4 keeps the ticket listed in
+  `MODE_TRADES`, so a plain `recv`-driven poll never sees a state change. The
+  executor now also checks `OrderExpiration()` on every tracked pending order,
+  deletes the expired ticket and reports `CANCELLED` (retry throttled to 1 s).
+  The order that expires while the session stays connected is the remaining
+  check; if the terminal removes it before that check, the 30 s watchdog still
+  reports `REJECTED`.
 - A `CANCEL` for a pending order also failed after the EA had lost its
   tracking slot (terminal restart between place and cancel); the EA log has no
   `CANCEL` output and the order stayed at the broker until manual cleanup.

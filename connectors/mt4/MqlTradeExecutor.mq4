@@ -81,6 +81,7 @@ long   g_cmd_id[TRACK_CAP];
 long   g_ticket[TRACK_CAP];
 uint   g_sent_ms[TRACK_CAP];
 bool   g_active[TRACK_CAP];
+uint   g_expiry_try_ms[TRACK_CAP];  // retry throttle for OrderDelete
 
 // MT4 hedging brokers can close the original ticket and open a new ticket
 // for the remaining volume after a partial close. The engine keeps the
@@ -421,6 +422,7 @@ void TrackBind(const int slot, const long cmd_id, const long ticket)
    g_cmd_id[slot]  = cmd_id;
    g_ticket[slot]  = ticket;
    g_sent_ms[slot] = GetTickCount();
+   g_expiry_try_ms[slot] = 0;
   }
 
 void TrackFree(const int slot)
@@ -431,6 +433,7 @@ void TrackFree(const int slot)
    g_cmd_id[slot]  = 0;
    g_ticket[slot] = 0;
    g_sent_ms[slot] = 0;
+   g_expiry_try_ms[slot] = 0;
   }
 
 //-------------------------------------------------------------------
@@ -1229,6 +1232,34 @@ void PollPending()
             SendReport(cmd_id, "FILLED", OrderLots(), OrderOpenPrice(),
                        ticket, OrderLots());
             TrackFree(i);
+            continue;
+           }
+         // MT4 can keep an expired pending order visible in MODE_TRADES;
+         // OrderExpiration() is the only reliable signal. Delete it and
+         // report the terminal-side expiry instead of waiting forever.
+         const datetime expiry = OrderExpiration();
+         if(expiry > 0 && TimeCurrent() >= expiry)
+           {
+            const uint now_ms = GetTickCount();
+            if(g_expiry_try_ms[i] == 0 ||
+               now_ms - g_expiry_try_ms[i] >= 1000)
+              {
+               g_expiry_try_ms[i] = now_ms;
+               const int pending_type = OrderType();
+               const double close_px = ClosePriceFor(pending_type,
+                                                     g_trade_symbol);
+               if(OrderDelete((int)ticket))
+                 {
+                  PrintFormat("ORDER %I64d expired ticket %I64d (exp %s)",
+                              cmd_id, ticket,
+                              TimeToString(expiry, TIME_DATE|TIME_MINUTES));
+                  SendReport(cmd_id, "CANCELLED", 0.0, close_px, ticket, 0.0);
+                  TrackFree(i);
+                 }
+               else
+                  PrintFormat("ORDER %I64d expired ticket %I64d delete err=%d",
+                              cmd_id, ticket, GetLastError());
+              }
            }
          continue;
         }
