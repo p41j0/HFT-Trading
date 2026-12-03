@@ -20,6 +20,10 @@
 //          [|<position_lots>]
 //   e.g. REPORT|7|FILLED|0.01|1.08456|987654321|0.01
 //
+// A REJECTED close with position_lots = -0.02 (parsed as -2 micro-lots) is
+// the MT4 sentinel for "ticket no longer exists"; the engine drops it from
+// open_pos instead of retrying close.
+//
 // '|' is the field separator, '\n' the terminator — same wire style as
 // TcpSource/MqlPriceFeeder (FIX-ish frames, '|' as SOH substitute).
 // Prices/volumes are decimal strings parsed EXACTLY via parse_px/parse_lots

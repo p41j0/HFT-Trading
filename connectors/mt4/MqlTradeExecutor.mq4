@@ -82,6 +82,81 @@ long   g_ticket[TRACK_CAP];
 uint   g_sent_ms[TRACK_CAP];
 bool   g_active[TRACK_CAP];
 
+// MT4 hedging brokers can close the original ticket and open a new ticket
+// for the remaining volume after a partial close. The engine keeps the
+// logical ticket it sent; this alias maps it to the current broker ticket.
+long   g_alias_from[TRACK_CAP];
+long   g_alias_to[TRACK_CAP];
+bool   g_alias_active[TRACK_CAP];
+
+void AliasSet(const long from, const long to)
+  {
+   if(from <= 0 || to <= 0 || from == to)
+      return;
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(g_alias_active[i] && g_alias_from[i] == from)
+        {
+         g_alias_to[i] = to;
+         return;
+        }
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(!g_alias_active[i])
+        {
+         g_alias_from[i] = from;
+         g_alias_to[i] = to;
+         g_alias_active[i] = true;
+         return;
+        }
+  }
+
+long AliasResolve(const long t)
+  {
+   long cur = t;
+   for(int guard = 0; guard < TRACK_CAP; guard++)
+     {
+      bool moved = false;
+      for(int i = 0; i < TRACK_CAP; i++)
+         if(g_alias_active[i] && g_alias_from[i] == cur)
+           {
+            cur = g_alias_to[i];
+            moved = true;
+            break;
+           }
+      if(!moved)
+         break;
+     }
+   return(cur);
+  }
+
+void AliasClear(const long from)
+  {
+   for(int i = 0; i < TRACK_CAP; i++)
+      if(g_alias_active[i] && g_alias_from[i] == from)
+         g_alias_active[i] = false;
+  }
+
+// Broker ticket -> logical ticket the engine knows. AUDIT must report the
+// logical ticket after a partial close moved the remainder to a new ticket,
+// or the engine sees a stale logical ticket plus an unknown broker ticket.
+long AliasReverse(const long broker_ticket)
+  {
+   long cur = broker_ticket;
+   for(int guard = 0; guard < TRACK_CAP; guard++)
+     {
+      bool moved = false;
+      for(int i = 0; i < TRACK_CAP; i++)
+         if(g_alias_active[i] && g_alias_to[i] == cur)
+           {
+            cur = g_alias_from[i];
+            moved = true;
+            break;
+           }
+      if(!moved)
+         break;
+     }
+   return(cur);
+  }
+
 bool SendFrame(string line);
 void HandleCommand(string line);
 void SendReport(long cmd_id, string status, double lots, double price,
@@ -462,7 +537,8 @@ void SendAudit(const string sym)
       const double lots = OrderLots();
       count++;
       net += (type == OP_BUY ? lots : -lots);
-      frame += "POS|" + IntegerToString((long)OrderTicket()) + "|" +
+      const long logical = AliasReverse((long)OrderTicket());
+      frame += "POS|" + IntegerToString(logical) + "|" +
                IntegerToString(type) + "|" + DoubleToString(lots, 2) + "|" +
                DoubleToString(OrderOpenPrice(), 8) + "|" + sym + "\n";
      }
@@ -521,9 +597,13 @@ void HandleProtect(const long ticket, const double sl, const double tp)
   {
    if(ticket <= 0 || (sl <= 0.0 && tp <= 0.0))
       return;
-   if(!OrderSelect((int)ticket, SELECT_BY_TICKET, MODE_TRADES))
+   // A partial close may have moved the remainder to a new broker ticket;
+   // protect the live ticket while still naming it by the logical one.
+   const long actual_ticket = AliasResolve(ticket);
+   if(!OrderSelect((int)actual_ticket, SELECT_BY_TICKET, MODE_TRADES))
      {
-      PrintFormat("PROTECT %I64d: position not found", ticket);
+      PrintFormat("PROTECT %I64d (broker %I64d): position not found",
+                  ticket, actual_ticket);
       return;
      }
    const int type = OrderType();
@@ -566,10 +646,11 @@ void HandleProtect(const long ticket, const double sl, const double tp)
       MathAbs(newTp - OrderTakeProfit()) < point / 2.0)
       return;
 
-   if(!OrderModify((int)ticket, OrderOpenPrice(), newSl, newTp, 0, clrWhite))
+   if(!OrderModify((int)actual_ticket, OrderOpenPrice(), newSl, newTp,
+                   0, clrWhite))
      {
-      PrintFormat("PROTECT %I64d FAILED err=%d",
-                  ticket, GetLastError());
+      PrintFormat("PROTECT %I64d (broker %I64d) FAILED err=%d",
+                  ticket, actual_ticket, GetLastError());
       return;
      }
    PrintFormat("PROTECT %I64d sl=%.8f tp=%.8f", ticket, newSl, newTp);
@@ -692,13 +773,19 @@ void HandleOpen(const long cmd_id, const string side, const string sym,
 // The remaining volume is re-read from the terminal before reporting.
 //-------------------------------------------------------------------
 void HandleClose(const long cmd_id, const string sym, const double lots,
-                 const long position_ticket, const int slip)
+                 const long position_ticket, const int slip,
+                 const int magic, const string comment)
   {
-   if(!OrderSelect((int)position_ticket, SELECT_BY_TICKET, MODE_TRADES))
+   const long actual_ticket = AliasResolve(position_ticket);
+   if(!OrderSelect((int)actual_ticket, SELECT_BY_TICKET, MODE_TRADES))
      {
-      PrintFormat("ORDER %I64d: position %I64d not found",
-                  cmd_id, position_ticket);
-      SendReport(cmd_id, "REJECTED", 0.0, 0.0, position_ticket, 0.0);
+      AliasClear(position_ticket);
+      PrintFormat("ORDER %I64d: position %I64d (broker %I64d) not found",
+                  cmd_id, position_ticket, actual_ticket);
+      // -0.02 parses to -2 micro-lots: the "ticket no longer exists"
+      // sentinel. The engine removes it from open_pos instead of retrying
+      // close for a netted-off ticket.
+      SendReport(cmd_id, "REJECTED", 0.0, 0.0, position_ticket, -0.02);
       return;
      }
    if(OrderSymbol() != sym)
@@ -712,7 +799,7 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
    if(type > OP_SELL)
      {
       PrintFormat("ORDER %I64d: position %I64d is not market type %d",
-                  cmd_id, position_ticket, type);
+                  cmd_id, actual_ticket, type);
       SendReport(cmd_id, "REJECTED", 0.0, 0.0, position_ticket, 0.0);
       return;
      }
@@ -721,7 +808,7 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
    if(lots <= 0.0 || lots > before + 0.000001)
      {
       PrintFormat("ORDER %I64d: close %.2f exceeds position %I64d %.2f",
-                  cmd_id, lots, position_ticket, before);
+                  cmd_id, lots, actual_ticket, before);
       SendReport(cmd_id, "REJECTED", 0.0,
                  ClosePriceFor(type, sym), position_ticket, before);
       return;
@@ -750,14 +837,35 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
       SendReport(cmd_id, "REJECTED", 0.0, 0.0, position_ticket, before);
       return;
      }
-   if(!OrderClose((int)position_ticket, lots, reqPrice, slip, clrWhite))
+   // Snapshot open market tickets before the close. A partial close on an
+   // MT4 hedging account closes the original ticket and opens a NEW ticket
+   // for the remainder; the set difference identifies it even when several
+   // 0.01 positions share the same magic/comment.
+   long before_tickets[128];
+   ArrayInitialize(before_tickets, 0);
+   int  before_count = 0;
+   for(int i = 0; i < OrdersTotal() && before_count < 128; i++)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+      if(OrderSymbol() != sym || OrderType() > OP_SELL) continue;
+      before_tickets[before_count++] = (long)OrderTicket();
+     }
+
+   if(!OrderClose((int)actual_ticket, lots, reqPrice, slip, clrWhite))
      {
       const int err = GetLastError();
-      double remain = before;
-      if(OrderSelect((int)position_ticket, SELECT_BY_TICKET, MODE_TRADES))
-         remain = OrderLots();
-      PrintFormat("ORDER %I64d CLOSE %I64d %.2f FAILED err=%d",
-                  cmd_id, position_ticket, lots, err);
+      // MT4 can keep a netted-off ticket visible in MODE_TRADES until the
+      // terminal refreshes; OrderClose then fails with ERR_INVALID_TICKET
+      // (4108). That is "ticket gone", not "broker kept the position", and
+      // the engine must not resend close for it.
+      const bool ticket_gone =
+         (err == 4108) ||
+         !OrderSelect((int)actual_ticket, SELECT_BY_TICKET, MODE_TRADES);
+      AliasClear(position_ticket);
+      double remain = ticket_gone ? -0.02 : OrderLots();
+      PrintFormat("ORDER %I64d CLOSE %I64d (broker %I64d) %.2f FAILED err=%d%s",
+                  cmd_id, position_ticket, actual_ticket, lots, err,
+                  ticket_gone ? " (ticket gone)" : "");
       SendReport(cmd_id, "REJECTED", 0.0, reqPrice,
                  position_ticket, remain);
       return;
@@ -765,28 +873,79 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
 
    double remain = 0.0;
    double fillPrice = reqPrice;
+   long remain_ticket = actual_ticket;
    const bool stillOpen =
-      OrderSelect((int)position_ticket, SELECT_BY_TICKET, MODE_TRADES);
-   if(stillOpen)
-      remain = OrderLots();
-   else if(SelectHistory(position_ticket))
+      OrderSelect((int)actual_ticket, SELECT_BY_TICKET, MODE_TRADES);
+   if(!stillOpen && SelectHistory((int)actual_ticket))
      {
       if(OrderClosePrice() > 0.0)
          fillPrice = OrderClosePrice();
      }
+
+   // Tickets that appeared during OrderClose. A hedging partial close
+   // produces exactly one remainder ticket.
+   long new_ticket = 0;
+   double new_lots = 0.0;
+   int new_count = 0;
+   for(int i = 0; i < OrdersTotal(); i++)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+      if(OrderSymbol() != sym || OrderType() > OP_SELL) continue;
+      const long t = (long)OrderTicket();
+      bool existed = false;
+      for(int j = 0; j < before_count; j++)
+         if(before_tickets[j] == t)
+           {
+            existed = true;
+            break;
+           }
+      if(existed) continue;
+      new_ticket = t;
+      new_lots = OrderLots();
+      new_count++;
+     }
+
+   if(new_count == 1 && new_lots < before - 0.000001)
+     {
+      // Partial close moved the remainder to a new broker ticket.
+      remain_ticket = new_ticket;
+      remain = new_lots;
+     }
+   else if(stillOpen)
+     {
+      remain_ticket = actual_ticket;
+      remain = OrderLots();
+     }
+   else
+      remain = 0.0;
+
    if(remain < 0.000001)
       remain = 0.0;
-   const double closed = stillOpen ? (before - remain) : before;
+   double closed = before - remain;
    if(closed <= 0.000001)
      {
-      PrintFormat("ORDER %I64d CLOSE %I64d reported no volume change",
-                  cmd_id, position_ticket);
-      SendReport(cmd_id, "REJECTED", 0.0, fillPrice,
-                 position_ticket, remain);
-      return;
+      // OrderClose() returned true but the terminal still shows the old
+      // volume. Some MT4 servers update the ticket asynchronously; trusting
+      // the immediate re-read here caused a false REJECTED, after which the
+      // engine resent close for a ticket that was already netted off.
+      closed = lots;
+      remain = before - lots;
+      if(remain < 0.000001)
+         remain = 0.0;
+      PrintFormat("ORDER %I64d CLOSE %I64d accepted; stale volume %.2f, "
+                  "reporting closed=%.2f left=%.2f",
+                  cmd_id, position_ticket, before, closed, remain);
      }
-   PrintFormat("ORDER %I64d FILLED close %.2f @ %.8f ticket=%I64d left=%.2f",
-               cmd_id, closed, fillPrice, position_ticket, remain);
+
+   if(remain > 0.000001)
+      AliasSet(position_ticket, remain_ticket);
+   else
+      AliasClear(position_ticket);
+
+   PrintFormat("ORDER %I64d FILLED close %.2f @ %.8f ticket=%I64d "
+               "broker=%I64d left=%.2f",
+               cmd_id, closed, fillPrice, position_ticket, remain_ticket,
+               remain);
    SendReport(cmd_id, "FILLED", closed, fillPrice, position_ticket, remain);
   }
 
@@ -1038,7 +1197,8 @@ void HandleOrder(const int fields)
    if(position_ticket > 0)
      {
       HandleClose(cmd_id, sym, lots, position_ticket,
-                  policy_dev > 0 ? slip : InpMaxSlippage);
+                  policy_dev > 0 ? slip : InpMaxSlippage,
+                  magic, policy_comment);
       return;
      }
    if(type_s == "MARKET")

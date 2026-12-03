@@ -2307,6 +2307,12 @@ int main() {
         CHECK(parse_ea_report(
             "REPORT|7|FILLED|0.50|1.08456|987654321|0.00", rep));
         CHECK(rep.position_qty == 0);
+        // MT4 close sentinel: -0.02 lots parses to -2 micro-lots and means
+        // the ticket no longer exists, so the engine drops it instead of
+        // retrying close for a netted-off ticket.
+        CHECK(parse_ea_report(
+            "REPORT|7|REJECTED|0|0|987654321|-0.02", rep));
+        CHECK(rep.position_qty == -2);
         CHECK(!parse_ea_report(
             "REPORT|7|FILLED|0.01|1.08456|987654321|banana", rep));
 

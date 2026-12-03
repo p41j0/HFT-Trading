@@ -416,9 +416,10 @@ separate **Strategy Trading** tab.
   sent to the engine.
 - MT4: the same form and semantics as MT5 (`profiles\mt4\`), defaults
   feeder 20004 / executor 21004. An MT4 profile selectable for START uses the
-  same EA bridge. Demo acceptance covered attach, quote, fill, `PROTECT` and
-  STOP with open tickets; partial close, pending expiry and a broker-side
-  `PROTECT` rejection remain untested.
+  same EA bridge. Demo acceptance covered attach, quote, fill, `PROTECT`, STOP
+  with open tickets and partial close (including the hedging remainder
+  ticket); pending expiry stays unverified and a broker-side `PROTECT`
+  rejection was not exercised.
 - cTrade (the cFIX quote session): Profile name, Host name, Port,
   Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
   in `cfix_username` in the engine config; the port is the plain-TCP quote
@@ -977,9 +978,9 @@ and similar ASCII are expected (the name is appended verbatim).
   FIX/hftfeed, MT5 EA, MT4 EA, UDP/DPDK, replay); every other row is `template`
   (validated routing text only), `catalogued` (no settings body or wire codec)
   or `deferred` (remote relay). The MT4 MQL4 source is shipped and has demo
-  acceptance for attach, quote, fill, PROTECT and STOP with open tickets;
-  partial-close behaviour, pending expiry and a broker-side PROTECT rejection
-  remain untested. Venue-specific FIX adapters
+  acceptance for attach, quote, fill, PROTECT, STOP with open tickets and
+  partial close; pending expiry stays unverified and a broker-side PROTECT
+  rejection was not exercised. Venue-specific FIX adapters
   (LMAX/PrimeXM/oneZero/Integral/FlexTrade/Fortex/Dukascopy/Saxo/CFH/Exante/
   Celer/CBOE/Euronext/dxFeed), crypto adapters (Binance/Bitfinex) and
   FastMatch ITCH, M4/M5 server bridges remain template/catalogued only.

@@ -90,7 +90,18 @@ is the default.
 - Close uses `OrderClose` on the ticket. Some MT4 brokers do not support
   partial close; if the broker rejects it, the engine receives `REJECTED`, not
   a fabricated fill. If it accepts, the report contains the re-read remaining
-  `OrderLots`.
+  `OrderLots`. When `OrderClose` returns true but the ticket still shows the old
+  volume (server update lag), the EA trusts the successful close and reports the
+  requested volume instead of a false `REJECTED`. A ticket that no longer exists
+  is reported `REJECTED` with `position_lots = -0.02` (parsed as -2
+  micro-lots); the engine drops it from `open_pos` instead of resending close
+  for a netted-off ticket. On a hedging account a partial close closes the
+  original ticket and opens a **new ticket** for the remainder; the EA
+  snapshots open tickets before the close and aliases the logical ticket to the
+  new remainder, so the engine's next close-by-ticket still targets the live
+  position. The alias is in-memory only: after an EA/terminal restart the
+  engine's recovery `AUDIT` adopts the broker ticket ids directly, which is the
+  normal path again.
 - Volume must be representable at the engine's 0.01-lot scale. A symbol whose
   min/step is below 0.01 gets `SPECERR`.
 - MT4 account type is broker-defined. A netting account has one ticket per
@@ -137,21 +148,45 @@ Passed:
 - A restart with the same state adopted all three tickets:
   `RECOVERY adopt ... adopt=3 unknown=0 stale=0`.
 
+Follow-up protocol test on the same demo account (raw wire, no engine):
+
+- Partial close is real: open `0.02` -> close `0.01` returned
+  `REPORT|FILLED|0.01|...|0.01`; the terminal journal logged
+  `order ... closed at price ...` and
+  `remainder of order ... was opened : <new ticket>`. Closing the remainder by
+  the **logical** ticket then succeeded (`FILLED`, `left=0.00`) thanks to the
+  executor alias; `AUDIT` reported the logical ticket for the live position.
+- Pending LIMIT with TTL `0` (GTC) returned `NEW` and `CANCEL` returned
+  `CANCELLED`. TTL 60 s and 600 s were rejected by the server (`err=3`,
+  invalid expiration); TTL 660 s (11 min) was accepted.
+- Server-side expiry of an 11-minute pending order was still not reported as
+  `REJECTED`/`CANCELLED` after the deadline; the EA's 30 s watchdog only
+  covers tickets it can no longer see, and MT4 keeps reporting the expired
+  ticket as `MODE_TRADES` until the terminal refreshes. Treat pending expiry
+  as unverified and always `CANCEL` explicitly.
+- A `CANCEL` for a pending order also failed after the EA had lost its
+  tracking slot (terminal restart between place and cancel); the EA log has no
+  `CANCEL` output and the order stayed at the broker until manual cleanup.
+
 Observed limits and residual:
 
 - The terminal was a hedging account: three separate BUY tickets were open at
   STOP. `max_open_positions` is an engine/symbol guard, not a per-ticket cap;
   do not treat it as a hard ticket limit on hedging accounts.
 - A reversal opened a BUY that netted the SELL to zero. The engine then sent
-  CLOSE for both old tickets and the EA rejected them (`err=4108`, unknown
-  ticket), so the engine paused entries on the book/broker mismatch. Partial
-  close and reversal cleanup on netting accounts remain untested.
-- Pending-order expiry and a broker-side `PROTECT` rejection were not
-  exercised.
-- The saved `MT4-B` profile still records `ICMarketsSC-Demo04` as its server,
-  while the accepted terminal was `Exness-Trial9`. The EA bridge does not read
-  the password or check the server; correct the profile metadata before using
-  TwoLeg so duplicate-account detection is meaningful.
+  CLOSE for both old tickets; the EA reported `err=4108` (unknown ticket), so
+  the engine paused entries on the book/broker mismatch. The EA now maps a
+  failed `OrderClose` with `4108` or an unselectable ticket to
+  `position_lots = -0.02`, and the engine drops that ticket with
+  `CLOSE GONE` instead of retrying. Re-tested on the demo account: a repeat
+  close of an already-closed ticket returned
+  `REPORT|REJECTED|0.00|...|-0.02` on both `MT4-A` and `MT4-B`.
+- A broker-side `PROTECT` rejection was not exercised.
+- The saved `MT4-B` profile originally recorded `ICMarketsSC-Demo04` while the
+  accepted terminal was `Exness-Trial9`; it now records `Exness-Trial9`, matching
+  `MT4-A`. The EA bridge does not read the password or check the server, so keep
+  login/server accurate in both profiles or TwoLeg duplicate-account detection
+  becomes meaningless.
 
 A separate cleanup engine started with a different working directory saw the
 three broker tickets as unknown and emergency-closed them; the account then

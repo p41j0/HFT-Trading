@@ -6469,19 +6469,50 @@ int main(int argc, char** argv) {
                             std::strcmp(rep->status, "FILLED") == 0 ||
                             std::strcmp(rep->status, "PARTIAL_FILL") == 0;
                         if (close_failed) {
-                            // Broker kept the position (async reject or
-                            // cancel): keep the ticket in the book and retry.
                             cl.erase(cit);
                             close_orders.erase(rep->client_order_id);
-                            eng->close_retry_ns = now_ns() + 1000000000LL;
-                            std::printf(
-                                "CLOSE FAIL [%s] pos=%llu %s — position kept\n",
-                                eng->name.c_str(),
-                                static_cast<unsigned long long>(
-                                    rep->position_id),
-                                rep->status);
-                            ui_audit(hft::UiAudit_Revert, eng->name,
-                                     "close rejected - position kept");
+                            if (rep->position_qty == -2) {
+                                // MT4 sentinel: the ticket no longer exists.
+                                // Drop it instead of resending close for a
+                                // position that was already netted off.
+                                if (it != op.end()) op.erase(it);
+                                journal.append_close(eng->symbol,
+                                                     rep->position_id,
+                                                     now_ns());
+                                const auto pv = ticket_venue.find(
+                                    rep->position_id);
+                                if (pv != ticket_venue.end())
+                                    protections.erase(
+                                        {pv->second, rep->position_id});
+                                protections.erase(
+                                    {eng->trade_venue,
+                                     rep->position_id});
+                                ticket_venue.erase(rep->position_id);
+                                eng->close_retry_ns = 0;
+                                std::printf(
+                                    "CLOSE GONE [%s] pos=%llu %s - ticket "
+                                    "removed from book\n",
+                                    eng->name.c_str(),
+                                    static_cast<unsigned long long>(
+                                        rep->position_id),
+                                    rep->status);
+                                ui_audit(hft::UiAudit_Revert, eng->name,
+                                         "close rejected - ticket gone");
+                            } else {
+                                // Broker kept the position (async reject or
+                                // cancel): keep the ticket and retry.
+                                eng->close_retry_ns =
+                                    now_ns() + 1000000000LL;
+                                std::printf(
+                                    "CLOSE FAIL [%s] pos=%llu %s - position "
+                                    "kept\n",
+                                    eng->name.c_str(),
+                                    static_cast<unsigned long long>(
+                                        rep->position_id),
+                                    rep->status);
+                                ui_audit(hft::UiAudit_Revert, eng->name,
+                                         "close rejected - position kept");
+                            }
                         } else if (close_fill) {
                             // Book the broker's remaining volume when the EA
                             // sent it; otherwise fall back to deal-volume
