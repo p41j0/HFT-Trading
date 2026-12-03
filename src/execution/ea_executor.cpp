@@ -371,6 +371,37 @@ bool parse_ea_symbol_spec(const std::string& line, SymbolSpec& out) {
     return true;
 }
 
+// PROTECTED|<ticket>|<sl_price>|<tp_price>
+// PROTECTFAIL|<ticket>|<err>|<sl_price>|<tp_price>
+// protect_position() only proves the frame was sent; this is the venue answer.
+bool parse_ea_protect_result(const std::string& line, ProtectResult& out) {
+    out = ProtectResult{};
+    const bool ok_line   = line.rfind("PROTECTED|", 0) == 0;
+    const bool fail_line = line.rfind("PROTECTFAIL|", 0) == 0;
+    if (!ok_line && !fail_line) return false;
+    const auto f = split_bar(line);
+    const std::size_t want = ok_line ? 4u : 5u;
+    if (f.size() != want) return false;
+    if (!all_digits(f[1]) || f[1].size() > 20) return false;
+    const std::uint64_t ticket = std::strtoull(f[1].c_str(), nullptr, 10);
+    if (ticket == 0) return false;
+    std::size_t sl_i = 2;
+    int err = 0;
+    if (fail_line) {
+        if (!all_digits(f[2]) || f[2].size() > 9) return false;
+        err = std::atoi(f[2].c_str());
+        sl_i = 3;
+    }
+    if (!decimal_text(f[sl_i], 20) || !decimal_text(f[sl_i + 1], 20))
+        return false;
+    out.ticket  = ticket;
+    out.ok      = ok_line;
+    out.error   = err;
+    out.sl_px   = parse_px(f[sl_i]);
+    out.tp_px   = parse_px(f[sl_i + 1]);
+    return true;
+}
+
 // --- venue ------------------------------------------------------------------
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
@@ -520,6 +551,13 @@ bool EaOrderVenue::protect_position(std::uint32_t venue_id,
     const std::string cmd = build_ea_protect(ticket, sl_px, tp_px);
     if (cmd.empty()) return false;
     send_line(cmd);
+    return true;
+}
+
+bool EaOrderVenue::take_protect_result(ProtectResult& out) {
+    if (protect_events_.empty()) return false;
+    out = protect_events_.front();
+    protect_events_.pop_front();
     return true;
 }
 
@@ -839,6 +877,19 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
             if (line.rfind("SPECERR|", 0) == 0) {
                 std::printf("ea spec :%u error %s\n",
                             static_cast<unsigned>(port_), line.c_str() + 8);
+                continue;
+            }
+            if (line.rfind("PROTECTED|", 0) == 0 ||
+                line.rfind("PROTECTFAIL|", 0) == 0) {
+                ProtectResult pr{};
+                if (parse_ea_protect_result(line, pr)) {
+                    pr.venue_id = venue_id_;
+                    if (protect_events_.size() >= 64) protect_events_.pop_front();
+                    protect_events_.push_back(pr);
+                } else {
+                    std::printf("ea protect :%u malformed line\n",
+                                static_cast<unsigned>(port_));
+                }
                 continue;
             }
             ExecutionReport rep;

@@ -178,7 +178,12 @@ void SendSymbolSpec(string sym)
    string modes = "";
    if((fill & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)    modes += "fok,";
    if((fill & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)    modes += "ioc,";
-   if((fill & SYMBOL_FILLING_RETURN) == SYMBOL_FILLING_RETURN) modes += "return,";
+   // MQL5 has no SYMBOL_FILLING_RETURN flag: FOK/IOC/BOC are market-execution
+   // flags, while ORDER_FILLING_RETURN is implicit for pending orders. Advertise
+   // "return" only when the symbol exposes no market fill flags at all, which is
+   // the pending-only case this EA handles with ORDER_FILLING_RETURN.
+   if((fill & (SYMBOL_FILLING_FOK | SYMBOL_FILLING_IOC)) == 0)
+      modes += "return,";
    if((fill & SYMBOL_FILLING_BOC) == SYMBOL_FILLING_BOC)    modes += "boc,";
    if(modes == "") modes = "-";
    else modes = StringSubstr(modes, 0, StringLen(modes) - 1);
@@ -296,6 +301,8 @@ void HandleProtect(ulong ticket, double sl, double tp)
    if(!PositionSelectByTicket(ticket))
      {
       PrintFormat("PROTECT %I64u: position not found", ticket);
+      SendFrame("PROTECTFAIL|" + IntegerToString(ticket) +
+                "|4108|0|0\n");
       return;
      }
    MqlTradeRequest req = {};
@@ -328,11 +335,22 @@ void HandleProtect(ulong ticket, double sl, double tp)
          req.tp = NormalizeDouble(bid - stop*pt, digs);
      }
    if(!OrderSend(req, res))
+     {
       PrintFormat("PROTECT %I64u FAILED ret=%u err=%d",
                   ticket, res.retcode, GetLastError());
+      SendFrame("PROTECTFAIL|" + IntegerToString(ticket) + "|" +
+                IntegerToString((int)res.retcode) + "|" +
+                DoubleToString(req.sl, 8) + "|" +
+                DoubleToString(req.tp, 8) + "\n");
+     }
    else
+     {
       PrintFormat("PROTECT %I64u sl=%.8f tp=%.8f ret=%u",
                   ticket, req.sl, req.tp, res.retcode);
+      SendFrame("PROTECTED|" + IntegerToString(ticket) + "|" +
+                DoubleToString(req.sl, 8) + "|" +
+                DoubleToString(req.tp, 8) + "\n");
+     }
   }
 
 void HandleCommand(string line)

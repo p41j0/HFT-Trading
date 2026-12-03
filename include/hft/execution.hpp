@@ -105,6 +105,18 @@ struct ExecutionReport {
     Lots          position_qty    = -1;
 };
 
+// S8 broker bracket outcome reported by the EA. protect_position() only proves
+// the command was written to the socket; this result is the venue's answer, so
+// a broker rejection can be logged and never mistaken for an active bracket.
+struct ProtectResult {
+    std::uint64_t ticket   = 0;
+    std::uint32_t venue_id = 0;
+    bool          ok       = false;
+    Px            sl_px    = 0;
+    Px            tp_px    = 0;
+    int           error    = 0;  // EA/broker error code when ok=false
+};
+
 // Common interface for order execution venues. Implementations:
 //   MarketFokGateway  — offline stub (immediate synthetic fills)
 //   FixOrderSession   — FIX 4.4 NewOrderSingle (35=D) / ExecutionReport (35=8)
@@ -139,6 +151,9 @@ public:
                                   Px /*sl_px*/, Px /*tp_px*/) {
         return false;
     }
+    // S8 venue answer for protect_position(). False when the venue never
+    // reports outcomes (non-EA venues); the EA bridges queue them.
+    virtual bool take_protect_result(ProtectResult& /*out*/) { return false; }
     // Cancel a still-working order id (limit/stop); false when unsupported.
     virtual bool cancel_order(std::uint64_t /*id*/) { return false; }
 };

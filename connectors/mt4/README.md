@@ -100,9 +100,15 @@ is the default.
   original ticket and opens a **new ticket** for the remainder; the EA
   snapshots open tickets before the close and aliases the logical ticket to the
   new remainder, so the engine's next close-by-ticket still targets the live
-  position. The alias is in-memory only: after an EA/terminal restart the
-  engine's recovery `AUDIT` adopts the broker ticket ids directly, which is the
-  normal path again.
+  position. The alias is in-memory only; after an EA/terminal restart `AUDIT`
+  reports the broker remainder ticket, recovery adopts that ticket, and the
+  stale logical ticket answers the `-0.02` sentinel. Both paths were verified
+  on the demo account.
+- `PROTECT` outcomes are reported: `PROTECTED|<ticket>|<sl>|<tp>` when the
+  bracket is live and `PROTECTFAIL|<ticket>|<err>|<sl>|<tp>` when the EA or
+  broker rejects it. `protect_position()` returning true only means the frame
+  was written, so the engine logs the rejection and keeps its internal TP/SL
+  authoritative instead of treating a rejected bracket as active.
 - Volume must be representable at the engine's 0.01-lot scale. A symbol whose
   min/step is below 0.01 gets `SPECERR`.
 - MT4 account type is broker-defined. A netting account has one ticket per
@@ -174,12 +180,29 @@ Follow-up protocol test on the same demo account (raw wire, no engine):
 - A `CANCEL` for a pending order also failed after the EA had lost its
   tracking slot (terminal restart between place and cancel); the EA log has no
   `CANCEL` output and the order stayed at the broker until manual cleanup.
+- `PROTECT` outcomes (2026-12-03): a far bracket returned
+  `PROTECTED|<ticket>|3616.93100000|3716.93100000`; an impossible SL above the
+  market for a BUY returned `PROTECTFAIL|<ticket>|130|...`; an unknown ticket
+  returned `PROTECTFAIL|<ticket>|4108|0|0`. On the engine side, a fake EA
+  answering `PROTECTFAIL|...|130` produced
+  `PROTECT [EURUSD/A] t=... FAILED err=130 - broker rejected; engine TP/SL
+  stays authoritative`, so a rejected bracket is never treated as live.
+- Alias after restart (2026-12-03): partial close left broker ticket
+  `1077657126` behind logical `1077657125`; after an EA restart `AUDIT`
+  reported `POS|1077657126|...`, a close of the stale logical ticket returned
+  `REJECTED ...|-0.02`, and closing `1077657126` returned
+  `FILLED|0.01|...|0.00`. Recovery therefore adopts the broker ticket. The
+  "`CANCEL` after lost tracking slot" item below is unrelated to closes.
 
 Observed limits and residual:
 
 - The terminal was a hedging account: three separate BUY tickets were open at
   STOP. `max_open_positions` is an engine/symbol guard, not a per-ticket cap;
-  do not treat it as a hard ticket limit on hedging accounts.
+  do not treat it as a hard ticket limit on hedging accounts. It counts open
+  positions per engine/symbol in the engine book, so one logical position can
+  still be several broker tickets (stacked entries, partial-close remainders)
+  and the terminal can hold more tickets than the configured number. Size the
+  risk limits against net exposure, not ticket count.
 - A reversal opened a BUY that netted the SELL to zero. The engine then sent
   CLOSE for both old tickets; the EA reported `err=4108` (unknown ticket), so
   the engine paused entries on the book/broker mismatch. The EA now maps a

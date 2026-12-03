@@ -86,8 +86,8 @@ scenario, dan libFuzzer 30 dtk.
 
 Venue eksekusi (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`, `ctrader`,
 `ea` (MetaTrader EA bridge; MT5 live path, MT4 demo-accepted untuk
-attach/quote/fill/PROTECT/STOP, partial close dan pending expiry; PROTECT
-rejection belum diuji; loopback).
+attach/quote/fill/PROTECT/STOP, partial close, pending expiry dan hasil
+PROTECT (accept/reject); loopback).
 
 Contoh config siap pakai:
 - `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
@@ -565,8 +565,8 @@ Sertifikasi live S24/S25 (2026-12-02):
   compliance ber-hash tumbuh (207 KB), dan S20 `.ticks` per venue terekam —
   rantai logon/quote/order/fill MT5 EA terverifikasi end-to-end pada akun
   demo. MT4 juga demo-accepted pada 2026-12-03 untuk
-  attach/quote/fill/PROTECT/STOP, partial close dan pending expiry
-  (Exness-Trial9, XAUUSD); PROTECT rejection belum diuji. Venue non-native
+  attach/quote/fill/PROTECT/STOP, partial close, pending expiry dan
+  PROTECT accept/reject (Exness-Trial9, XAUUSD). Venue non-native
   (FIX 4.4 lain, crypto, ITCH, cTrader OpenAPI) tetap `template`/offline dan
   belum disertifikasi.
 
@@ -672,8 +672,8 @@ Prosedur profil bernama (UI saja):
    Username (553) tetap dari `cfix_username` di config engine.
 3. Opsional: tab **MT4** -> tombol `+` untuk profil MT4 (default feeder
    `20004`, executor `21004`). Profil MT4 dapat dipilih sebagai executor A/B
-   pada START; attach/quote/fill/PROTECT/STOP, partial close dan pending
-   expiry sudah demo-accepted, sedangkan PROTECT rejection belum diuji.
+   pada START; attach/quote/fill/PROTECT/STOP, partial close, pending expiry
+   dan PROTECT accept/reject sudah demo-accepted.
 4. Tab **Strategy Trading** -> sub-tab **OneLeg** (cTrade + satu EA) atau
    **TwoLeg** (dua EA A/B). Pilih profil pada dropdown executor gabungan
    (`MT5 / <nama>` atau `MT4 / <nama>`), isi **Strategy symbol** dari daftar
@@ -738,25 +738,28 @@ Port cTrade adalah quote session plain TCP, demo cFIX `5201`.
    sebagai profil di **Connections -> MT4** (default `20004`/`21004`, boleh
    berbeda; jangan memakai port yang sama dengan MT5) dan pilih
    `MT4 / <nama>` di dropdown executor Strategy Trading. Jalur MT4
-   attach/quote/fill/PROTECT/STOP, partial close dan pending expiry sudah
-   demo-accepted; PROTECT rejection belum diuji.
+   attach/quote/fill/PROTECT/STOP, partial close, pending expiry dan
+   PROTECT accept/reject sudah demo-accepted.
 6. Jika engine memakai `EA_AUTH_TOKEN`, isi `InpAuthToken` di executor dengan
    value yang sama. Setelah connect, EA mengirim `AUTH|<token>` dan engine
    menolak dan mengabaikan report palsu sampai token benar.
 7. Untuk broker-side TP/SL (S8), compile ulang `MqlTradeExecutor.mq5` (MT5)
    atau `MqlTradeExecutor.mq4` (MT4) di MetaEditor lalu attach versi baru:
    perintah `PROTECT|ticket|sl|tp` hanya dipahami EA yang memuat handler ini.
+   EA yang memuat handler outcome menjawab `PROTECTED|ticket|sl|tp` atau
+   `PROTECTFAIL|ticket|err|sl|tp`; engine mencatat
+   `PROTECT ... FAILED err=... - broker rejected; engine TP/SL stays
+   authoritative` dan tidak menganggap bracket yang ditolak sebagai aktif.
    EA lama akan mencatat `unknown line from engine` di Experts log dan tidak
-   memasang bracket; engine tidak bisa membedakannya (TP/SL internal tetap
-   aktif), jadi cek log EA setelah entry pertama sebelum mengandalkan bracket
-   broker.
+   memasang bracket maupun menjawab outcome, jadi cek log EA setelah entry
+   pertama sebelum mengandalkan bracket broker.
 8. Satu feeder + satu executor per terminal; EA kedua pada port yang sama
    akan ditolak secara eksplisit (`SECOND EA rejected`).
 9. MT4 memakai import `ws2_32.dll` (Allow DLL imports) dan hanya menerima
    fill policy `auto`; fok/ioc/return ditolak. Jangan memakai port yang sama
-   untuk MT4 dan MT5. Attach/quote/fill/PROTECT/STOP, partial close dan
-   pending expiry sudah demo-accepted; PROTECT rejection belum diuji, jadi
-   uji di demo dulu.
+   untuk MT4 dan MT5. Attach/quote/fill/PROTECT/STOP, partial close, pending
+   expiry dan PROTECT accept/reject sudah demo-accepted; tetap uji ulang di
+   demo sebelum dipakai produksi.
 
 ---
 
@@ -792,7 +795,7 @@ Di jendela UI:
    kredensial hanya menerima **nama env**; tab ini tidak membuka socket,
    tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
    MQL4 native ada di `connectors/mt4/`; attach/quote/fill/PROTECT/STOP,
-   partial close dan pending expiry sudah demo-accepted.
+   partial close, pending expiry dan PROTECT accept/reject sudah demo-accepted.
 5. **Strategy Trading**. Sub-tab **OneLeg** (cTrade + satu EA) atau
    **TwoLeg** (EA A + EA B), profil executor, **Strategy symbol** dan
    **Venue symbol** per leg, serta path config engine.

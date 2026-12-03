@@ -2316,6 +2316,26 @@ int main() {
         CHECK(!parse_ea_report(
             "REPORT|7|FILLED|0.01|1.08456|987654321|banana", rep));
 
+        // S8 bracket outcome frames: accepted carries the levels actually
+        // applied; rejected carries the broker/EA error code.
+        ProtectResult pr{};
+        CHECK(parse_ea_protect_result(
+            "PROTECTED|123456|1.08350000|1.08600000", pr));
+        CHECK(pr.ok);
+        CHECK(pr.ticket == 123456);
+        CHECK(pr.error == 0);
+        CHECK(pr.sl_px == 108350000);
+        CHECK(pr.tp_px == 108600000);
+        CHECK(parse_ea_protect_result(
+            "PROTECTFAIL|123456|4108|1.08350000|1.08600000", pr));
+        CHECK(!pr.ok);
+        CHECK(pr.ticket == 123456);
+        CHECK(pr.error == 4108);
+        CHECK(!parse_ea_protect_result("PROTECTED|0|1.0|1.0", pr));
+        CHECK(!parse_ea_protect_result(
+            "PROTECTED|123|banana|1.0", pr));
+        CHECK(!parse_ea_protect_result("PROTECT|123|1.0|1.0", pr));
+
         // partial fill of a finer step + rejection
         ExecutionReport p{};
         CHECK(parse_ea_report("REPORT|8|PARTIAL_FILL|0.15|2350.12345678|55", p));

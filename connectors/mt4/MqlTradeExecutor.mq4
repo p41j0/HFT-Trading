@@ -607,12 +607,14 @@ void HandleProtect(const long ticket, const double sl, const double tp)
      {
       PrintFormat("PROTECT %I64d (broker %I64d): position not found",
                   ticket, actual_ticket);
+      SendFrame("PROTECTFAIL|" + IntegerToString(ticket) + "|4108|0|0\n");
       return;
      }
    const int type = OrderType();
    if(type > OP_SELL)
      {
       PrintFormat("PROTECT %I64d: not a market position", ticket);
+      SendFrame("PROTECTFAIL|" + IntegerToString(ticket) + "|4108|0|0\n");
       return;
      }
 
@@ -645,18 +647,35 @@ void HandleProtect(const long ticket, const double sl, const double tp)
       if(newTp < 0.0) newTp = 0.0;
      }
 
-   if(MathAbs(newSl - OrderStopLoss()) < point / 2.0 &&
-      MathAbs(newTp - OrderTakeProfit()) < point / 2.0)
+   const double haveSl = OrderStopLoss();
+   const double haveTp = OrderTakeProfit();
+   if(MathAbs(newSl - haveSl) < point / 2.0 &&
+      MathAbs(newTp - haveTp) < point / 2.0)
+     {
+      // Already at the requested bracket: confirm it instead of staying
+      // silent, so the engine can record the accepted level.
+      SendFrame("PROTECTED|" + IntegerToString(ticket) + "|" +
+                DoubleToString(haveSl, 8) + "|" +
+                DoubleToString(haveTp, 8) + "\n");
       return;
+     }
 
    if(!OrderModify((int)actual_ticket, OrderOpenPrice(), newSl, newTp,
                    0, clrWhite))
      {
+      const int err = GetLastError();
       PrintFormat("PROTECT %I64d (broker %I64d) FAILED err=%d",
-                  ticket, actual_ticket, GetLastError());
+                  ticket, actual_ticket, err);
+      SendFrame("PROTECTFAIL|" + IntegerToString(ticket) + "|" +
+                IntegerToString(err) + "|" +
+                DoubleToString(newSl, 8) + "|" +
+                DoubleToString(newTp, 8) + "\n");
       return;
      }
    PrintFormat("PROTECT %I64d sl=%.8f tp=%.8f", ticket, newSl, newTp);
+   SendFrame("PROTECTED|" + IntegerToString(ticket) + "|" +
+             DoubleToString(newSl, 8) + "|" +
+             DoubleToString(newTp, 8) + "\n");
   }
 
 void HandleCancel(const long cmd_id)

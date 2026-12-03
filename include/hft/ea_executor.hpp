@@ -59,6 +59,13 @@ bool ea_auth_matches(const std::string& expected, const std::string& line);
 //        |<stops_points>|<freeze_points>|<fok,ioc,return,boc|->
 bool parse_ea_symbol_spec(const std::string& line, SymbolSpec& out);
 
+// S8 bracket outcome reply:
+//   PROTECTED|<ticket>|<sl_price>|<tp_price>
+//   PROTECTFAIL|<ticket>|<err>|<sl_price>|<tp_price>
+// protect_position() returning true only means the frame was written; these
+// lines carry the venue's answer.
+bool parse_ea_protect_result(const std::string& line, ProtectResult& out);
+
 // IOrderVenue over a listener that accepts one MQL5 EA client.
 class EaOrderVenue final : public IOrderVenue {
 public:
@@ -88,6 +95,9 @@ public:
     bool cancel_order(std::uint64_t id) override;
     bool protect_position(std::uint32_t venue_id, std::uint64_t ticket,
                           Px sl_px, Px tp_px) override;
+    // S8 outcome of the last protect_position() calls, in arrival order. The
+    // engine logs a rejection and keeps the internal exit authoritative.
+    bool take_protect_result(ProtectResult& out) override;
 
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }
@@ -140,6 +150,7 @@ private:
     std::map<std::string, SymbolSpec>      broker_specs_;
     std::map<std::string, bool>             want_spec_;
     std::deque<SymbolSpec>                  spec_events_;
+    std::deque<ProtectResult>               protect_events_;
     std::map<std::string, std::string>      canonical_to_wire_;
     std::map<std::string, std::string>      wire_to_canonical_;
     std::uint32_t   venue_id_ = 0;

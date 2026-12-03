@@ -491,6 +491,12 @@ class MultiVenueExecutor final : public IOrderVenue {public:
             ->protect_position(venue_id, ticket, sl_px, tp_px);
     }
 
+    bool take_protect_result(ProtectResult& out) override {
+        for (IOrderVenue* m : members_)
+            if (m->take_protect_result(out)) return true;
+        return false;
+    }
+
     // Recovery: one logical symbol can sit on several EAs (TwoLeg
     // broker A + B). Broadcast the request but return a single snapshot only
     // after every auditing member answered; otherwise the first reply would
@@ -6036,6 +6042,36 @@ int main(int argc, char** argv) {
                     recon_next_ns    = rn + interval_ns;
                     venue->request_audit(recon_symbol.c_str());
                 }
+            }
+        }
+
+        // S8 bracket outcomes: protect_position() only proves the frame was
+        // written. A broker rejection is logged and the internal TP/SL stays
+        // authoritative; the engine never treats a rejected bracket as live.
+        while (true) {
+            hft::ProtectResult pr{};
+            if (!venue->take_protect_result(pr)) break;
+            SymbolEngine* peng = nullptr;
+            for (const auto& e : engines)
+                if (e && e->trade_venue == pr.venue_id) { peng = e.get(); break; }
+            const std::uint64_t ticket = pr.ticket;
+            if (pr.ok) {
+                const auto pit = protections.find({pr.venue_id, ticket});
+                if (pit != protections.end()) pit->second.last_send = now_ns();
+                std::printf("PROTECT [%s] t=%llu accepted\n",
+                            peng != nullptr ? peng->name.c_str() : "?",
+                            static_cast<unsigned long long>(ticket));
+                ui_audit(hft::UiAudit_System, peng != nullptr ? peng->name : "",
+                         "bracket accepted by broker");
+            } else {
+                protections.erase({pr.venue_id, ticket});
+                std::printf(
+                    "PROTECT [%s] t=%llu FAILED err=%d - broker rejected; "
+                    "engine TP/SL stays authoritative\n",
+                    peng != nullptr ? peng->name.c_str() : "?",
+                    static_cast<unsigned long long>(ticket), pr.error);
+                ui_audit(hft::UiAudit_System, peng != nullptr ? peng->name : "",
+                         "bracket rejected - internal exits only");
             }
         }
 
