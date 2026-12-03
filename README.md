@@ -109,9 +109,9 @@ stays deferred until market opens with the real accounts.
 
 The native MT4 feeder/executor sources are in `connectors/mt4/`. Both compile
 clean under MetaEditor 4 (Allow DLL imports); attach/quote/fill/PROTECT/STOP
-and partial close were demo-accepted on Exness-Trial9. Pending-order expiry
-is not reported by the MT4 bridge, and a broker-side PROTECT rejection was
-not exercised.
+and partial close were demo-accepted on Exness-Trial9, including a pending
+order expiring at the broker. A broker-side PROTECT rejection was not
+exercised.
 
 Engine-first CLI remains supported. `--config` is resolved against the current
 directory; an explicitly supplied missing file is fatal (exit `2`):
@@ -237,7 +237,7 @@ Execution venues (`"order_venue"`): `stub`, `fix` (FIX 4.4), `cfixapi`,
 `ctrader`, `ea` (MetaTrader EA bridge, MT5 or MT4, multi-venue in twoleg mode;
 loopback only, optional `EA_AUTH_TOKEN`; MT4 attach/quote/fill/PROTECT/STOP was
 accepted on an Exness-Trial9 demo terminal, including partial close with the
-hedging remainder ticket; MT4 pending expiry stays unverified and a
+hedging remainder ticket and a pending order expiring at the broker; a
 broker-side PROTECT rejection was not exercised).
 
 ## Configuration highlights
