@@ -162,11 +162,13 @@ Follow-up protocol test on the same demo account (raw wire, no engine):
   invalid expiration); TTL 660 s (11 min) was accepted.
 - Server-side expiry is visible in the terminal journal
   (`pending order #... expired`) but MT4 keeps the ticket listed in
-  `MODE_TRADES`, so a plain `recv`-driven poll never sees a state change. The
+  `MODE_TRADES`, so a plain `recv`-driven poll never saw a state change. The
   executor now also checks `OrderExpiration()` on every tracked pending order,
-  deletes the expired ticket and reports `CANCELLED` (retry throttled to 1 s).
-  The order that expires while the session stays connected is the remaining
-  check; if the terminal removes it before that check, the 30 s watchdog still
+  deletes the expired ticket and reports `CANCELLED` (delete retry throttled
+  to 1 s). Verified on the demo account: a pending order placed before a
+  terminal restart expired at 13:49:58 and the live session received
+  `REPORT|<id>|CANCELLED`, which the engine maps to a dead order. If the
+  terminal removes the ticket before the sweep sees it, the 30 s watchdog still
   reports `REJECTED`.
 - A `CANCEL` for a pending order also failed after the EA had lost its
   tracking slot (terminal restart between place and cancel); the EA log has no
