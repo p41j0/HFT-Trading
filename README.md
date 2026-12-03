@@ -274,6 +274,11 @@ PROTECT acceptance and broker rejection).
   clears the local book and pauses new entries for `emergency_resume_sec`
   (default `60`). Requests are skipped while any order, close or pair is in
   flight; stale snapshots are discarded. Disabled in account fan-out mode.
+  A broker ticket the book does not know (manual trade, another instance,
+  leftover from a restart) is reported as `EMERGENCY unknown ticket` and
+  closed too, so a stray position cannot sit next to managed ones. Verified
+  against the real engine with a loopback EA: `unknown ticket` -> close sent
+  -> `entries paused` -> book reset.
 - Session Control (S7, all order venues): per symbol,
   `session_initial_balance_pt` and `session_max_drawdown_pct` (both default
   `0`; the gate needs both `> 0`) define a synthetic session balance in
@@ -307,12 +312,15 @@ PROTECT acceptance and broker rejection).
   `toxic_pct` = fast losers / all closes) and Feed Speed Compare (paired
   provider updates on the host receive clock, window
   `trace_feed_window_ms`).
-- Broker-side Real TP/SL (S8, MT5 EA bridge, off by default):
-  `broker_tp_sl_enabled` sends an absolute `PROTECT` bracket for every filled
-  single-leg ticket (`tp_points`/`sl_points` plus `broker_tp_pad_points`/
-  `broker_sl_pad_points`). `breakeven_points` moves the SL to the fill,
-  `trailing_points` trails it at `trailing_step_points`, and updates are
-  throttled by `protect_throttle_ms`. TwoLeg pairs are deliberately excluded:
+- Broker-side Real TP/SL (S8, MT5/MT4 EA bridge, off by default):
+  `broker_tp_sl_enabled` (accepts `1` or `true`) sends an absolute `PROTECT`
+  bracket for every filled single-leg ticket (`tp_points`/`sl_points` plus
+  `broker_tp_pad_points`/`broker_sl_pad_points`). `breakeven_points` moves the
+  SL to the fill, `trailing_points` trails it at `trailing_step_points`, and
+  updates are throttled by `protect_throttle_ms`. The engine records the level
+  the terminal actually installed (`PROTECTED` answer), because brokers clamp
+  SL/TP to their stops level; an identical request is not repeated, so a clamp
+  cannot turn into an `OrderModify` loop. TwoLeg pairs are deliberately excluded:
   their combined exit closes both legs as one unit, so a per-leg bracket could
   leave the sibling naked. The engine TP/SL remains the fast path; the broker
   level is the disaster bracket.

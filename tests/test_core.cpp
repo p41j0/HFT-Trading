@@ -22,6 +22,7 @@
 #include "hft/fix_log.hpp"
 #include "hft/market_data.hpp"
 #include "hft/position.hpp"
+#include "hft/protect.hpp"
 #include "hft/recovery.hpp"
 #include "hft/strategy_instance.hpp"
 #include "hft/ui_schedule.hpp"
@@ -1567,6 +1568,63 @@ int main() {
         CHECK(cfg.orderfix_tls == "TLS12");
         CHECK(cfg.fix_log_enabled);
         CHECK(cfg.fix_log_dir == "state/testfixlog");
+
+        // 22b. Boolean flags must accept JSON true/false as well as 1/0.
+        // Kestrel: these were parsed with get_int(), so "true" silently fell
+        // back to the default and switched Real TP/SL, guards and tracing off.
+        {
+            const char* path = "cfg_bool_test.json";
+            std::FILE* bf = std::fopen(path, "w");
+            CHECK(bf != nullptr);
+            if (bf) {
+                std::fputs("{\"symbols\":\"EURUSD\",\"point\":0.00001,"
+                           "\"order_venue\":\"ea\",\"ea_port\":21999,"
+                           "\"broker_tp_sl_enabled\":true,"
+                           "\"smart_close_enabled\":true,"
+                           "\"smart_close_adjust_tpsl\":false,"
+                           "\"exec_guard_enabled\":true,"
+                           "\"slip_guard_enabled\":true,"
+                           "\"exec_probe_enabled\":true,"
+                           "\"sor_enabled\":true,"
+                           "\"trace_enabled\":true,"
+                           "\"trace_dir\":\"state/booltrace\","
+                           "\"trace_quotes_csv\":true,"
+                           "\"cfix_discover\":true,"
+                           "\"persist_ticks\":true}", bf);
+                std::fclose(bf);
+            }
+            const AppConfig bc = load_app_config(path);
+            CHECK(bc.broker_tp_sl_enabled);
+            CHECK(bc.smart_close_enabled);
+            CHECK(!bc.smart_close_adjust_tpsl); // explicit false wins
+            CHECK(bc.exec_guard_enabled);
+            CHECK(bc.slip_guard_enabled);
+            CHECK(bc.exec_probe_enabled);
+            CHECK(bc.sor_enabled);
+            CHECK(bc.trace_enabled);
+            CHECK(bc.trace_quotes_csv);
+            CHECK(bc.cfix_discover);
+            CHECK(bc.persist_ticks);
+            std::remove(path);
+
+            // 1/0 must keep working unchanged.
+            const char* path2 = "cfg_bool_int_test.json";
+            std::FILE* bf2 = std::fopen(path2, "w");
+            CHECK(bf2 != nullptr);
+            if (bf2) {
+                std::fputs("{\"symbols\":\"EURUSD\",\"point\":0.00001,"
+                           "\"order_venue\":\"ea\",\"ea_port\":21999,"
+                           "\"broker_tp_sl_enabled\":1,"
+                           "\"smart_close_enabled\":1,"
+                           "\"smart_close_adjust_tpsl\":0}", bf2);
+                std::fclose(bf2);
+            }
+            const AppConfig ic = load_app_config(path2);
+            CHECK(ic.broker_tp_sl_enabled);
+            CHECK(ic.smart_close_enabled);
+            CHECK(!ic.smart_close_adjust_tpsl);
+            std::remove(path2);
+        }
 
         // S4: gap-engine settings load/validate per symbol and inherit global.
         GapEngineConfig global_gap{};
@@ -3483,6 +3541,93 @@ int main() {
             CHECK(!probe.ready());
             CHECK(probe.failures() == 1);
         }
+    }
+
+    // 59c. S8 bracket helpers: breakeven/trailing only tighten, respect the
+    // step, and treat a broker-clamped level as truth.
+    {
+        const Px entry = 10000000000;   // 100.00000000
+        const Px off1  = 100000000;     // 1.00 in Px units
+        const Px off2  = 200000000;     // 2.00
+
+        // BUY breakeven arms only after the profit threshold.
+        CHECK(protect_breakeven_sl(ProtectSide::Buy, entry,
+                                   entry + off1 / 2, 0, off1) == 0);
+        CHECK(protect_breakeven_sl(ProtectSide::Buy, entry,
+                                   entry + off1, 0, off1) == entry);
+        // Already better than entry -> keep the tighter stop.
+        CHECK(protect_breakeven_sl(ProtectSide::Buy, entry,
+                                   entry + off2, entry + off2 / 2,
+                                   off1) == entry + off2 / 2);
+
+        // SELL breakeven mirrors it.
+        CHECK(protect_breakeven_sl(ProtectSide::Sell, entry,
+                                   entry - off1, 0, off1) == entry);
+        CHECK(protect_breakeven_sl(ProtectSide::Sell, entry,
+                                   entry - off2, entry - off2 / 2,
+                                   off1) == entry - off2 / 2);
+
+        // BUY trailing sits one offset behind the best price.
+        CHECK(protect_trailing_sl(ProtectSide::Buy, entry, entry + off2,
+                                  0, off1) == entry + off1);
+        CHECK(protect_trailing_sl(ProtectSide::Buy, entry, entry + off2,
+                                  entry + off1, off1) == entry + off1);
+        // SELL trailing sits one offset above the best price.
+        CHECK(protect_trailing_sl(ProtectSide::Sell, entry, entry - off2,
+                                  0, off1) == entry - off1);
+        CHECK(protect_trailing_sl(ProtectSide::Sell, entry, entry - off2,
+                                  entry - off1, off1) == entry - off1);
+
+        // Improvement rules: direction + minimum step.
+        CHECK(protect_sl_improves(ProtectSide::Buy, 0, entry, off1));
+        CHECK(protect_sl_improves(ProtectSide::Buy, entry, entry + off1,
+                                  0));
+        CHECK(!protect_sl_improves(ProtectSide::Buy, entry, entry - off1,
+                                   0));
+        CHECK(!protect_sl_improves(ProtectSide::Buy, entry,
+                                   entry + off1 / 2, off1));
+        CHECK(protect_sl_improves(ProtectSide::Buy, entry, entry + off1,
+                                  off1));
+        CHECK(protect_sl_improves(ProtectSide::Sell, entry, entry - off1,
+                                  0));
+        CHECK(!protect_sl_improves(ProtectSide::Sell, entry,
+                                    entry + off1, 0));
+        CHECK(!protect_sl_improves(ProtectSide::Sell, entry,
+                                    entry - off1 / 2, off1));
+        CHECK(!protect_sl_improves(ProtectSide::Buy, entry, 0, 0));
+
+        // Anti-spam: improving the level is not enough. A terminal clamps to
+        // its stops level, so re-requesting the same new_sl would loop once
+        // per throttle window. Compare against the last REQUESTED level.
+        CHECK(protect_needs_request(ProtectSide::Buy, entry, 0, entry + off1,
+                                    off1));
+        // Same request as last time -> suppressed even though it still
+        // improves the (clamped) live level.
+        CHECK(!protect_needs_request(ProtectSide::Buy, entry, entry + off1,
+                                     entry + off1, off1));
+        // Market moved far enough to produce a different request -> allowed.
+        CHECK(protect_needs_request(ProtectSide::Buy, entry, entry + off1,
+                                    entry + off2, off1));
+        // No longer an improvement over the live level -> suppressed.
+        CHECK(!protect_needs_request(ProtectSide::Buy, entry + off2,
+                                     entry + off1, entry + off1, off1));
+        // SELL side mirrors it.
+        CHECK(protect_needs_request(ProtectSide::Sell, entry, 0,
+                                    entry - off1, off1));
+        CHECK(!protect_needs_request(ProtectSide::Sell, entry,
+                                     entry - off1, entry - off1, off1));
+        CHECK(protect_needs_request(ProtectSide::Sell, entry, entry - off1,
+                                    entry - off2, off1));
+
+        // A clamped broker answer replaces the requested level and is
+        // reported as a change; a zero side keeps the previous value.
+        ProtectLevels lv{};
+        lv.sl_px = entry;
+        lv.tp_px = entry + off2;
+        CHECK(!lv.apply_broker(entry, entry + off2));
+        CHECK(lv.apply_broker(entry - off1, 0));
+        CHECK(lv.sl_px == entry - off1);
+        CHECK(lv.tp_px == entry + off2);   // untouched when broker sent 0
     }
 
     // 60. S7 emergency reconciler: only a complete AUDIT snapshot is broker

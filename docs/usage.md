@@ -322,12 +322,16 @@ yang dianggap sebanding. Ringkasan di-refresh tiap 30 detik dan saat engine
 berhenti; semua file trace ada di luar repo bila `trace_dir` diarahkan ke
 `%LOCALAPPDATA%`.
 
-Broker-side Real TP/SL (S8, MT5 EA, default off): `broker_tp_sl_enabled: 1`
-memasang bracket SL/TP absolut pada setiap tiket **single-leg** yang terisi,
-memakai `tp_points`/`sl_points` + `broker_tp_pad_points`/`broker_sl_pad_points`.
-`breakeven_points` memindahkan SL ke harga fill, `trailing_points` mengikuti
-harga terbaik dengan jarak itu, dan `trailing_step_points` adalah perbaikan
-minimum agar tidak spam. Update dibatasi `protect_throttle_ms` (default `250`).
+Broker-side Real TP/SL (S8, MT5/MT4 EA, default off): `broker_tp_sl_enabled: 1`
+(atau `true`) memasang bracket SL/TP absolut pada setiap tiket **single-leg**
+yang terisi, memakai `tp_points`/`sl_points` + `broker_tp_pad_points`/
+`broker_sl_pad_points`. `breakeven_points` memindahkan SL ke harga fill,
+`trailing_points` mengikuti harga terbaik dengan jarak itu, dan
+`trailing_step_points` adalah perbaikan minimum agar tidak spam. Update dibatasi
+`protect_throttle_ms` (default `250`). Level yang dicatat engine adalah level
+yang **benar-benar dipasang** terminal (jawaban `PROTECTED`), bukan yang diminta:
+broker meng-clamp SL/TP ke `stops_level`-nya. Request dengan level yang sama
+tidak dikirim ulang, jadi clamp tidak menyebabkan banjir `OrderModify`.
 Entry TwoLeg sengaja tidak diberi bracket per-leg: exit gabungan menutup kedua
 kaki sebagai satu unit, jadi SL/TP salah satu kaki bisa meninggalkan kaki lain
 telanjang. TP/SL internal engine tetap menjadi jalur cepat; bracket broker

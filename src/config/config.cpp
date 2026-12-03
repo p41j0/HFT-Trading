@@ -189,7 +189,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.signal_mode       = get_int(s, "signal_mode", cfg.signal_mode);
     cfg.commission_points = get_num(s, "commission_points", cfg.commission_points);
     cfg.exec_guard_enabled =
-        get_int(s, "exec_guard_enabled", cfg.exec_guard_enabled ? 1 : 0) != 0;
+        get_bool(s, "exec_guard_enabled", cfg.exec_guard_enabled);
     cfg.exec_guard_threshold_ms =
         get_int(s, "exec_guard_threshold_ms", cfg.exec_guard_threshold_ms);
     cfg.exec_guard_max_total =
@@ -197,7 +197,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.exec_guard_max_consecutive =
         get_int(s, "exec_guard_max_consecutive", cfg.exec_guard_max_consecutive);
     cfg.slip_guard_enabled =
-        get_int(s, "slip_guard_enabled", cfg.slip_guard_enabled ? 1 : 0) != 0;
+        get_bool(s, "slip_guard_enabled", cfg.slip_guard_enabled);
     cfg.slip_guard_points = get_num(s, "slip_guard_points", cfg.slip_guard_points);
     cfg.slip_guard_max_total =
         get_int(s, "slip_guard_max_total", cfg.slip_guard_max_total);
@@ -208,7 +208,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.session_max_drawdown_pct = get_num(
         s, "session_max_drawdown_pct", cfg.session_max_drawdown_pct);
     cfg.exec_probe_enabled =
-        get_int(s, "exec_probe_enabled", cfg.exec_probe_enabled ? 1 : 0) != 0;
+        get_bool(s, "exec_probe_enabled", cfg.exec_probe_enabled);
     cfg.exec_probe_port = get_u16(
         s, "exec_probe_port", cfg.exec_probe_port);
     cfg.exec_probe_symbol = get_str(
@@ -235,7 +235,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.max_drawdown_pct = get_num(s, "max_drawdown_pct", cfg.max_drawdown_pct);
     cfg.max_vol_points   = get_num(s, "max_vol_points", cfg.max_vol_points);
     cfg.max_notional     = get_num(s, "max_notional", cfg.max_notional);
-    cfg.sor_enabled = get_int(s, "sor_enabled", cfg.sor_enabled ? 1 : 0) != 0;
+    cfg.sor_enabled = get_bool(s, "sor_enabled", cfg.sor_enabled);
     cfg.sor_venues = get_str(s, "sor_venues", cfg.sor_venues);
     cfg.sor_split_tolerance_points = get_num(s, "sor_split_tolerance_points",
                                              cfg.sor_split_tolerance_points);
@@ -343,14 +343,14 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.emergency_resume_sec =
         get_num(s, "emergency_resume_sec", cfg.emergency_resume_sec);
     cfg.smart_close_enabled =
-        get_int(s, "smart_close_enabled", 0) != 0;
+        get_bool(s, "smart_close_enabled", false);
     cfg.smart_close_slippage_pct =
         get_num(s, "smart_close_slippage_pct", cfg.smart_close_slippage_pct);
     cfg.smart_close_adjust_tpsl =
-        get_int(s, "smart_close_adjust_tpsl", 1) != 0;
+        get_bool(s, "smart_close_adjust_tpsl", true);
     // S8 broker-side protective bracket.
     cfg.broker_tp_sl_enabled =
-        get_int(s, "broker_tp_sl_enabled", 0) != 0;
+        get_bool(s, "broker_tp_sl_enabled", false);
     cfg.broker_tp_pad_points =
         get_num(s, "broker_tp_pad_points", cfg.broker_tp_pad_points);
     cfg.broker_sl_pad_points =
@@ -379,9 +379,9 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_num(s, "volume_step_lots", get_num(s, "lot_step", 0.01));
     cfg.ntrades = get_int(s, "ntrades", 1);
     cfg.trace_enabled =
-        get_int(s, "trace_enabled", 0) != 0;
+        get_bool(s, "trace_enabled", false);
     cfg.trace_quotes_csv =
-        get_int(s, "trace_quotes_csv", 0) != 0;
+        get_bool(s, "trace_quotes_csv", false);
     cfg.trace_dir = get_str(s, "trace_dir", cfg.trace_dir);
     cfg.trace_feed_window_ms =
         get_num(s, "trace_feed_window_ms", cfg.trace_feed_window_ms);
@@ -402,7 +402,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.heartbeat_path  = get_str(s, "heartbeat_path", cfg.heartbeat_path);
     cfg.metrics_port       = static_cast<std::uint16_t>(get_int(
         s, "metrics_port", static_cast<int>(cfg.metrics_port)));
-    cfg.persist_ticks      = get_str(s, "persist_ticks", "false") == "true";
+    cfg.persist_ticks      = get_bool(s, "persist_ticks", false);
     cfg.ticks_dir          = get_str(s, "ticks_dir", cfg.ticks_dir);
     cfg.order_venue        = get_str(s, "order_venue", cfg.order_venue);
     cfg.orderfix_host      = get_str(s, "orderfix_host", cfg.orderfix_host);
@@ -420,7 +420,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.close_after_sec   = get_int(s, "close_after_sec", cfg.close_after_sec);
     cfg.startup_cooldown_sec = get_int(s, "startup_cooldown_sec",
                                        cfg.startup_cooldown_sec);
-    cfg.cfix_discover = get_int(s, "cfix_discover", 0) != 0;
+    cfg.cfix_discover = get_bool(s, "cfix_discover", false);
     cfg.cfix_chunk    = get_int(s, "cfix_chunk", 100);
     cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
     return cfg;

@@ -39,6 +39,7 @@
 #include "hft/hold_policy.hpp"
 #include "hft/execution_policy.hpp"
 #include "hft/position.hpp"
+#include "hft/protect.hpp"
 #include "hft/risk.hpp"
 #include "hft/session_control.hpp"
 #include "hft/smart_close.hpp"
@@ -217,6 +218,7 @@ struct ProtectState {
     Px            sl_px     = 0;
     Px            tp_px     = 0;
     Px            best_px   = 0;
+    Px            last_req_sl = 0;  // last SL we asked for (broker may clamp)
     Nanos         last_send = 0;
 };
 
@@ -6057,7 +6059,28 @@ int main(int argc, char** argv) {
             const std::uint64_t ticket = pr.ticket;
             if (pr.ok) {
                 const auto pit = protections.find({pr.venue_id, ticket});
-                if (pit != protections.end()) pit->second.last_send = now_ns();
+                if (pit != protections.end()) {
+                    ProtectState& ps = pit->second;
+                    ps.last_send = now_ns();
+                    // The terminal clamps SL/TP to its stops level, so the
+                    // level actually live can differ from the one requested.
+                    // Record broker truth; otherwise a later breakeven or
+                    // trailing decision compares against a level that was
+                    // never placed and re-sends the same rejected bracket.
+                    const bool moved =
+                        (pr.sl_px > 0 && pr.sl_px != ps.sl_px) ||
+                        (pr.tp_px > 0 && pr.tp_px != ps.tp_px);
+                    if (pr.sl_px > 0) ps.sl_px = pr.sl_px;
+                    if (pr.tp_px > 0) ps.tp_px = pr.tp_px;
+                    if (moved)
+                        std::printf(
+                            "PROTECT [%s] t=%llu broker levels sl=%s tp=%s "
+                            "(requested level clamped)\n",
+                            peng != nullptr ? peng->name.c_str() : "?",
+                            static_cast<unsigned long long>(ticket),
+                            px_to_string(ps.sl_px).c_str(),
+                            px_to_string(ps.tp_px).c_str());
+                }
                 std::printf("PROTECT [%s] t=%llu accepted\n",
                             peng != nullptr ? peng->name.c_str() : "?",
                             static_cast<unsigned long long>(ticket));
@@ -7534,47 +7557,29 @@ int main(int argc, char** argv) {
                         } else if (ps.best_px == 0 || px < ps.best_px) {
                             ps.best_px = px;
                         }
-                        Px new_sl = ps.sl_px;
-                        if (ps.side == Side::Buy && be_off > 0 &&
-                            ps.best_px - ps.entry_px >= be_off) {
-                            if (ps.entry_px > new_sl)
-                                new_sl = ps.entry_px;
-                        }
-                        if (ps.side == Side::Sell && be_off > 0 &&
-                            ps.entry_px - ps.best_px >= be_off) {
-                            if (new_sl == 0 || ps.entry_px < new_sl)
-                                new_sl = ps.entry_px;
-                        }
-                        if (tr_off > 0) {
-                            if (ps.side == Side::Buy &&
-                                ps.best_px - ps.entry_px >= tr_off) {
-                                const Px trail = ps.best_px - tr_off;
-                                if (trail > new_sl) new_sl = trail;
-                            } else if (ps.side == Side::Sell &&
-                                       ps.entry_px - ps.best_px >= tr_off) {
-                                const Px trail = ps.best_px + tr_off;
-                                if (new_sl == 0 || trail < new_sl)
-                                    new_sl = trail;
-                            }
-                        }
-                        const bool better = ps.side == Side::Buy
-                            ? (new_sl > ps.sl_px &&
-                               (step_off == 0 ||
-                                new_sl >= ps.sl_px + step_off))
-                            : (new_sl > 0 &&
-                               (ps.sl_px == 0
-                                    ? true
-                                    : (new_sl < ps.sl_px &&
-                                       (step_off == 0 ||
-                                        new_sl + step_off <= ps.sl_px))));
-                        if (!better) continue;
+                        const hft::ProtectSide pside =
+                            ps.side == Side::Buy ? hft::ProtectSide::Buy
+                                                 : hft::ProtectSide::Sell;
+                        Px new_sl = hft::protect_breakeven_sl(
+                            pside, ps.entry_px, ps.best_px, ps.sl_px, be_off);
+                        new_sl = hft::protect_trailing_sl(
+                            pside, ps.entry_px, ps.best_px, new_sl, tr_off);
+                        if (!hft::protect_needs_request(
+                                pside, ps.sl_px, ps.last_req_sl, new_sl,
+                                step_off))
+                            continue;
                         if (venue->protect_position(eng->trade_venue,
                                                     ps.ticket, new_sl,
                                                     ps.tp_px)) {
-                            ps.sl_px = new_sl;
-                            ps.last_send = pnow;
+                            // Do NOT adopt new_sl as the live level here: the
+                            // terminal may clamp it. Remember it as the last
+                            // REQUESTED level so the same request is not
+                            // repeated, and let the PROTECTED answer update
+                            // ps.sl_px with broker truth.
+                            ps.last_send   = pnow;
+                            ps.last_req_sl = new_sl;
                             std::printf(
-                                "PROTECT [%s] t=%llu trail sl=%s\n",
+                                "PROTECT [%s] t=%llu trail request sl=%s\n",
                                 eng->name.c_str(),
                                 static_cast<unsigned long long>(ps.ticket),
                                 px_to_string(new_sl).c_str());
