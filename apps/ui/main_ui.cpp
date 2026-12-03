@@ -6009,27 +6009,48 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::PopStyleColor();
 
         // ---- Navigation bar --------------------------------------------
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
-        ImGui::BeginChild("nav", ImVec2(0, 38.0f * g_font_scale),
-                          ImGuiChildFlags_Borders);
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
                               "Strategy Trading", "Orders / Audit",
                               "Backtester", "Workspace", "Options"};
-
+        // Labels scale with the font (17px * scale). At 125/150% eight equal
+        // columns no longer fit the 1480px window, so the bar wraps onto a
+        // second row instead of clipping "Strategy Trading" / "Workspace".
         const float tab_gap = ImGui::GetStyle().ItemSpacing.x;
-        const float tab_avail = ImGui::GetContentRegionAvail().x - 4.0f;
-        float tab_w = (tab_avail - tab_gap * 7.0f) / 8.0f;
-        if (tab_w < 70.0f) tab_w = 70.0f;
+        const float tab_avail =
+            ImGui::GetContentRegionAvail().x - 4.0f;
+        const float tab_pad =
+            ImGui::GetStyle().FramePadding.x * 2.0f + 14.0f;
+        float tab_min = 0.0f;
+        for (const char* t : tabs) {
+            const float w = ImGui::CalcTextSize(t).x + tab_pad;
+            if (w > tab_min) tab_min = w;
+        }
+        if (tab_min < 70.0f) tab_min = 70.0f;
+        int tab_cols = static_cast<int>(
+            (tab_avail + tab_gap) / (tab_min + tab_gap));
+        if (tab_cols < 1) tab_cols = 1;
+        if (tab_cols > 8) tab_cols = 8;
+        const int tab_rows = (8 + tab_cols - 1) / tab_cols;
+        const float tab_row_h = 28.0f * g_font_scale;
+        const float tab_h = 6.0f * g_font_scale +
+                            tab_rows * tab_row_h +
+                            (tab_rows - 1) * tab_gap +
+                            8.0f * g_font_scale;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
+        ImGui::BeginChild("nav", ImVec2(0, tab_h),
+                          ImGuiChildFlags_Borders);
+        const float tab_w = (tab_avail - tab_gap * (tab_cols - 1)) /
+                            static_cast<float>(tab_cols);
         for (int i = 0; i < 8; ++i) {
-            if (i) ImGui::SameLine();
-            ImGui::SetCursorPosY(6.0f * g_font_scale);
+            if (i % tab_cols) ImGui::SameLine();
+            ImGui::SetCursorPosY(6.0f * g_font_scale +
+                                 (i / tab_cols) * (tab_row_h + tab_gap));
             const bool sel = current_tab == i;
             ImGui::PushStyleColor(ImGuiCol_Button,
                                   sel ? kColMuted : kColSecondary);
             ImGui::PushStyleColor(ImGuiCol_Text,
                                   sel ? kColForeground : kColMutedFg);
-            if (ImGui::Button(tabs[i], ImVec2(tab_w,
-                                             28.0f * g_font_scale)))
+            if (ImGui::Button(tabs[i], ImVec2(tab_w, tab_row_h)))
                 current_tab = i;
             ImGui::PopStyleColor(2);
         }

@@ -902,7 +902,11 @@ void input_port_field(const char* label, const char* id,
                       std::uint16_t& port) {
     field_label(label);
     int value = static_cast<int>(port);
-    ImGui::SetNextItemWidth(130.0f);
+    // Five digits plus the InputInt +/- buttons; a fixed 130 px clipped
+    // "20005" to "2000:" once the font grew at 150%.
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.6f +
+                            ImGui::GetStyle().FramePadding.x * 2.0f +
+                            40.0f);
     if (ImGui::InputInt(id, &value)) {
         value = value < 1 ? 1 : (value > 65535 ? 65535 : value);
         port = static_cast<std::uint16_t>(value);
@@ -1513,7 +1517,9 @@ void draw_catalogue_tab(bool observer) {
 void conn_port_field(const char* label, const char* id, std::uint16_t& port) {
     ImGui::TextDisabled("%s", label);
     int value = static_cast<int>(port);
-    ImGui::SetNextItemWidth(140.0f);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.6f +
+                            ImGui::GetStyle().FramePadding.x * 2.0f +
+                            40.0f);
     if (ImGui::InputInt(id, &value)) {
         value = value < 0 ? 0 : (value > 65535 ? 65535 : value);
         port = static_cast<std::uint16_t>(value);

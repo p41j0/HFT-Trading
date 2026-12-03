@@ -845,6 +845,16 @@ and similar ASCII are expected (the name is appended verbatim).
   detached Chart/Orders and their positions must survive a clean restart.
   F5 and Ctrl+Shift+F must be no-ops while `META OFF`/`armed no`; the palette
   must still show no trading command.
+- UI-P2 offline re-check (2026-12-03, 1480x900, `META OFF`): all eight nav
+  labels, F1 Help (checklist shows `[WAIT]`/`[READY]`, Glossary and Hotkeys
+  tabs) and Ctrl+K (navigation-only list plus the explicit "Trading controls
+  are not in this palette" line) render correctly; Esc closes the palette and
+  F1 closes Help. At 150% font the bar wraps to two rows and the port fields
+  show all five digits; the previous fixed widths clipped "Strategy Trading"
+  and "20005", so the bar now sizes columns from the label text and wraps,
+  and port inputs size from `GetFontSize()`. Font/HC/compact survive a
+  restart (`font_scale=150`, `high_contrast=1`, `compact_density=1` persisted)
+  and the defaults restore cleanly.
 - UI-P2 live trace views (checked 2026-12-01 on the XAUUSDs safe run): after
   `READ summary_feed.csv` the SESSION SUMMARY table shows its header and the
   FastFeed/QuoDemo row in full (the earlier `ScrollY`-without-height table

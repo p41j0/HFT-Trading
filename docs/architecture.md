@@ -13,7 +13,7 @@ the process model, data flow, protocols and the recovery/security design.
 └──────────┬─────────────────┘        └──────────────────────────────┘
            │ TCP (loopback)
    ┌───────┴────────┬───────────────────┬──────────────────┐
-   │ MT5 EA bridge  │ cFIX FIX 4.4      │ hftfeed (trial)  │
+   │ MT5/MT4 EA     │ cFIX FIX 4.4      │ hftfeed (trial)  │
    │ :21003 / :21004│ quotes/trade      │ fast feed        │
    │ MqlPriceFeeder │ (TLS/plain)       │ postponed        │
    │ MqlTradeExecutor│                  │                  │
@@ -26,7 +26,8 @@ the process model, data flow, protocols and the recovery/security design.
   (`hft_ui_bridge_v2`). It may start before the engine: readers retry every
   500 ms and attach when the mapping appears. It never blocks the engine and a
   UI crash has zero trading impact.
-- MT5 terminals host the MQL5 EAs; the engine listens on loopback ports only.
+- MT5/MT4 terminals host the EAs (`connectors/mt5/`, `connectors/mt4/`);
+  the engine listens on loopback ports only.
 - Metrics HTTP server runs in its own thread (loopback bind).
 
 ## 2. Data flow
@@ -77,23 +78,43 @@ uses priority tiers with round-robin fairness.
 
 `IOrderVenue`: `stub` (offline), `FixOrderSession` (FIX 4.4 35=D/35=8),
 `CTraderSpotSession` (OpenAPI protobuf/TLS), `FixOrderSession` cFIX flavour,
-`EaOrderVenue` (MT5 EA bridge, one per broker/account), plus
-`MultiVenueExecutor` dispatching by `venue_id` and draining reports.
+`EaOrderVenue` (MetaTrader EA bridge: MT5 `connectors/mt5/` or MT4
+`connectors/mt4/`, one per broker/account), plus `MultiVenueExecutor`
+dispatching by `venue_id` and draining reports.
 
 EA wire (line protocol over loopback TCP):
 
 ```
 engine→EA:  ORDER|<id>|<BUY|SELL>|<SYMBOL>|<lots>|<close_position_ticket>
-EA→engine:  REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED>|<lots>|<price>|<ticket>
+            ORDER|<id>|...|POLICY|<magic>|<comment|->|<fill>|<dev>|<ttl_ms>
+                  [|<type>|<price>]                  (S11, only when configured)
+EA→engine:  REPORT|<id>|<FILLED|PARTIAL_FILL|REJECTED|NEW|CANCELLED>
+                   |<lots>|<price>|<ticket>[|<position_lots>]
 engine→EA:  AUDIT|<symbol>            (watchdog/recovery probe)
 EA→engine:  POS|<ticket>|<0|1>|<lots>|<price>|<symbol>   (one per position)
             AUDITEND|<symbol>|<count>|<net>
+engine→EA:  SPEC|<symbol>             (S12 broker contract spec)
+EA→engine:  SPEC|<symbol>|<digits>|<point>|<min>|<max>|<step>|<stops>|<freeze>|<modes>
+engine→EA:  CANCEL|<id>               (resting order cancel)
+engine→EA:  PROTECT|<ticket>|<sl_price>|<tp_price>       (S8 broker bracket)
+EA→engine:  PROTECTED|<ticket>|<sl>|<tp>
+            PROTECTFAIL|<ticket>|<err>|<sl>|<tp>
 EA→engine:  AUTH|<token>              (first line when InpAuthToken set)
 ```
 
 Close semantics: any command with `position_ticket>0` closes that exact
 position (the EA derives the direction from the position) — mandatory on
 hedging accounts where an opposite order would open a new position.
+
+Venue answers that only the terminal knows are reported back, never inferred:
+`REPORT|<id>|...|<position_lots>` carries the broker's remaining volume
+(`-0.02` = ticket gone, `0.00` = flat), `SPEC` carries broker digits/point/
+stops/fill modes, and `PROTECTED`/`PROTECTFAIL` carry the real bracket
+outcome — `protect_position()` returning true only means the frame was
+written. On MT4 a hedging partial close moves the remainder to a new broker
+ticket; the EA aliases the engine's logical ticket to it and `AUDIT` maps it
+back, while a terminal restart simply lets recovery adopt broker tickets.
+
 
 ## 5. Risk & safety gates
 
@@ -168,8 +189,9 @@ One fixed shared-memory allocation, three zones:
 - Metrics binds `127.0.0.1`; optional `Authorization: Bearer` token.
 - TLS (vendored mbedTLS) for cTrader OpenAPI; cFIX quote
   proven on plain 5201 (SSL 5211 supported by config); hftfeed plain TCP
-  per provider (trial postponed). EA bridge is plaintext but loopback-only + AUTH token; MQL5
-  sockets expose no TLS API, so TLS there requires an external terminator.
+  per provider (trial postponed). The EA bridge is plaintext but loopback-only
+  plus `EA_AUTH_TOKEN`; neither MQL5 nor MQL4 sockets expose a TLS API, so TLS
+  there would need an external terminator.
 - Tick archive at rest: optional TFWE v2 (AES-256-CTR + HMAC-SHA256), key
   wrapped with DPAPI (`state/ticks.key`), tamper-evident per record.
 
