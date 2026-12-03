@@ -153,7 +153,7 @@ bool known_extension(std::string_view leaf) {
     const std::string ext = lower_copy(leaf.substr(dot));
     return ext == ".dat" || ext == ".ini" || ext == ".txt" ||
            ext == ".lst" || ext == ".list" || ext == ".csv" ||
-           ext == ".cfg";
+           ext == ".cfg" || ext == ".srv";
 }
 
 bool parse_uint(std::string_view text, unsigned long& out) {
@@ -319,7 +319,7 @@ void add_entry(ServerScan& out, std::string server, std::string host,
     entry.server = std::move(server);
     entry.host = std::move(host);
     entry.port = port;
-    entry.kind = ConnectionKind::Mt5;
+    entry.kind = out.kind;
     entry.trade_discovery = trade;
     entry.note = std::string(note);
     out.servers.push_back(std::move(entry));
@@ -360,6 +360,10 @@ struct IniSection {
     std::vector<std::string> hosts;
     std::string port_text;
     bool trade = false;
+    // MT4 writes Trade0=/Trade1= per entry, so the hint can differ inside one
+    // section. Index-aligned with labels; `trade` stays the section default.
+    std::vector<bool> trade_by_index;
+    std::vector<std::size_t> trade_index;
 };
 
 void split_csv(std::string_view text, std::vector<std::string>& out) {
@@ -380,7 +384,8 @@ bool generic_section_name(std::string_view name) {
     const std::string key = lower_copy(name);
     static const char* kWords[] = {
         "server", "servers", "general", "common", "config", "configuration",
-        "options", "settings", "mt5", "terminal", "connections", "profile"};
+        "options", "settings", "mt5", "mt4", "terminal", "connections",
+        "profile"};
     for (const char* word : kWords) {
         if (key == word) return true;
     }
@@ -408,6 +413,11 @@ void flush_ini_section(ServerScan& out, IniSection& section,
     std::vector<std::string> labels = std::move(section.labels);
     std::vector<std::string> hosts = std::move(section.hosts);
     const bool trade = section.trade;
+    // Move the per-index hints before the section is reset, or they are lost.
+    const std::vector<std::size_t> trade_index =
+        std::move(section.trade_index);
+    const std::vector<bool> trade_by_index =
+        std::move(section.trade_by_index);
     const std::string section_name = section.name;
     std::uint16_t base_port = 0;
     unsigned long port_number = 0;
@@ -426,7 +436,20 @@ void flush_ini_section(ServerScan& out, IniSection& section,
     }
     if (labels.empty()) return;
 
-    const std::string note = trade ? "ini; trade-discovery flag" : "ini";
+    // Per-index MT4 hints override the section default for that entry only.
+    // Tri-state: -1 = no per-entry key, so the section default still applies.
+    constexpr std::size_t kMaxPerIndex = 512;
+    int per_index[kMaxPerIndex];
+    for (std::size_t i = 0; i < kMaxPerIndex; ++i) per_index[i] = -1;
+    for (std::size_t k = 0;
+         k < trade_index.size() && k < trade_by_index.size(); ++k) {
+        const std::size_t idx = trade_index[k];
+        if (idx < kMaxPerIndex) per_index[idx] = trade_by_index[k] ? 1 : 0;
+    }
+    const auto trade_for = [&](std::size_t i) {
+        if (i < kMaxPerIndex && per_index[i] >= 0) return per_index[i] != 0;
+        return trade;
+    };
 
     for (std::size_t i = 0; i < labels.size(); ++i) {
         std::string host;
@@ -436,14 +459,18 @@ void flush_ini_section(ServerScan& out, IniSection& section,
         } else if (i < hosts.size()) {
             split_host_port(hosts[i], base_port, host, port);
         }
-        add_value(out, labels[i], host, port, trade, source, note);
+        const bool t = trade_for(i);
+        const std::string note = "ini; trade-discovery flag";
+        add_value(out, labels[i], host, port, t, source, note);
     }
 
     for (std::size_t i = labels.size(); i < hosts.size(); ++i) {
         std::string host;
         std::uint16_t port = base_port;
         split_host_port(hosts[i], base_port, host, port);
-        add_value(out, host, "", port, trade, source, note);
+        const bool t = trade_for(i);
+        const std::string note = "ini; trade-discovery flag";
+        add_value(out, host, "", port, t, source, note);
     }
 }
 
@@ -476,8 +503,28 @@ bool parse_ini_text(std::string_view text, std::string_view source,
         if (line.empty()) continue;
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        const std::string key =
+        std::string key =
             lower_copy(trim_copy(std::string_view(line).substr(0, eq)));
+        // MT4's servers.ini names its entries Server0=, Server1=, Address0=...
+        // The digit suffix is the entry index, so it is captured (not just
+        // dropped) to bind Trade0/Trade1 to the matching label.
+        std::size_t key_index = 0;
+        bool has_index = false;
+        {
+            std::size_t digits = key.size();
+            while (digits > 0 && key[digits - 1] >= '0' &&
+                   key[digits - 1] <= '9')
+                --digits;
+            if (digits > 0 && digits < key.size()) {
+                has_index = true;
+                const std::string suffix = key.substr(digits);
+                if (suffix.size() <= 4)
+                    key_index =
+                        static_cast<std::size_t>(std::strtoul(
+                            suffix.c_str(), nullptr, 10));
+                key.resize(digits);
+            }
+        }
         const std::string value = unquote(
             std::string_view(line).substr(eq + 1));
         if (value.empty()) continue;
@@ -495,7 +542,14 @@ bool parse_ini_text(std::string_view text, std::string_view source,
         } else if (key == "trade" || key == "trade_allowed" ||
                    key == "trade_discovery" || key == "trade_enabled") {
             bool flag = false;
-            if (parse_bool_word(value, flag) && flag) section.trade = true;
+            if (parse_bool_word(value, flag)) {
+                if (has_index) {
+                    section.trade_index.push_back(key_index);
+                    section.trade_by_index.push_back(flag);
+                } else if (flag) {
+                    section.trade = true;
+                }
+            }
         }
     }
     flush_ini_section(out, section, source);
@@ -627,6 +681,7 @@ const char* connection_kind_name(ConnectionKind kind) noexcept {
         case ConnectionKind::Mt5: return "mt5";
         case ConnectionKind::CTrade: return "ctrade";
         case ConnectionKind::Fix44: return "fix44";
+        case ConnectionKind::Mt4: return "mt4";
     }
     return "mt5";
 }
@@ -645,6 +700,10 @@ bool parse_connection_kind(std::string_view text, ConnectionKind& out) noexcept 
     if (key == "fix44" || key == "fix-4.4" || key == "fix4.4" ||
         key == "fix") {
         out = ConnectionKind::Fix44;
+        return true;
+    }
+    if (key == "mt4" || key == "mt-4" || key == "metatrader4") {
+        out = ConnectionKind::Mt4;
         return true;
     }
     return false;
@@ -706,6 +765,7 @@ bool catalogue_upsert(std::vector<DiscoveredServer>& entries,
         case ConnectionKind::Mt5:
         case ConnectionKind::CTrade:
         case ConnectionKind::Fix44:
+        case ConnectionKind::Mt4:
             break;
         default:
             set_error(error, "entry kind is unknown");
@@ -780,6 +840,9 @@ std::vector<const DiscoveredServer*> catalogue_view(
             case ConnectionKind::Fix44:
                 if (!filter.fix44) continue;
                 break;
+            case ConnectionKind::Mt4:
+                if (!filter.mt4) continue;
+                break;
             default:
                 continue;
         }
@@ -824,11 +887,49 @@ std::vector<const DiscoveredServer*> catalogue_view(
     return out;
 }
 
-bool scan_mt5_server_text(std::string_view text,
-                          std::string_view source_leaf,
-                          ServerScan& out, std::string* error) {
+// MT4 writes servers.ini as an encoded blob (first bytes are not '[' or a
+// comment), so ASCII/UTF-16 token scraping produces random short strings that
+// look like labels. For MT4 accept a file only when it actually parses as text
+// INI with at least one section header; otherwise fail closed and say so.
+bool mt4_text_looks_like_ini(std::string_view text) {
+    std::size_t at = 0;
+    bool saw_section = false;
+    while (at < text.size()) {
+        const std::size_t nl = text.find('\n', at);
+        const std::size_t end = nl == std::string_view::npos ? text.size() : nl;
+        std::string line = trim_copy(text.substr(at, end - at));
+        at = nl == std::string_view::npos ? text.size() + 1 : nl + 1;
+        if (line.empty()) continue;
+        const unsigned char first = static_cast<unsigned char>(line.front());
+        if (first < 0x20 || first > 0x7e) return false;  // control/high byte
+        if (line.front() == '#' || line.front() == ';') continue;
+        if (line.front() == '[') {
+            if (line.find(']') == std::string::npos) return false;
+            saw_section = true;
+            continue;
+        }
+        if (line.find('=') == std::string::npos) return false;
+    }
+    return saw_section;
+}
+
+bool scan_server_text(std::string_view text,
+                      std::string_view source_leaf, ConnectionKind kind,
+                      ServerScan& out, std::string* error) {
     out = ServerScan{};
+    out.kind = kind;
     if (error != nullptr) error->clear();
+    if (kind == ConnectionKind::Mt4) {
+        std::string stripped(text);
+        stripped.erase(std::remove(stripped.begin(), stripped.end(), '\0'),
+                       stripped.end());
+        if (!mt4_text_looks_like_ini(stripped)) {
+            set_error(error,
+                      "MT4 server file is not readable INI text (the terminal "
+                      "stores it encoded); export the server list instead");
+            return false;
+        }
+    }
     if (text.empty()) {
         set_error(error, "server list is empty");
         return false;
@@ -854,9 +955,10 @@ bool scan_mt5_server_text(std::string_view text,
     return true;
 }
 
-bool scan_mt5_server_file(const std::string& path, ServerScan& out,
-                          std::string* error) {
+bool scan_server_file(const std::string& path, ConnectionKind kind,
+                      ServerScan& out, std::string* error) {
     out = ServerScan{};
+    out.kind = kind;
     if (error != nullptr) error->clear();
     if (path.empty()) {
         set_error(error, "server file path is empty");
@@ -903,10 +1005,35 @@ bool scan_mt5_server_file(const std::string& path, ServerScan& out,
         set_error(error, "cannot read server file: " + leaf);
         return false;
     }
+    if (kind == ConnectionKind::Mt4) {
+        // A real MT4 servers.ini is an encoded blob; token scraping would turn
+        // it into junk labels. Fail closed unless the bytes are real INI text.
+        std::string probe(bytes);
+        probe.erase(std::remove(probe.begin(), probe.end(), '\0'),
+                    probe.end());
+        if (!mt4_text_looks_like_ini(probe)) {
+            set_error(error,
+                      "MT4 server file is not readable INI text (the terminal "
+                      "stores it encoded); export the server list instead");
+            return false;
+        }
+    }
     scan_text_impl(bytes, leaf, out);
     for (auto& entry : out.servers) entry.source = leaf;
     out.bytes_read = static_cast<std::size_t>(size);
     return true;
+}
+
+bool scan_mt5_server_file(const std::string& path, ServerScan& out,
+                          std::string* error) {
+    return scan_server_file(path, ConnectionKind::Mt5, out, error);
+}
+
+bool scan_mt5_server_text(std::string_view text,
+                          std::string_view source_leaf,
+                          ServerScan& out, std::string* error) {
+    return scan_server_text(text, source_leaf, ConnectionKind::Mt5, out,
+                            error);
 }
 
 namespace {
@@ -1356,6 +1483,33 @@ TradeReadiness check_mt5_trade_readiness(const Mt5Profile& profile) {
     return out;
 }
 
+TradeReadiness check_mt4_trade_readiness(const Mt4Profile& profile) {
+    TradeReadiness out;
+    std::string name_error;
+    if (!profile_name_valid(profile.name, &name_error))
+        out.blockers.push_back("profile name: " + name_error);
+    if (trim_copy(profile.login).empty())
+        out.blockers.push_back("login reference is not set");
+    if (trim_copy(profile.server).empty())
+        out.blockers.push_back("server reference is not set");
+    if (profile.feeder_port == 0)
+        out.blockers.push_back("feeder port is not set");
+    if (profile.executor_port == 0)
+        out.blockers.push_back("executor port is not set");
+    if (profile.feeder_port != 0 &&
+        profile.feeder_port == profile.executor_port) {
+        out.blockers.push_back("feeder and executor ports are the same");
+    }
+    out.deferred.push_back("live MT4 terminal attach and EA CONNECTED");
+    out.deferred.push_back("Allow DLL imports enabled in the terminal");
+    if (profile.password.empty()) {
+        out.deferred.push_back(
+            "terminal login password is entered in MT4, not here");
+    }
+    out.ready = out.blockers.empty();
+    return out;
+}
+
 TradeReadiness check_ctrade_trade_readiness(const CTradeProfile& profile) {
     TradeReadiness out;
     std::string name_error;
@@ -1435,6 +1589,40 @@ bool prefill_mt5_from_server(Mt5Profile& out, const DiscoveredServer& server,
         std::string name_error;
         if (!profile_name_valid(target, &name_error)) {
             set_error(error, "MT5 server cannot be a profile name: " +
+                                name_error);
+            return false;
+        }
+        out.name = target;
+    }
+    out.server = target;
+    return true;
+}
+
+bool prefill_mt4_from_server(Mt4Profile& out, const DiscoveredServer& server,
+                             std::string* error) {
+    if (error != nullptr) error->clear();
+    if (server.kind != ConnectionKind::Mt4) {
+        set_error(error, "selected entry is not an MT4 server");
+        return false;
+    }
+    std::string target = trim_copy(server.server);
+    if (target.empty()) target = trim_copy(server.host);
+    if (target.empty()) {
+        set_error(error, "MT4 entry has no server reference");
+        return false;
+    }
+    if (!ascii_only(target) || target.size() > 128) {
+        set_error(error, "MT4 server reference is not printable ASCII");
+        return false;
+    }
+    if (!server.host.empty() && !valid_network_host(server.host)) {
+        set_error(error, "MT4 entry host is invalid");
+        return false;
+    }
+    if (out.name.empty()) {
+        std::string name_error;
+        if (!profile_name_valid(target, &name_error)) {
+            set_error(error, "MT4 server cannot be a profile name: " +
                                 name_error);
             return false;
         }

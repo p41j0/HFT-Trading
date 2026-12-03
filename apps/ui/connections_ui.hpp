@@ -5,6 +5,7 @@
 
 #include "hft/ui_bridge.hpp"
 #include "hft/ui_meta.hpp"
+#include "hft/ui_symbols.hpp"
 
 #include <cstdint>
 #include <string>
@@ -62,9 +63,13 @@ void draw_connections_tab(const UiSnapshot& snapshot,
 
 // Draws the standalone Strategy Trading tab: OneLeg/TwoLeg submenus, strategy
 // symbol + per-leg wire symbol, START and STOP TRADING.
+// `symbols` is the additive live Market Watch snapshot per executor venue. A
+// missing/stale blob is not an error: the panel then offers the config symbol
+// list and says the terminal list is unavailable rather than inventing names.
 void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
-                       bool live, bool meta_fresh, bool has_meta,
-                       bool observer, bool can_control,
+                       const hft::UiSymbolsBlob& symbols,
+                       bool symbols_fresh, bool live, bool meta_fresh,
+                       bool has_meta, bool observer, bool can_control,
                        hft::UiControls* controls, std::uint64_t ui_now,
                        ConnectionsPrefs& prefs);
 

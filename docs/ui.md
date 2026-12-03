@@ -425,13 +425,19 @@ separate **Strategy Trading** tab.
   in `cfix_username` in the engine config; the port is the plain-TCP quote
   port (demo cFIX 5201).
 - **Catalogue (S1)** is a credential-free inventory of endpoints discovered
-  from an MT5 `servers.dat` / INI export or entered by hand. **Analyze** reads
-  one bounded source (8 MiB) and the leaf-name gate refuses account/login/
-  password/secret/token/credential stores. The INI path understands sections
-  plus `server`/`servers` (CSV), `host`, `port` and `trade`/`trade_discovery`;
+  from an MT5 `servers.dat` / INI export, an MT4 `servers.ini` / `.srv`
+  export, or entered by hand. The scan form lives inside the MT5 and MT4
+  sub-tabs so a row lands in the matching kind's list directly
+  (`ConnectionKind::Mt4` added; the Catalogue tab keeps filters/readiness
+  only). **Analyze** reads one bounded source (8 MiB) and the leaf-name gate
+  refuses account/login/password/secret/token/credential stores. The INI path
+  understands sections plus `server`/`servers` (CSV), `host`, `port`, the
+  MT4 `Server<i>=/Address<i>=/Trade<i>=` triple and `trade`/`trade_discovery`;
   the binary path extracts host-shaped ASCII and UTF-16LE runs and server
-  labels. It is a discovery helper, not an MT5 protocol parser: a source with
-  no recognizable strings yields 0 rows.
+  labels. It is a discovery helper, not an MT5/MT4 protocol parser: a source
+  with no recognizable strings yields 0 rows. The MT4 terminal stores its own
+  `servers.ini` encoded (non-INI binary), so the parser fails closed and asks
+  for an exported text file.
   - Rows show a route/readiness state, kind, server label, `host:port`, source,
     explicit Trades Discovery hint, session latency and a bounded note.
     **Check** validates a matching saved profile offline (ports, host, comp
@@ -518,20 +524,31 @@ never has to carry a trading mode.
   two EA executors, broker A and broker B; cTrade is not used. The executor
   dropdown lists both stores as `MT5 / <name>` and `MT4 / <name>`; TwoLeg
   rejects two identical `(store, name)` pairs.
-- **Strategy symbol**: dropdown over the selected config's `symbols` list plus
-  a free-text field (hint `XAUUSD`). Empty means the first configured symbol.
-  The selection is fail-closed at START: a symbol outside the config blocks the
-  launch with the configured alternatives in the message. On a cFIX config
-  the same index selects the numeric `cfix_symbol` id, shown read-only as
-  `cFIX id <n>` on the cTrade row.
-- **Venue symbol** per leg: the name the broker terminal/chart actually quotes.
-  Empty means the canonical strategy symbol. It must be 1..11 chars of
-  `[A-Za-z0-9._#-]` (the `char[12]` wire field), otherwise START is blocked.
+- **Config symbol**: read-only line above the leg table, showing the selected
+  config's `symbols` entry (the first when unset). It selects the pair's
+  economy (`engines`, venues, contract size) and is config-owned. The venue
+  spelling is the per-leg field below, not this line.
+- **Symbol per leg**, in the column immediately right of the account profile.
+  It is the name the broker terminal/chart actually quotes, and the dropdown
+  lists only the terminal's own Market Watch answer (`TERMINAL (n)`, e.g.
+  `XAUUSDs`, `AUDUSD.ecn`, `EURUSD.p`). The config `symbols` list is never
+  offered as a venue suggestion: brokers spell the same instrument
+  differently, so a canonical config string can point orders at the wrong
+  chart. When no engine has answered for that venue, the dropdown shows
+  `TERMINAL LIST UNAVAILABLE` and a manual field beside it is the explicit
+  fallback. The last answer is cached in
+  `%LOCALAPPDATA%\hft-platform\symbol_cache.txt` and labeled
+  `LAST SEEN (n) - engine offline` when the UI runs without the engine.
+  A chosen name must be 1..11 chars of `[A-Za-z0-9._#-]` (the `char[12]` wire
+  field) and must exist in the terminal list, otherwise START is blocked.
   The engine maps the A/B feeders `venue -> strategy` at ingest, sends the
   venue name in `AUDIT|`, `SPEC|` and the `ORDER|` symbol field, and normalizes
   AUDIT answers back to the canonical symbol. This is required by the MT4 EA,
   which rejects an ORDER whose symbol differs from its chart; the MT5 EA
   ignores the field.
+- The symbol picker stays usable while an engine is live, but only edits the
+  UI preferences used by the next START; it never changes the running engine.
+  The account-profile dropdowns stay locked while live.
 - **STRATEGY BASELINE** shows the effective per-symbol `min_gap_points`,
   `max_spread_points`, `lot`, `exit_mode`, `combined_target_points`,
   `leg_tp_points` and `leg_sl_points` loaded from the selected config and its
@@ -947,18 +964,18 @@ and similar ASCII are expected (the name is appended verbatim).
   only (process memory, not persisted). UTC remains the default; New York and
   London DST are automatic. News windows are absolute timestamps, not recurring
   events.
-- Strategy Baseline edits the selected Strategy symbol (the first config entry
-  when the field is empty) and is session-scoped (reloaded from the config at
-  the next UI start). Changing the Strategy symbol clears both Venue symbol
-  fields because a venue name belongs to the instrument. The baseline cannot
+- Strategy Baseline edits the config symbol read from the selected config (the
+  first `symbols` entry when unset) and is session-scoped (reloaded from the
+  config at the next UI start). The config symbol selects the pair's economy;
+  the per-leg symbol field is the broker's wire spelling. The baseline cannot
   change symbols, venues, ports, risk limits or passwords; the engine keeps
   those in the repo config/profile store.
 - TwoLeg rejects legs whose profiles resolve to the same broker account
   (login + case-insensitive server), even when the display names differ. A
   profile without login/server cannot prove identity, so the different-name
   check still applies to that pair.
-- For a UI-launched engine an empty Venue symbol is passed explicitly as the
-  canonical symbol; provider/global `symbol_map` is not consulted. An
+- For a UI-launched engine the per-leg symbol is passed explicitly as
+  `--wire-a` / `--wire-b`; provider/global `symbol_map` is not consulted. An
   engine-first `hft_mvp` launch keeps the old fallback (provider map, then
   global map, then canonical).
 - The Backtester runner simulates the config's strategies and writes reports

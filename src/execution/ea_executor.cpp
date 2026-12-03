@@ -402,6 +402,37 @@ bool parse_ea_protect_result(const std::string& line, ProtectResult& out) {
     return true;
 }
 
+// SYMBOL|<name>
+// SYMBOLEND|<count>
+// The terminal is the only source of truth for broker symbol suffixes. Names
+// are printed verbatim; the engine decides whether a name fits its wire field.
+bool parse_ea_symbol_line(const std::string& line, std::string& out) {
+    out.clear();
+    if (line.rfind("SYMBOL|", 0) != 0) return false;
+    // "SYMBOLEND|" also starts with "SYMBOL", guard the exact verb.
+    if (line.rfind("SYMBOLEND|", 0) == 0) return false;
+    const std::string name = line.substr(7);
+    if (name.empty() || name.size() > kEaSymbolNameMax) return false;
+    for (const char c : name) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        // Printable ASCII, but never the field separator: a name containing
+        // '|' would make every later field shift.
+        if (u < 0x21 || u > 0x7e || c == '|') return false;
+    }
+    out = name;
+    return true;
+}
+
+bool parse_ea_symbol_end(const std::string& line, std::size_t& count) {
+    count = 0;
+    if (line.rfind("SYMBOLEND|", 0) != 0) return false;
+    const std::string n = line.substr(10);
+    if (n.empty() || n.size() > 6) return false;
+    if (!all_digits(n)) return false;
+    count = static_cast<std::size_t>(std::strtoul(n.c_str(), nullptr, 10));
+    return count <= kEaSymbolListMax;
+}
+
 // --- venue ------------------------------------------------------------------
 
 EaOrderVenue::EaOrderVenue(std::uint16_t port, std::string symbol_note,
@@ -558,6 +589,23 @@ bool EaOrderVenue::take_protect_result(ProtectResult& out) {
     if (protect_events_.empty()) return false;
     out = protect_events_.front();
     protect_events_.pop_front();
+    return true;
+}
+
+void EaOrderVenue::request_symbol_list() {
+    want_symbol_list_ = true;
+    symbol_partial_ = EaSymbolList{};
+    if (client_fd_ >= 0) send_line("LIST|SYMBOLS\n");
+}
+
+bool EaOrderVenue::take_symbol_list(EaSymbolList& out) {
+    if (!have_symbol_list_) return false;
+    have_symbol_list_ = false;
+    out = std::move(symbol_list_);
+    symbol_list_ = EaSymbolList{};
+    out.venue_id = venue_id_;
+    out.venue_note = symbol_note_;
+    if (out.ts_ns == 0) out.ts_ns = now_ns();
     return true;
 }
 
@@ -731,6 +779,9 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
     if (need_flush_ && client_fd_ >= 0) {
         for (const auto& kv : want_)
             if (kv.second) send_line("AUDIT|" + kv.first + "\n");
+        // A symbol-list request made while the EA was offline is replayed here
+        // so the UI gets a live list as soon as the terminal reattaches.
+        if (want_symbol_list_) send_line("LIST|SYMBOLS\n");
         need_flush_ = false;
     }
     flush_spec_requests();
@@ -839,6 +890,45 @@ std::optional<ExecutionReport> EaOrderVenue::poll_report() {
                 TerminalTicket t{};
                 std::string sym;
                 if (parse_ea_position(line, t, sym)) partial_[sym].tickets.push_back(t);
+                continue;
+            }
+            if (line.rfind("SYMBOLEND|", 0) == 0) {
+                std::size_t count = 0;
+                if (parse_ea_symbol_end(line, count)) {
+                    // Trust the sealed count over the accumulation: a truncated
+                    // or interleaved reply must not look like a shorter list.
+                    if (symbol_partial_.symbols.size() != count)
+                        std::printf("ea symbols :%u count mismatch (got %zu, "
+                                    "EA said %zu)\n",
+                                    static_cast<unsigned>(port_),
+                                    symbol_partial_.symbols.size(), count);
+                    symbol_partial_.complete = true;
+                    symbol_partial_.venue_id = venue_id_;
+                    symbol_partial_.ts_ns    = now_ns();
+                    symbol_list_   = std::move(symbol_partial_);
+                    symbol_partial_ = EaSymbolList{};
+                    have_symbol_list_ = true;
+                    want_symbol_list_ = false;
+                    std::printf("ea symbols :%u %zu name(s) from %s\n",
+                                static_cast<unsigned>(port_),
+                                symbol_list_.symbols.size(),
+                                symbol_note_.empty() ? "terminal"
+                                                     : symbol_note_.c_str());
+                } else {
+                    std::printf("ea symbols :%u malformed SYMBOLEND\n",
+                                static_cast<unsigned>(port_));
+                }
+                continue;
+            }
+            if (line.rfind("SYMBOL|", 0) == 0) {
+                std::string name;
+                if (parse_ea_symbol_line(line, name)) {
+                    if (symbol_partial_.symbols.size() < kEaSymbolListMax)
+                        symbol_partial_.symbols.push_back(std::move(name));
+                } else {
+                    std::printf("ea symbols :%u malformed name line\n",
+                                static_cast<unsigned>(port_));
+                }
                 continue;
             }
             if (line.rfind("SPEC|", 0) == 0) {

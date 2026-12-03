@@ -101,6 +101,7 @@ add_library(hft_core
     src/ui/ui_schedule.cpp
     src/ui/ui_schedule_v2.cpp
     src/ui/ui_trades.cpp
+    src/ui/ui_symbols.cpp
     src/execution/recovery.cpp
     src/ui/connections.cpp
     src/ui/connection_profiles.cpp
@@ -198,6 +199,15 @@ if(WIN32)
              $<TARGET_FILE:hft_mvp> ${CMAKE_SOURCE_DIR}/config/chaos_replay.json
              WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     set_tests_properties(stop_acceptance PROPERTIES TIMEOUT 40)
+
+    # Acceptance: one group START/STOP addressed to leg A must move both legs
+    # of a TwoLeg pair (the OneLeg group-button contract).
+    add_executable(hft_tests_pair_start tests/test_pair_start_acceptance.cpp)
+    target_link_libraries(hft_tests_pair_start PRIVATE hft_core)
+    add_test(NAME pair_start_acceptance COMMAND hft_tests_pair_start
+             $<TARGET_FILE:hft_mvp> ${CMAKE_SOURCE_DIR}/config/twoleg_pair_test.json
+             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(pair_start_acceptance PROPERTIES TIMEOUT 60)
 endif()
 
 add_executable(hft_backtest apps/backtest/main.cpp)

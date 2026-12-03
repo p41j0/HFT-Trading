@@ -6,7 +6,8 @@ This directory holds the MetaTrader 5 counterpart of the MT4 EA bridge:
   `TcpSource` (slow feed, default port `20003`).
 - `MqlTradeExecutor.mq5` - TCP client for `EaOrderVenue` (default port
   `21003`), with `ORDER`, `POLICY`, `PROTECT`, `CANCEL`, `AUDIT`, `SPEC`,
-  `AUTH`, `REPORT`, `POS`, `AUDITEND`, `PROTECTED` and `PROTECTFAIL`.
+  `AUTH`, `REPORT`, `POS`, `AUDITEND`, `PROTECTED`, `PROTECTFAIL` and
+  `LIST|SYMBOLS`.
 
 The wire format is the one documented in
 [`include/hft/ea_executor.hpp`](../../include/hft/ea_executor.hpp) and in
@@ -51,6 +52,10 @@ loopback-only.
   stops/freeze levels and fill-mode mask (`fok`, `ioc`, `return`, `boc`, or
   `-`). The engine validates order lots and the S11 fill mode against it.
 - `CANCEL` deletes a resting order and answers `CANCELLED`.
+- `LIST|SYMBOLS` answers `SYMBOL|<name>` for every Market Watch symbol plus
+  `SYMBOLEND|<count>` (always sent, `0` = empty list; capped at 512). The
+  engine publishes this list for the Strategy Trading symbol dropdown, so
+  broker suffixes (`XAUUSDs`, `EURUSD.ecn`) are offered instead of guessed.
 - `AUDIT` answers `POS|...` per open position plus `AUDITEND|<symbol>|<count>|<net>`;
   the engine adopts those tickets after a restart.
 

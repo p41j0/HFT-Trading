@@ -49,6 +49,16 @@ public:
     bool take_protect_result(ProtectResult& out) override {
         return primary_->take_protect_result(out);
     }
+    // Follower tickets are managed manually, so the symbol list that matters is
+    // the primary's. Followers still get the request (request_symbol_list) so
+    // their EaOrderVenue validates child lots against their own terminal.
+    void request_symbol_list() override {
+        for (auto& f : followers_) f.venue->request_symbol_list();
+        primary_->request_symbol_list();
+    }
+    bool take_symbol_list(EaSymbolList& out) override {
+        return primary_->take_symbol_list(out);
+    }
     void request_audit(const char* symbol) override;
     bool take_audit(TerminalSnapshot& out) override;
     // S12: the primary owns sizing; followers still receive SPEC requests so

@@ -34,10 +34,12 @@
 // ("EA_DISCONNECTED") so PositionKeeper clears its pending state.
 #include "execution.hpp"
 
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace hft {
 
@@ -65,6 +67,14 @@ bool parse_ea_symbol_spec(const std::string& line, SymbolSpec& out);
 // protect_position() returning true only means the frame was written; these
 // lines carry the venue's answer.
 bool parse_ea_protect_result(const std::string& line, ProtectResult& out);
+
+// Market Watch symbol list (additive; old EAs ignore LIST and answer nothing):
+//   LIST|SYMBOLS          engine -> EA
+//   SYMBOL|<name>         EA -> engine, one line per visible symbol
+//   SYMBOLEND|<count>     EA -> engine, always sent (0 = empty list)
+// EaSymbolList itself lives in execution.hpp so IOrderVenue can name it.
+bool parse_ea_symbol_line(const std::string& line, std::string& out);
+bool parse_ea_symbol_end(const std::string& line, std::size_t& count);
 
 // IOrderVenue over a listener that accepts one MQL5 EA client.
 class EaOrderVenue final : public IOrderVenue {
@@ -98,6 +108,12 @@ public:
     // S8 outcome of the last protect_position() calls, in arrival order. The
     // engine logs a rejection and keeps the internal exit authoritative.
     bool take_protect_result(ProtectResult& out) override;
+
+    // Market Watch symbol list. request_symbol_list() remembers the request
+    // while disconnected and re-sends it on the next attach; the reply stays
+    // queued until the engine drains it with take_symbol_list().
+    void request_symbol_list() override;
+    bool take_symbol_list(EaSymbolList& out) override;
 
     bool ea_connected() const noexcept { return client_fd_ >= 0; }
     std::uint64_t dropped_orders() const noexcept { return dropped_; }
@@ -151,6 +167,12 @@ private:
     std::map<std::string, bool>             want_spec_;
     std::deque<SymbolSpec>                  spec_events_;
     std::deque<ProtectResult>               protect_events_;
+    // Market Watch list: one request pending flag (offline-safe) plus the
+    // partially accumulated reply until SYMBOLEND seals it.
+    bool                                    want_symbol_list_ = false;
+    bool                                    have_symbol_list_ = false;
+    EaSymbolList                            symbol_list_;
+    EaSymbolList                            symbol_partial_;
     std::map<std::string, std::string>      canonical_to_wire_;
     std::map<std::string, std::string>      wire_to_canonical_;
     std::uint32_t   venue_id_ = 0;

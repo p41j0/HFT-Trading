@@ -591,6 +591,46 @@ void SendSymbolSpec(string sym)
   }
 
 //-------------------------------------------------------------------
+// Market Watch symbol list (additive wire command):
+//   LIST|SYMBOLS        engine -> EA
+//   SYMBOL|<name>       EA -> engine, one line per visible symbol
+//   SYMBOLEND|<count>   EA -> engine, always sent (0 = empty list)
+// The engine uses this to offer the terminal's real symbol names (broker
+// suffixes included) instead of asking the operator to type them.
+//-------------------------------------------------------------------
+#define SYMBOL_LIST_CAP 512
+
+void SendSymbolList()
+  {
+   const int total = SymbolsTotal(true);   // true = Market Watch only
+   int sent = 0;
+   string frame = "";
+   for(int i = 0; i < total && sent < SYMBOL_LIST_CAP; i++)
+     {
+      const string name = SymbolName(i, true);
+      if(name == "")
+         continue;
+      // '|' and newlines would break the line protocol; a symbol containing
+      // them cannot be addressed by the engine anyway.
+      if(StringFind(name, "|", 0) >= 0 ||
+         StringFind(name, "\n", 0) >= 0 ||
+         StringFind(name, "\r", 0) >= 0)
+         continue;
+      frame += "SYMBOL|" + name + "\n";
+      sent++;
+      if(sent % 128 == 0)
+        {
+         SendFrame(frame);
+         frame = "";
+        }
+     }
+   frame += "SYMBOLEND|" + IntegerToString(sent) + "\n";
+   SendFrame(frame);
+   PrintFormat("MqlTradeExecutor: SYMBOL list sent %d/%d (cap %d)",
+               sent, total, SYMBOL_LIST_CAP);
+  }
+
+//-------------------------------------------------------------------
 // Broker-side protective bracket (engine S8)
 // PROTECT|<position_ticket>|<sl_price>|<tp_price>
 // A zero side leaves the existing level untouched. Prices closer than
@@ -1327,6 +1367,12 @@ void HandleCommand(const string line)
    if(verb == "CANCEL" && n >= 2)
      {
       HandleCancel((long)StringToInteger(g_parts[1]));
+      return;
+     }
+   if(verb == "LIST" && n >= 2)
+     {
+      if(g_parts[1] == "SYMBOLS")
+         SendSymbolList();
       return;
      }
    if(verb == "PROTECT" && n >= 4)

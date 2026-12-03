@@ -24,6 +24,7 @@
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
 #include "hft/ui_trades.hpp"
+#include "hft/ui_symbols.hpp"
 
 #include "hft/types.hpp" // Lots/Px + now_ns + lots/px formatting (hft_core)
 #include "connections_ui.hpp"
@@ -1033,6 +1034,9 @@ struct BacktestRun {
 
 WsHistory g_ws_hist[hft::kUiMetaMaxEngines];
 hft::UiTradesBlob g_trades_blob;
+// Strategy Trading: live Market Watch names per executor venue.
+hft::UiSymbolsBlob g_symbols_blob;
+bool               g_symbols_seen = false;
 bool      g_trades_seen = false;
 WsState   g_ws;
 UiOptions g_opts;
@@ -1081,6 +1085,81 @@ std::string ui_state_dir() {
 }
 
 std::string ui_prefs_path() { return ui_state_dir() + "\\ui_prefs.ini"; }
+std::string symbols_cache_path() {
+    return ui_state_dir() + "\\symbol_cache.txt";
+}
+
+// The engine is the only source of a venue's Market Watch names. Persisting
+// the last answer lets the Strategy panel still show a populated dropdown
+// when the UI runs without an engine; the picker labels it LAST SEEN and the
+// engine never reads this cache.
+// Format: USM1|<venue>|<complete>|<count>|<name>,<name>,...
+// Wire symbol names cannot contain ',' or '|', so the list needs no quoting.
+bool load_symbols_cache(hft::UiSymbolsBlob& out) {
+    std::ifstream in(symbols_cache_path());
+    if (!in) return false;
+    hft::UiSymbolsBlob blob{};
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("USM1|", 0) != 0) continue;
+        if (blob.venue_count >= hft::kUiSymbolVenues) break;
+        const auto f1 = line.find('|', 5);
+        if (f1 == std::string::npos) continue;
+        const auto f2 = line.find('|', f1 + 1);
+        if (f2 == std::string::npos) continue;
+        const auto f3 = line.find('|', f2 + 1);
+        if (f3 == std::string::npos) continue;
+        const std::string venue_text = line.substr(5, f1 - 5);
+        const std::string complete_text = line.substr(f1 + 1, f2 - f1 - 1);
+        const std::string names_text = f3 + 1 < line.size()
+                                           ? line.substr(f3 + 1)
+                                           : std::string();
+        char* end = nullptr;
+        const unsigned long venue = std::strtoul(venue_text.c_str(), &end, 10);
+        if (end == nullptr || *end != '\0' || venue == 0 || venue > 0xFFFFFFFFUL)
+            continue;
+        hft::UiSymbolVenue& row = blob.venues[blob.venue_count++];
+        row = hft::UiSymbolVenue{};
+        row.venue_id = static_cast<std::uint32_t>(venue);
+        row.complete = complete_text == "0" ? 0 : 1;
+        std::size_t start = 0;
+        while (start <= names_text.size() &&
+               row.count < static_cast<std::int32_t>(hft::kUiSymbolsPerVenue)) {
+            const std::size_t comma = names_text.find(',', start);
+            const std::string name = names_text.substr(
+                start, comma == std::string::npos ? std::string::npos
+                                                  : comma - start);
+            if (!name.empty()) {
+                std::snprintf(row.names[row.count], hft::kUiSymbolNameLen, "%s",
+                              name.c_str());
+                ++row.count;
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
+    if (blob.venue_count == 0) return false;
+    out = blob;
+    return true;
+}
+
+bool save_symbols_cache(const hft::UiSymbolsBlob& blob) {
+    std::ofstream out(symbols_cache_path(), std::ios::trunc);
+    if (!out) return false;
+    out << "USM1\n";
+    for (std::uint32_t i = 0; i < blob.venue_count && i < hft::kUiSymbolVenues;
+         ++i) {
+        const auto& row = blob.venues[i];
+        out << "USM1|" << row.venue_id << '|' << (row.complete != 0 ? 1 : 0)
+            << '|' << row.count << '|';
+        for (std::int32_t j = 0; j < row.count; ++j) {
+            if (j != 0) out << ',';
+            out << row.names[j];
+        }
+        out << '\n';
+    }
+    return static_cast<bool>(out);
+}
 std::string bt_log_path() { return ui_state_dir() + "\\backtest_last.log"; }
 std::string bt_work_dir() {
     static const std::string dir = []() {
@@ -5690,6 +5769,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     BridgeLink<hft::UiInstanceReaderV3> tab_reader(ui_bridge_ns);
     BridgeLink<hft::UiInstanceControlsV3> tab_controls(ui_bridge_ns);
     BridgeLink<hft::UiTradeReader> trade_reader(ui_bridge_ns);
+    BridgeLink<hft::UiSymbolsReader> symbols_reader(ui_bridge_ns);
+    // Offline fallback: the last Market Watch answer persisted by a previous
+    // session. A live mapping (when an engine is attached) replaces it whole.
+    if (load_symbols_cache(g_symbols_blob)) g_symbols_seen = true;
     hft::UiSnapshot snap{};
     hft::UiMetaBlob meta{};
     hft::UiMetaBlob meta_last{};
@@ -5802,6 +5885,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         tab_reader.ensure(ui_now);
         if (!observer) tab_controls.ensure(ui_now);
         trade_reader.ensure(ui_now);
+        symbols_reader.ensure(ui_now);
         can_control = ui_mutex != nullptr && !observer && ui_controls.valid();
 
         // read engine state (read-only, seqlock-safe, ~100 ms fresh)
@@ -5857,6 +5941,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             trade_reader->read_latest(trades_new)) {
             g_trades_blob = trades_new;
             g_trades_seen = true;
+        }
+
+        // Strategy Trading: live Market Watch names (additive mapping).
+        hft::UiSymbolsBlob symbols_new{};
+        if (symbols_reader.valid() &&
+            symbols_reader->read_latest(symbols_new)) {
+            static hft::Nanos last_symbol_cache_ts = 0;
+            if (symbols_new.ts_ns != last_symbol_cache_ts) {
+                last_symbol_cache_ts = symbols_new.ts_ns;
+                save_symbols_cache(symbols_new);
+            }
+            g_symbols_blob = symbols_new;
+            g_symbols_seen = true;
         }
 
         // S22: poll the isolated backtest process/log at frame cadence.
@@ -6214,6 +6311,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::TextUnformatted("Trading processors");
             ImGui::SameLine();
             ImGui::TextDisabled("- state from engine snapshot");
+            // The symbol a leg really trades is the terminal's name, not the
+            // config spelling. Show it so a suffix mismatch is visible before
+            // an order is sent rather than after a broker rejection.
+            if (g_symbols_seen && g_symbols_blob.venue_count > 0) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("|");
+                for (std::uint32_t vi = 0;
+                     vi < g_symbols_blob.venue_count; ++vi) {
+                    const auto& v = g_symbols_blob.venues[vi];
+                    if (v.active_wire[0] == '\0') continue;
+                    ImGui::SameLine();
+                    if (vi) ImGui::TextDisabled(" ");
+                    ImGui::SameLine();
+                    ImGui::Text("v%u %s", static_cast<unsigned>(v.venue_id),
+                                v.active_wire);
+                }
+            }
 
             int v2_net_syms = 0;
             for (std::size_t i = 0; i < hft::kUiSymSlots; ++i)
@@ -6464,6 +6578,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                          tgt);
             }
             ImGui::EndDisabled();
+            // A pair is one position: the button reaches every leg of the
+            // symbol, and the label says so before it is pressed.
+            if (hedge_sel) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("pair: START/STOP reaches both legs");
+            }
             ImGui::EndDisabled();
 
             ImGui::Spacing();
@@ -6968,8 +7088,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ImGui::EndChild();
         } else if (current_tab == 3) {
             ImGui::BeginChild("strat", content_sz);
+            const bool symbols_fresh =
+                g_symbols_seen && g_symbols_blob.ts_ns > 0 &&
+                ui_now >= static_cast<hft::Nanos>(g_symbols_blob.ts_ns) &&
+                ui_now - static_cast<hft::Nanos>(g_symbols_blob.ts_ns) <
+                    180000000000LL;  // engine refreshes every 30 s; tolerate
+                                     // several missed answers before labeling
             hft::ui::draw_strategy_tab(
-                s, M, live, meta_fresh, has_meta, observer, can_control,
+                s, M, g_symbols_blob, symbols_fresh, live, meta_fresh,
+                has_meta, observer, can_control,
                 can_control ? ui_controls.operator->() : nullptr,
                 ui_now, g_conn_prefs);
             if (g_conn_prefs.dirty) {

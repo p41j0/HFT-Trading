@@ -23,6 +23,7 @@
 #include "hft/market_data.hpp"
 #include "hft/position.hpp"
 #include "hft/protect.hpp"
+#include "hft/ui_symbols.hpp"
 #include "hft/recovery.hpp"
 #include "hft/strategy_instance.hpp"
 #include "hft/ui_schedule.hpp"
@@ -2393,6 +2394,44 @@ int main() {
         CHECK(!parse_ea_protect_result(
             "PROTECTED|123|banana|1.0", pr));
         CHECK(!parse_ea_protect_result("PROTECT|123|1.0|1.0", pr));
+
+        // Market Watch symbol list (LIST|SYMBOLS). A name is an identifier, so
+        // the parser refuses separators/control bytes and the sealed count is
+        // authoritative over the accumulator.
+        std::string sym_name;
+        CHECK(parse_ea_symbol_line("SYMBOL|XAUUSDecn", sym_name));
+        CHECK(sym_name == "XAUUSDecn");
+        CHECK(parse_ea_symbol_line("SYMBOL|EURUSD.p", sym_name));
+        CHECK(sym_name == "EURUSD.p");
+        CHECK(!parse_ea_symbol_line("SYMBOLEND|3", sym_name));
+        CHECK(!parse_ea_symbol_line("SYMBOL|", sym_name));
+        CHECK(!parse_ea_symbol_line("SYMBOL|BAD NAME", sym_name));
+        CHECK(!parse_ea_symbol_line("SYMBOL|A|B", sym_name));
+        CHECK(!parse_ea_symbol_line("POS|1|0|0.01|1.0|XAUUSD", sym_name));
+        std::string long_name(kEaSymbolNameMax + 2, 'A');
+        CHECK(!parse_ea_symbol_line("SYMBOL|" + long_name, sym_name));
+
+        std::size_t sym_count = 0;
+        CHECK(parse_ea_symbol_end("SYMBOLEND|0", sym_count));
+        CHECK(sym_count == 0);
+        CHECK(parse_ea_symbol_end("SYMBOLEND|47", sym_count));
+        CHECK(sym_count == 47);
+        CHECK(!parse_ea_symbol_end("SYMBOLEND|", sym_count));
+        CHECK(!parse_ea_symbol_end("SYMBOLEND|abc", sym_count));
+        CHECK(!parse_ea_symbol_end("SYMBOLEND|999999", sym_count));
+        CHECK(!parse_ea_symbol_end("SYMBOL|XAUUSD", sym_count));
+
+        // A venue answer is only trusted when the list was sealed; an old EA
+        // that never replies must not make a name look present.
+        UiSymbolVenue v{};
+        std::snprintf(v.names[0], kUiSymbolNameLen, "%s", "XAUUSDecn");
+        v.count = 1;
+        CHECK(!ui_symbol_venue_has(v, "XAUUSDecn")); // complete=0
+        v.complete = 1;
+        CHECK(ui_symbol_venue_has(v, "XAUUSDecn"));
+        CHECK(!ui_symbol_venue_has(v, "xauusdecn")); // case-sensitive
+        CHECK(!ui_symbol_venue_has(v, "XAUUSD"));
+
 
         // partial fill of a finer step + rejection
         ExecutionReport p{};

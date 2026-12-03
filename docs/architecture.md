@@ -99,8 +99,18 @@ engine→EA:  CANCEL|<id>               (resting order cancel)
 engine→EA:  PROTECT|<ticket>|<sl_price>|<tp_price>       (S8 broker bracket)
 EA→engine:  PROTECTED|<ticket>|<sl>|<tp>
             PROTECTFAIL|<ticket>|<err>|<sl>|<tp>
+engine→EA:  LIST|SYMBOLS             (Market Watch names for the UI picker)
+EA→engine:  SYMBOL|<name>             (one per visible symbol, <= 11 chars)
+            SYMBOLEND|<count>
 EA→engine:  AUTH|<token>              (first line when InpAuthToken set)
 ```
+
+`LIST|SYMBOLS` is additive: an EA built before it ignores the verb, and the
+engine then publishes no list for that venue (`complete=0`). The engine exposes
+the per-venue rows through the additive `hft_ui_symbols_v1` mapping (magic
+`USM1`), so the Strategy Trading panel offers the terminal's real names
+(`XAUUSDs`, `EURUSD.ecn`, `EURUSD.p`) instead of a guessed suffix. The config
+`symbols` list stays as the fallback.
 
 Close semantics: any command with `position_ticket>0` closes that exact
 position (the EA derives the direction from the position) — mandatory on
@@ -162,7 +172,22 @@ One fixed shared-memory allocation, three zones:
 3. **Command ring** — UI→engine (`StrategyStart/Stop`, `FlattenAll`,
    `PauseEntries/ResumeEntries`, `EngineShutdown`); the engine drains one
    command per loop and breaks before the next trading step on a shutdown
-   request; a UI restart rewind is detected and re-synced.
+   request; a UI restart rewind is detected and re-synced. A `StrategyStart`
+   or `StrategyStop` addressed to one leg of a pair (`twoleg`, hidden or
+   multi-leg tabs sharing the same symbol) is applied to every leg: one
+   Processor button starts/stops the whole hedge, like the OneLeg button.
+   The v3 per-tab Start/Stop shares that scope; Pause/Resume stay per-tab.
+
+Additive mappings sit next to v2 without changing it:
+
+- `hft_ui_bridge_v3` — per-instance rows (state, symbol, venue, P&L) plus a
+  fixed command ring for tab-level Start/Stop/Pause/Resume/Save/Load/Clone/
+  Flatten; an old UI ignores it and a new UI degrades to v2.
+- `hft_ui_trades_v1` — confirmed-close journal for Orders/Audit.
+- `hft_ui_symbols_v1` — last Market Watch answer per executor venue
+  (`venue_id`, names, complete flag, active wire symbol). The UI falls back
+  to the config list and says the live list is unavailable when a venue has
+  not answered.
 
 ## 8. Persistence & observability
 

@@ -200,6 +200,47 @@ void SendSymbolSpec(string sym)
                DoubleToString(vstep, 2), (int)stops, (int)freez, modes);
   }
 
+//-------------------------------------------------------------------
+// Market Watch symbol list (additive wire command):
+//   LIST|SYMBOLS        engine -> EA
+//   SYMBOL|<name>       EA -> engine, one line per visible symbol
+//   SYMBOLEND|<count>   EA -> engine, always sent (0 = empty list)
+// The engine uses this to offer the terminal's real symbol names (broker
+// suffixes included) instead of asking the operator to type them.
+//-------------------------------------------------------------------
+#define SYMBOL_LIST_CAP 512
+
+void SendSymbolList()
+  {
+   const int total = SymbolsTotal(true);   // true = Market Watch only
+   int sent = 0;
+   string frame = "";
+   for(int i = 0; i < total && sent < SYMBOL_LIST_CAP; i++)
+     {
+      const string name = SymbolName(i, true);
+      if(name == "")
+         continue;
+      // '|' and newlines would break the line protocol; a symbol containing
+      // them cannot be addressed by the engine anyway.
+      if(StringFind(name, "|", 0) >= 0 ||
+         StringFind(name, "\n", 0) >= 0 ||
+         StringFind(name, "\r", 0) >= 0)
+         continue;
+      frame += "SYMBOL|" + name + CharToString(10);
+      sent++;
+      // flush in batches so a large Market Watch does not build one buffer
+      if(sent % 128 == 0)
+        {
+         SendFrame(frame);
+         frame = "";
+        }
+     }
+   frame += "SYMBOLEND|" + IntegerToString(sent) + CharToString(10);
+   SendFrame(frame);
+   PrintFormat("EA executor: SYMBOL list sent %d/%d (cap %d)",
+               sent, total, SYMBOL_LIST_CAP);
+  }
+
 void ProcessSocket()
   {
    // self-healing: a socket handle whose TCP peer is gone (engine restart)
@@ -371,6 +412,11 @@ void HandleCommand(string line)
    if(n >= 2 && parts[0] == "SPEC")  { SendSymbolSpec(parts[1]); return; }
    if(n >= 2 && parts[0] == "CANCEL")
      { HandleCancel((ulong)StringToInteger(parts[1])); return; }
+   if(n >= 2 && parts[0] == "LIST")
+     {
+      if(parts[1] == "SYMBOLS") SendSymbolList();
+      return;
+     }
    // PROTECT|<ticket>|<sl>|<tp> - the S8 broker bracket. This dispatch was
    // missing: HandleProtect existed but no incoming PROTECT line ever reached
    // it, so the engine never received PROTECTED/PROTECTFAIL and treated every

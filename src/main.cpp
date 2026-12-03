@@ -73,6 +73,7 @@
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
 #include "hft/ui_trades.hpp"
+#include "hft/ui_symbols.hpp"
 #include "hft/connections.hpp"
 #include "hft/connection_profiles.hpp"
 
@@ -496,6 +497,18 @@ class MultiVenueExecutor final : public IOrderVenue {public:
     bool take_protect_result(ProtectResult& out) override {
         for (IOrderVenue* m : members_)
             if (m->take_protect_result(out)) return true;
+        return false;
+    }
+
+    // Broadcast the list request to every EA member; the engine drains one
+    // venue answer at a time and keys it by venue_id.
+    void request_symbol_list() override {
+        for (IOrderVenue* m : members_) m->request_symbol_list();
+    }
+
+    bool take_symbol_list(EaSymbolList& out) override {
+        for (IOrderVenue* m : members_)
+            if (m->take_symbol_list(out)) return true;
         return false;
     }
 
@@ -4026,6 +4039,10 @@ int main(int argc, char** argv) {
     hft::UiScheduleEditReader ui_schedule_edit_reader(ui_bridge_ns);
     // UI-P1: confirmed-close journal for the Orders/Trades workspace.
     hft::UiTradePublisher ui_trade_publisher(ui_bridge_ns);
+    // Strategy Trading: live Market Watch names per executor venue. Additive;
+    // the UI falls back to the config symbol list when this mapping is absent.
+    hft::UiSymbolsPublisher ui_symbols_publisher(ui_bridge_ns);
+    hft::UiSymbolsBlob ui_symbols_blob{};
     // S22: mutable live copies. The config examples are the startup truth;
     // the Schedule workspace can override windows/holidays/links for this run.
     hft::ScheduleConfig live_global_schedule = cfg.schedule;
@@ -5353,39 +5370,82 @@ int main(int argc, char** argv) {
                     std::puts(("WARN  preset " + path +
                                " not saved: " + save_error).c_str());
             };
+            // A hedge is one position, so its lifecycle follows the pair: a
+            // targeted START/STOP must reach every leg of that symbol. The
+            // predicate mirrors the flatten pair-scope block below; pair_partner
+            // cannot be used here because it is only set once a pair fills.
+            const auto pair_scope_engine = [](const SymbolEngine* target,
+                                              const SymbolEngine* other) {
+                if (target == nullptr || other == nullptr) return false;
+                if (other == target) return true;
+                const bool paired =
+                    target->stg_type == "twoleg" || target->hidden_mode ||
+                    target->multi_leg || target->hidden_primary ||
+                    target->hidden_hedge;
+                return paired && other->symbol == target->symbol;
+            };
+            const auto for_pair_scope =
+                [&](SymbolEngine* target, auto&& action) {
+                if (target == nullptr) return 0;
+                int touched = 0;
+                for (const auto& e : engines) {
+                    if (!pair_scope_engine(target, e.get())) continue;
+                    action(e.get());
+                    ++touched;
+                }
+                return touched;
+            };
             switch (c.kind) {
                 case hft::UiCmdStrategyStart: {
                     SymbolEngine* e = find_engine(c.engine);
                     if (e != nullptr) {
-                        if (e->instance != nullptr) {
-                            const hft::Nanos sinst = hft::now_ns();
-                            if (e->instance->state() ==
-                                hft::InstanceState::Paused)
-                                e->instance->resume(sinst);
-                            else if (e->instance->state() ==
-                                     hft::InstanceState::Stopped)
-                                e->instance->start(sinst);
-                        }
-                        e->stopped = false;
-                        e->paused = false;
-                        persist_instance(e);
-                        std::puts(("UI    START " + e->name).c_str());
-                        ui_audit(hft::UiAudit_System, e->name, "START (UI)");
+                        const auto start_one = [&](SymbolEngine* x) {
+                            if (x->instance != nullptr) {
+                                const hft::Nanos sinst = hft::now_ns();
+                                if (x->instance->state() ==
+                                    hft::InstanceState::Paused)
+                                    x->instance->resume(sinst);
+                                else if (x->instance->state() ==
+                                         hft::InstanceState::Stopped)
+                                    x->instance->start(sinst);
+                            }
+                            x->stopped = false;
+                            x->paused = false;
+                            persist_instance(x);
+                            ui_audit(hft::UiAudit_System, x->name,
+                                     "START (UI)");
+                        };
+                        const int legs = for_pair_scope(e, start_one);
+                        if (legs > 1)
+                            std::puts(("UI    START " + e->name +
+                                       " (pair, " + std::to_string(legs) +
+                                       " legs)").c_str());
+                        else
+                            std::puts(("UI    START " + e->name).c_str());
                     }
                     break;
                 }
                 case hft::UiCmdStrategyStop: {
                     SymbolEngine* e = find_engine(c.engine);
                     if (e != nullptr) {
-                        if (e->instance != nullptr)
-                            e->instance->stop(hft::now_ns());
-                        e->stopped = true;
-                        e->paused = false;
-                        persist_instance(e);
-                        std::puts(("UI    STOP " + e->name +
-                                   " (open legs still managed)").c_str());
-                        ui_audit(hft::UiAudit_System, e->name,
-                                 "STOP (UI) - exits continue");
+                        const auto stop_one = [&](SymbolEngine* x) {
+                            if (x->instance != nullptr)
+                                x->instance->stop(hft::now_ns());
+                            x->stopped = true;
+                            x->paused = false;
+                            persist_instance(x);
+                            ui_audit(hft::UiAudit_System, x->name,
+                                     "STOP (UI) - exits continue");
+                        };
+                        const int legs = for_pair_scope(e, stop_one);
+                        if (legs > 1)
+                            std::puts(("UI    STOP " + e->name +
+                                       " (pair, " + std::to_string(legs) +
+                                       " legs; open legs still managed)")
+                                          .c_str());
+                        else
+                            std::puts(("UI    STOP " + e->name +
+                                       " (open legs still managed)").c_str());
                         cancel_algo_plans("stop");
                     }
                     break;
@@ -5524,23 +5584,37 @@ int main(int argc, char** argv) {
                                 static_cast<const char*>(c.instance));
                     return;
                 }
-                const auto save_tab = [&]() {
-                    if (!cfg.preset_autosave) return;
-                    std::string path = tab->instance->preset_path();
+                const auto save_tab = [&](SymbolEngine* who) {
+                    SymbolEngine* x = who != nullptr ? who : tab;
+                    if (!cfg.preset_autosave || x == nullptr ||
+                        x->instance == nullptr)
+                        return;
+                    std::string path = x->instance->preset_path();
                     if (path.empty()) {
                         if (cfg.preset_dir.empty()) return;
                         path = hft::instance_preset_path(cfg.preset_dir,
-                                                         tab->name);
+                                                         x->name);
                     }
-                    tab->instance->set_preset_path(path);
-                    tab->instance->preset_mut().state =
-                        hft::instance_state_name(tab->instance->state());
+                    x->instance->set_preset_path(path);
+                    x->instance->preset_mut().state =
+                        hft::instance_state_name(x->instance->state());
                     std::string save_error;
-                    if (!tab->instance->preset().save_file(path,
-                                                           &save_error))
+                    if (!x->instance->preset().save_file(path,
+                                                         &save_error))
                         std::printf("WARN  [%s] preset %s not saved: %s\n",
-                                    tab->name.c_str(), path.c_str(),
+                                    x->name.c_str(), path.c_str(),
                                     save_error.c_str());
+                };
+                // The v3 tab Start/Stop must agree with the v2 processor button:
+                // a pair is one position, so its lifecycle reaches every leg of
+                // that symbol. Pause/Resume stay per-tab (operator hold).
+                const auto pair_scope_tab = [&](SymbolEngine* other) {
+                    if (other == nullptr || other == tab) return false;
+                    const bool paired =
+                        tab->stg_type == "twoleg" || tab->hidden_mode ||
+                        tab->multi_leg || tab->hidden_primary ||
+                        tab->hidden_hedge;
+                    return paired && other->symbol == tab->symbol;
                 };
                 switch (c.kind) {
                     case hft::UiInstanceCmdStartV3: {
@@ -5550,29 +5624,48 @@ int main(int argc, char** argv) {
                                         tab->name.c_str());
                             break;
                         }
-                        if (tab->instance->state() ==
-                            hft::InstanceState::Paused)
-                            tab->instance->resume(hft::now_ns());
-                        else
-                            tab->instance->start(hft::now_ns());
-                        tab->stopped = false;
-                        tab->paused = false;
-                        save_tab();
-                        std::printf("UI3   START %s\n", tab->name.c_str());
-                        ui_audit(hft::UiAudit_System, tab->name,
-                                 "START (UI v3)");
+                        const auto start_one = [&](SymbolEngine* x) {
+                            if (x->instance->state() ==
+                                hft::InstanceState::Paused)
+                                x->instance->resume(hft::now_ns());
+                            else
+                                x->instance->start(hft::now_ns());
+                            x->stopped = false;
+                            x->paused = false;
+                            save_tab(x);
+                            ui_audit(hft::UiAudit_System, x->name,
+                                     "START (UI v3)");
+                        };
+                        start_one(tab);
+                        int legs = 1;
+                        for (const auto& e : engines)
+                            if (pair_scope_tab(e.get())) {
+                                start_one(e.get());
+                                ++legs;
+                            }
+                        std::printf("UI3   START %s%s\n", tab->name.c_str(),
+                                    legs > 1 ? " (pair)" : "");
                         break;
                     }
                     case hft::UiInstanceCmdStopV3: {
-                        tab->instance->stop(hft::now_ns());
-                        tab->stopped = true;
-                        tab->paused = false;
-                        save_tab();
+                        const auto stop_one = [&](SymbolEngine* x) {
+                            x->instance->stop(hft::now_ns());
+                            x->stopped = true;
+                            x->paused = false;
+                            save_tab(x);
+                            ui_audit(hft::UiAudit_System, x->name,
+                                     "STOP (UI v3) - exits continue");
+                        };
+                        stop_one(tab);
+                        int legs = 1;
+                        for (const auto& e : engines)
+                            if (pair_scope_tab(e.get())) {
+                                stop_one(e.get());
+                                ++legs;
+                            }
                         std::printf(
-                            "UI3   STOP %s (open legs still managed)\n",
-                            tab->name.c_str());
-                        ui_audit(hft::UiAudit_System, tab->name,
-                                 "STOP (UI v3) - exits continue");
+                            "UI3   STOP %s%s (open legs still managed)\n",
+                            tab->name.c_str(), legs > 1 ? " (pair)" : "");
                         break;
                     }
                     case hft::UiInstanceCmdPauseV3: {
@@ -5590,7 +5683,7 @@ int main(int argc, char** argv) {
                         tab->instance->pause(hft::now_ns());
                         tab->stopped = true;
                         tab->paused = true;
-                        save_tab();
+                        save_tab(tab);
                         std::printf("UI3   PAUSE %s\n",
                                     tab->name.c_str());
                         ui_audit(hft::UiAudit_System, tab->name,
@@ -5606,7 +5699,7 @@ int main(int argc, char** argv) {
                             tab->instance->start(hft::now_ns());
                         tab->stopped = false;
                         tab->paused = false;
-                        save_tab();
+                        save_tab(tab);
                         std::printf("UI3   RESUME %s\n",
                                     tab->name.c_str());
                         ui_audit(hft::UiAudit_System, tab->name,
@@ -6044,6 +6137,140 @@ int main(int argc, char** argv) {
                     recon_next_ns    = rn + interval_ns;
                     venue->request_audit(recon_symbol.c_str());
                 }
+            }
+        }
+
+        // Market Watch names for the Strategy Trading symbol dropdown. The
+        // terminal is the only source of truth for broker suffixes, so the UI
+        // must never guess them. Requested once on attach and refreshed slowly;
+        // a venue that does not answer leaves complete=0 and the UI says the
+        // live list is unavailable instead of inventing names.
+        {
+            static Nanos next_symbol_list_ns = 0;
+            const Nanos sn = now_ns();
+            hft::EaSymbolList list{};
+            if (sn >= next_symbol_list_ns) {
+                next_symbol_list_ns = sn + 30000000000LL; // 30 s
+                venue->request_symbol_list();
+            }
+            // cTrade/cFIX legs have no EA to ask: the subscription list IS the
+            // live symbol set. Publish the wire keys (55=) that the session
+            // actually subscribed — in discovery mode that is every candidate
+            // id as "F<id>", otherwise the id paired with the strategy symbol.
+            if ((cfg.mode == "cfix" || cfg.mode == "cfix-demo") &&
+                cfix_quote_session != nullptr &&
+                cfix_quote_session->subscribed()) {
+                static bool cfix_list_sent = false;
+                if (!cfix_list_sent) {
+                    hft::EaSymbolList fl{};
+                    fl.venue_id = cfg.fast_venue_id != 0 ? cfg.fast_venue_id
+                                                         : cfg.slow_venue_id;
+                    fl.venue_note = "cFIX";
+                    for (const auto& kv : cfix_quote_session->subscribed_symbols())
+                        fl.symbols.push_back(kv.first);
+                    if (!fl.symbols.empty()) {
+                        fl.complete = true;
+                        fl.ts_ns = sn;
+                        hft::EaSymbolList drain{};
+                        while (venue->take_symbol_list(drain)) {
+                        } // EA answers (if any) must not overwrite this row
+                        // Feed the cFIX list through the same row update the
+                        // EA answers use (note, active wire, publish).
+                        list = std::move(fl);
+                        do {
+                            hft::UiSymbolVenue* row = nullptr;
+                            for (std::uint32_t i = 0; i < ui_symbols_blob.venue_count; ++i)
+                                if (ui_symbols_blob.venues[i].venue_id == list.venue_id)
+                                    row = &ui_symbols_blob.venues[i];
+                            if (row == nullptr &&
+                                ui_symbols_blob.venue_count < hft::kUiSymbolVenues) {
+                                row = &ui_symbols_blob.venues[
+                                    ui_symbols_blob.venue_count++];
+                                *row = hft::UiSymbolVenue{};
+                                row->venue_id = list.venue_id;
+                            }
+                            if (row != nullptr) {
+                                row->count = 0;
+                                row->complete = list.complete ? 1 : 0;
+                                row->ts_ns = list.ts_ns;
+                                std::snprintf(row->note, sizeof(row->note), "%s",
+                                              list.venue_note.c_str());
+                                const std::size_t nc =
+                                    list.symbols.size() < hft::kUiSymbolsPerVenue
+                                        ? list.symbols.size()
+                                        : hft::kUiSymbolsPerVenue;
+                                for (std::size_t i = 0; i < nc; ++i)
+                                    std::snprintf(row->names[i],
+                                                  hft::kUiSymbolNameLen, "%s",
+                                                  list.symbols[i].c_str());
+                                row->count = static_cast<std::int32_t>(nc);
+                                ui_symbols_blob.ts_ns = sn;
+                                ui_symbols_publisher.publish(ui_symbols_blob);
+                                std::printf("cfix symbols :%u %zu id(s) "
+                                            "subscribed\n",
+                                            static_cast<unsigned>(list.venue_id),
+                                            list.symbols.size());
+                            }
+                        } while (false);
+                    }
+                    cfix_list_sent = true;
+                }
+            }
+            while (venue->take_symbol_list(list)) {
+                if (list.venue_id == 0) continue;
+                hft::UiSymbolVenue* row = nullptr;
+                for (std::uint32_t i = 0; i < ui_symbols_blob.venue_count; ++i)
+                    if (ui_symbols_blob.venues[i].venue_id == list.venue_id)
+                        row = &ui_symbols_blob.venues[i];
+                if (row == nullptr &&
+                    ui_symbols_blob.venue_count < hft::kUiSymbolVenues) {
+                    row = &ui_symbols_blob.venues[
+                        ui_symbols_blob.venue_count++];
+                    *row = hft::UiSymbolVenue{};
+                    row->venue_id = list.venue_id;
+                }
+                if (row == nullptr) continue;
+                row->count = 0;
+                row->complete = list.complete ? 1 : 0;
+                row->ts_ns = list.ts_ns;
+                std::snprintf(row->note, sizeof(row->note), "%s",
+                              list.venue_note.c_str());
+                const std::size_t n =
+                    list.symbols.size() < hft::kUiSymbolsPerVenue
+                        ? list.symbols.size()
+                        : hft::kUiSymbolsPerVenue;
+                for (std::size_t i = 0; i < n; ++i)
+                    std::snprintf(row->names[i], hft::kUiSymbolNameLen, "%s",
+                                  list.symbols[i].c_str());
+                row->count = static_cast<std::int32_t>(n);
+                // Record the wire symbol this venue is actually using; the UI
+                // shows it next to the leg instead of re-deriving it.
+                const std::string& used_wire =
+                    list.venue_id == cfg.slow_venue_id
+                        ? wire_a
+                        : (list.venue_id == cfg.legb_venue_id ? wire_b
+                                                              : wire_a);
+                std::snprintf(row->active_wire, hft::kUiSymbolNameLen, "%s",
+                              used_wire.empty() ? canonical_symbol.c_str()
+                                                : used_wire.c_str());
+                ui_symbols_blob.ts_ns = sn;
+                ui_symbols_publisher.publish(ui_symbols_blob);
+
+                // A configured wire symbol the terminal does not list is worth
+                // a warning, but never fatal: the list can arrive late, and an
+                // old EA answers nothing at all.
+                if (list.complete && !list.venue_note.empty() &&
+                    !wire_a.empty() && list.venue_id == cfg.slow_venue_id &&
+                    !hft::ui_symbol_venue_has(*row, wire_a.c_str()))
+                    std::printf("WARN  symbol: wire A '%s' not in terminal "
+                                "Market Watch (%zu names)\n",
+                                wire_a.c_str(), list.symbols.size());
+                if (list.complete && !wire_b.empty() &&
+                    list.venue_id == cfg.legb_venue_id &&
+                    !hft::ui_symbol_venue_has(*row, wire_b.c_str()))
+                    std::printf("WARN  symbol: wire B '%s' not in terminal "
+                                "Market Watch (%zu names)\n",
+                                wire_b.c_str(), list.symbols.size());
             }
         }
 

@@ -46,7 +46,29 @@ void write_file(const std::filesystem::path& path,
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Optional probe: point the MT4 scanner at a real terminal servers.ini and
+    // print what it extracted. Read-only and assertion-free, so the heuristic
+    // can be checked against a file this repository cannot ship.
+    if (argc > 1) {
+        ServerScan probe;
+        std::string probe_error;
+        const bool ok = scan_server_file(argv[1], ConnectionKind::Mt4, probe,
+                                         &probe_error);
+        std::printf("probe ok=%d err=%s rows=%zu bytes=%zu binary=%d "
+                    "truncated=%d\n",
+                    static_cast<int>(ok), probe_error.c_str(),
+                    probe.servers.size(), probe.bytes_read,
+                    static_cast<int>(probe.binary),
+                    static_cast<int>(probe.truncated));
+        for (std::size_t i = 0; i < probe.servers.size() && i < 10; ++i)
+            std::printf("  [%zu] server=%s host=%s port=%u trade=%d\n",
+                        i, probe.servers[i].server.c_str(),
+                        probe.servers[i].host.c_str(),
+                        static_cast<unsigned>(probe.servers[i].port),
+                        static_cast<int>(probe.servers[i].trade_discovery));
+        return ok ? 0 : 1;
+    }
     setvbuf(stdout, nullptr, _IONBF, 0);
 
     // 1. Kind names and parsing.
@@ -65,8 +87,11 @@ int main() {
         CHECK(kind == ConnectionKind::CTrade);
         CHECK(parse_connection_kind("fix44", kind));
         CHECK(kind == ConnectionKind::Fix44);
+        CHECK(parse_connection_kind("mt4", kind));
+        CHECK(kind == ConnectionKind::Mt4);
+        CHECK(parse_connection_kind(" MetaTrader4 ", kind));
+        CHECK(kind == ConnectionKind::Mt4);
         CHECK(!parse_connection_kind("", kind));
-        CHECK(!parse_connection_kind("mt4", kind));
         CHECK(!parse_connection_kind("fix-9", kind));
     }
 
@@ -170,6 +195,130 @@ int main() {
             "[X]\nserver=Secret-Server\nhost=secret.example.com\nport=443\n",
             "servers.ini", secret_scan, &error));
         CHECK(secret_scan.servers.empty());
+    }
+
+    // 3b. MT4 servers.ini: numeric-suffixed keys, [Servers]/[MT4] sections and
+    // a distinct row kind so the catalogue can tell the two terminals apart.
+    {
+        const char* mt4_ini =
+            "; MT4 terminal server list\n"
+            "[Servers]\n"
+            "Server0=ICMarketsSC-Demo04\n"
+            "Address0=live.icmarkets.example.com:443\n"
+            "Trade0=1\n"
+            "Server1=Exness-Trial9\n"
+            "Address1=live.exness.example.com\n"
+            "Trade1=0\n"
+            "\n"
+            "[MT4]\n"
+            "Server=Octa-Demo\n"
+            "Host=live.octa.example.com\n"
+            "Port=443\n";
+        ServerScan scan;
+        std::string error;
+        CHECK(scan_server_text(mt4_ini, "servers.ini", ConnectionKind::Mt4,
+                               scan, &error));
+        CHECK(error.empty());
+        CHECK(scan.kind == ConnectionKind::Mt4);
+        CHECK(scan.servers.size() == 3);
+        for (const auto& entry : scan.servers)
+            CHECK(entry.kind == ConnectionKind::Mt4);
+
+        const auto pick = [&](std::string_view name) {
+            const DiscoveredServer* found = nullptr;
+            for (const auto& entry : scan.servers) {
+                if (entry.server == name) {
+                    found = &entry;
+                    break;
+                }
+            }
+            return found;
+        };
+        const DiscoveredServer* icm = pick("ICMarketsSC-Demo04");
+        CHECK(icm != nullptr);
+        if (icm != nullptr) {
+            CHECK(icm->host == "live.icmarkets.example.com");
+            CHECK(icm->port == 443);
+            CHECK(icm->trade_discovery);
+        }
+        const DiscoveredServer* exn = pick("Exness-Trial9");
+        CHECK(exn != nullptr);
+        if (exn != nullptr) {
+            CHECK(exn->host == "live.exness.example.com");
+            CHECK(!exn->trade_discovery);
+        }
+        const DiscoveredServer* octa = pick("Octa-Demo");
+        CHECK(octa != nullptr);
+        if (octa != nullptr) {
+            CHECK(octa->host == "live.octa.example.com");
+            CHECK(octa->port == 443);
+        }
+
+        // The MT4 kind survives the catalogue file round trip.
+        std::vector<DiscoveredServer> entries;
+        bool added = false;
+        if (icm != nullptr)
+            CHECK(catalogue_upsert(entries, *icm, &added, &error));
+        CHECK(added);
+        const std::string path = (temp_root() / "cat_mt4.txt").string();
+        CHECK(catalogue_save(path, entries, &error));
+        std::vector<DiscoveredServer> loaded;
+        CHECK(catalogue_load(path, loaded, &error));
+        CHECK(loaded.size() == 1);
+        if (!loaded.empty()) {
+            CHECK(loaded[0].kind == ConnectionKind::Mt4);
+            CHECK(loaded[0].server == "ICMarketsSC-Demo04");
+        }
+
+        // The filter keeps MT4 rows visible only while filter.mt4 is set.
+        CatalogueFilter f{};
+        f.mt5 = false;
+        f.ctrade = false;
+        f.fix44 = false;
+        f.mt4 = true;
+        CHECK(catalogue_view(loaded, f, CatalogueSort::Name).size() == 1);
+        f.mt4 = false;
+        CHECK(catalogue_view(loaded, f, CatalogueSort::Name).empty());
+
+        // Prefill accepts only an MT4 entry and touches routing fields only.
+        Mt4Profile profile{};
+        if (icm != nullptr) {
+            CHECK(prefill_mt4_from_server(profile, *icm, &error));
+            CHECK(profile.server == "ICMarketsSC-Demo04");
+            CHECK(profile.name == "ICMarketsSC-Demo04");
+            CHECK(profile.feeder_port == 20004);   // default untouched
+            CHECK(profile.executor_port == 21004);
+            DiscoveredServer wrong = *icm;
+            wrong.kind = ConnectionKind::Mt5;
+            CHECK(!prefill_mt4_from_server(profile, wrong, &error));
+        }
+
+        // Readiness mirrors MT5: ports/labels required, terminal attach deferred.
+        Mt4Profile ready{};
+        ready.name = "MT4-A";
+        ready.login = "70711965";
+        ready.server = "Exness-Trial9";
+        const TradeReadiness tr = check_mt4_trade_readiness(ready);
+        CHECK(tr.ready);
+        CHECK(!tr.deferred.empty());
+        Mt4Profile blocked{};
+        blocked.name = "MT4-A";
+        CHECK(!check_mt4_trade_readiness(blocked).ready);
+    }
+
+    // 3c. .srv is accepted for MT4 binary server files; the old extension gate
+    // rejected it, so a real terminal file could not be imported at all.
+    {
+        ServerScan scan;
+        std::string error;
+        const std::string path = (temp_root() / "servers.srv").string();
+        write_file(path,
+                   "[Servers]\nServer0=Alpha-Live\nHost0=alpha.example.com\n");
+        CHECK(scan_server_file(path, ConnectionKind::Mt4, scan, &error));
+        CHECK(error.empty());
+        CHECK(!scan.servers.empty());
+        for (const auto& entry : scan.servers)
+            CHECK(entry.kind == ConnectionKind::Mt4);
     }
 
     // 4. Plain list and binary UTF-16 extraction, with secret rejection.

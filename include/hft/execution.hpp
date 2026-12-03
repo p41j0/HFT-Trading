@@ -5,10 +5,13 @@
 #include "recovery.hpp"
 #include "types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace hft {
 
@@ -117,6 +120,22 @@ struct ProtectResult {
     int           error    = 0;  // EA/broker error code when ok=false
 };
 
+// Market Watch symbol list answered by an EA bridge (additive LIST|SYMBOLS).
+// The terminal is the only source of truth for broker suffixes ("XAUUSDecn",
+// "EURUSD.p"), so the UI offers these names instead of asking the operator to
+// type them. A venue that never answers leaves complete=false and the UI falls
+// back to the config symbol list.
+constexpr std::size_t kEaSymbolListMax = 512;
+constexpr std::size_t kEaSymbolNameMax = 40;
+
+struct EaSymbolList {
+    std::vector<std::string> symbols;
+    std::string              venue_note;
+    std::uint32_t            venue_id = 0;
+    bool                     complete = false;
+    Nanos                    ts_ns    = 0;
+};
+
 // Common interface for order execution venues. Implementations:
 //   MarketFokGateway  — offline stub (immediate synthetic fills)
 //   FixOrderSession   — FIX 4.4 NewOrderSingle (35=D) / ExecutionReport (35=8)
@@ -154,6 +173,11 @@ public:
     // S8 venue answer for protect_position(). False when the venue never
     // reports outcomes (non-EA venues); the EA bridges queue them.
     virtual bool take_protect_result(ProtectResult& /*out*/) { return false; }
+    // Additive: ask the terminal for its Market Watch symbol names and drain
+    // the reply. Non-EA venues keep the default no-op so the UI falls back to
+    // the config symbol list instead of inventing names.
+    virtual void request_symbol_list() {}
+    virtual bool take_symbol_list(EaSymbolList& /*out*/) { return false; }
     // Cancel a still-working order id (limit/stop); false when unsupported.
     virtual bool cancel_order(std::uint64_t /*id*/) { return false; }
 };

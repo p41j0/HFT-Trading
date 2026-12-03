@@ -102,6 +102,7 @@ std::string                 g_cat_filter;
 bool                        g_cat_mt5 = true;
 bool                        g_cat_ctrade = true;
 bool                        g_cat_fix44 = true;
+bool                        g_cat_mt4 = true;
 bool                        g_cat_trade_only = false;
 bool                        g_cat_reachable_only = false;
 int                         g_cat_sort = 0;
@@ -746,18 +747,21 @@ void persist_catalogue(const std::string& success_text) {
 ConnectionKind kind_from_index(int index) {
     if (index == 1) return ConnectionKind::CTrade;
     if (index == 2) return ConnectionKind::Fix44;
+    if (index == 3) return ConnectionKind::Mt4;
     return ConnectionKind::Mt5;
 }
 
 int kind_index(ConnectionKind kind) {
     if (kind == ConnectionKind::CTrade) return 1;
     if (kind == ConnectionKind::Fix44) return 2;
+    if (kind == ConnectionKind::Mt4) return 3;
     return 0;
 }
 
 const char* kind_ui_name(ConnectionKind kind) {
     if (kind == ConnectionKind::CTrade) return "cTrade";
     if (kind == ConnectionKind::Fix44) return "FIX 4.4";
+    if (kind == ConnectionKind::Mt4) return "MT4";
     return "MT5";
 }
 
@@ -819,6 +823,17 @@ bool ctrade_editor_has_work() {
 
 const Mt5Profile* matching_mt5(const DiscoveredServer& entry) {
     for (const auto& p : g_mt5) {
+        if (p.name == entry.server || p.server == entry.server)
+            return &p;
+        if (!entry.host.empty() &&
+            (p.server == entry.host || p.name == entry.host))
+            return &p;
+    }
+    return nullptr;
+}
+
+const Mt4Profile* matching_mt4(const DiscoveredServer& entry) {
+    for (const auto& p : g_mt4) {
         if (p.name == entry.server || p.server == entry.server)
             return &p;
         if (!entry.host.empty() &&
@@ -933,6 +948,14 @@ std::string catalogue_status_text(const DiscoveredServer& entry) {
                    ? "CTRADE PROFILE READY"
                    : "CTRADE PROFILE BLOCKED";
     }
+    if (entry.kind == ConnectionKind::Mt4) {
+        const Mt4Profile* match = matching_mt4(entry);
+        if (match == nullptr)
+            return entry.host.empty() ? "MT4 LABEL" : "MT4 ROUTE";
+        return check_mt4_trade_readiness(*match).ready
+                   ? "MT4 PROFILE READY"
+                   : "MT4 PROFILE BLOCKED";
+    }
     return "FIX 4.4 DEFERRED";
 }
 
@@ -968,6 +991,17 @@ void check_catalogue_entry(const DiscoveredServer& entry) {
                                             std::to_string(entry.port);
             text += " | deferred: live terminal attach; Trades Discovery "
                     "is a terminal toggle";
+        }
+    } else if (entry.kind == ConnectionKind::Mt4) {
+        const Mt4Profile* match = matching_mt4(entry);
+        if (match != nullptr) {
+            text += trade_readiness_text(check_mt4_trade_readiness(*match));
+        } else {
+            text += "BLOCKED | no saved MT4 profile matches this server; ";
+            text += entry.host.empty() ? "no host route"
+                                      : "route " + entry.host + ":" +
+                                            std::to_string(entry.port);
+            text += " | deferred: live terminal attach; EA DLL imports";
         }
     } else if (entry.kind == ConnectionKind::CTrade) {
         const CTradeProfile* match = matching_ctrade(entry);
@@ -1053,6 +1087,23 @@ bool use_catalogue_entry(const DiscoveredServer& entry) {
         g_mt5_edit.active = true;
         g_open_tab = 1;
         notice("MT5 form prefilled from " + entry.server +
+               ". Ports, login and password were not touched.");
+        return true;
+    }
+    if (entry.kind == ConnectionKind::Mt4) {
+        if (mt4_editor_has_work()) {
+            notice("MT4 editor has unsaved changes. Save, delete or press "
+                   "+ New before Use.");
+            return false;
+        }
+        if (g_mt4_edit.is_new) g_mt4_edit.p.name.clear();
+        if (!prefill_mt4_from_server(g_mt4_edit.p, entry, &error)) {
+            notice("Use failed: " + error);
+            return false;
+        }
+        g_mt4_edit.active = true;
+        g_open_tab = 3;
+        notice("MT4 form prefilled from " + entry.server +
                ". Ports, login and password were not touched.");
         return true;
     }
@@ -1155,26 +1206,50 @@ void catalogue_delete_selected() {
     persist_catalogue("Catalogue entry deleted: " + gone);
 }
 
-void draw_catalogue_analyzer(bool observer) {
-    section_label("MT5 SERVERS.DAT / INI ANALYZER");
-    ImGui::TextDisabled(
-        "Reads a bounded MT5 server export (8 MiB) and keeps only host-shaped "
-        "or server-label strings. Account/login/password/secret/token leaves "
-        "are refused. Credential fields are never extracted, shown or stored.");
+// Parameterised server analyser. It used to live only inside the Catalogue
+// sub-tab; the MT5 and MT4 sub-tabs now host their own copy so an operator
+// configures a terminal and imports its server list in the same place.
+void draw_server_analyzer(const char* title, ConnectionKind kind,
+                          char* path_buf, std::size_t path_len,
+                          std::string& status, const char* id_suffix,
+                          bool observer) {
+    section_label(title);
+    if (kind == ConnectionKind::Mt4)
+        ImGui::TextDisabled(
+            "Reads an MT4 server list (servers.ini or a *.srv export), bounded "
+            "to 8 MiB. Numeric keys such as Server0=/Address0= are understood. "
+            "Account/login/password leaves are refused.");
+    else
+        ImGui::TextDisabled(
+            "Reads a bounded MT5 server export (8 MiB) and keeps only "
+            "host-shaped or server-label strings. Account/login/password/"
+            "secret/token leaves are refused. Credential fields are never "
+            "extracted, shown or stored.");
     ImGui::TextDisabled(
         "An encoded/opaque terminal file can yield 0 rows; use an exported "
         "INI/text list or add rows manually.");
+
+    char path_id[48];
+    char scan_id[48];
+    char clear_id[48];
+    std::snprintf(path_id, sizeof(path_id), "##scan_path_%s", id_suffix);
+    std::snprintf(scan_id, sizeof(scan_id), "Analyze##scan_%s", id_suffix);
+    std::snprintf(clear_id, sizeof(clear_id), "Clear scan##clear_%s",
+                  id_suffix);
+
     ImGui::SetNextItemWidth(-190.0f);
-    ImGui::InputTextWithHint("##cat_scan_path",
-                             "path to servers.dat or servers.ini",
-                             g_scan_path, sizeof(g_scan_path));
+    ImGui::InputTextWithHint(path_id,
+                             kind == ConnectionKind::Mt4
+                                 ? "path to servers.ini or a .srv file"
+                                 : "path to servers.dat or servers.ini",
+                             path_buf, path_len);
     ImGui::SameLine();
-    ImGui::BeginDisabled(observer || g_scan_path[0] == '\0');
-    if (ImGui::Button("Analyze##cat_scan", ImVec2(90.0f, 0.0f))) {
+    ImGui::BeginDisabled(observer || path_buf[0] == '\0');
+    if (ImGui::Button(scan_id, ImVec2(90.0f, 0.0f))) {
         ServerScan scan;
         std::string error;
-        if (!scan_mt5_server_file(std::string(g_scan_path), scan, &error)) {
-            g_scan_status = "Analyze failed: " + error;
+        if (!scan_server_file(std::string(path_buf), kind, scan, &error)) {
+            status = "Analyze failed: " + error;
             notice("Analyze failed: " + error);
         } else {
             std::size_t added = 0;
@@ -1184,13 +1259,13 @@ void draw_catalogue_analyzer(bool observer) {
                 std::string add_error;
                 if (!catalogue_upsert(g_catalogue, found, &is_new,
                                        &add_error)) {
-                    g_scan_status = "Analyze stopped: " + add_error;
+                    status = "Analyze stopped: " + add_error;
                     break;
                 }
                 if (is_new) ++added;
                 else ++updated;
             }
-            g_scan_status =
+            status =
                 "Analyzed " + std::to_string(scan.servers.size()) +
                 " candidate(s), " + std::to_string(added) + " new, " +
                 std::to_string(updated) + " updated; bytes=" +
@@ -1198,17 +1273,16 @@ void draw_catalogue_analyzer(bool observer) {
                     scan.bytes_read)) +
                 (scan.binary ? " binary=yes" : " binary=no") +
                 (scan.truncated ? " entry-cap-hit" : "");
-            persist_catalogue(g_scan_status);
+            persist_catalogue(status);
         }
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Clear scan##cat_clear", ImVec2(95.0f, 0.0f))) {
-        g_scan_path[0] = '\0';
-        g_scan_status.clear();
+    if (ImGui::Button(clear_id, ImVec2(95.0f, 0.0f))) {
+        path_buf[0] = '\0';
+        status.clear();
     }
-    if (!g_scan_status.empty())
-        ImGui::TextWrapped("%s", g_scan_status.c_str());
+    if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
 }
 
 void draw_catalogue_form(bool observer) {
@@ -1240,7 +1314,7 @@ void draw_catalogue_form(bool observer) {
     ImGui::TextDisabled("Port (0 = unknown)");
     ImGui::Spacing();
     ImGui::SetNextItemWidth(170.0f);
-    ImGui::Combo("##cat_kind", &g_cat_kind, "MT5\0cTrade\0FIX 4.4\0");
+    ImGui::Combo("##cat_kind", &g_cat_kind, "MT5\0cTrade\0FIX 4.4\0MT4\0");
     ImGui::SameLine();
     ImGui::Checkbox("Trades Discovery hint", &g_cat_trade);
     ImGui::SameLine();
@@ -1465,7 +1539,11 @@ void draw_catalogue_table(const std::vector<const DiscoveredServer*>& view,
 }
 
 void draw_catalogue_tab(bool observer) {
-    draw_catalogue_analyzer(observer);
+    // Scanning lives with each terminal (MT5/MT4 sub-tabs) so an operator
+    // configures and imports in one place. This tab is the merged inventory.
+    ImGui::TextDisabled(
+        "Import a terminal server list from the MT5 or MT4 sub-tab; this view "
+        "is the merged, credential-free inventory.");
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -1480,6 +1558,8 @@ void draw_catalogue_tab(bool observer) {
     ImGui::Checkbox("cTrade", &g_cat_ctrade);
     ImGui::SameLine();
     ImGui::Checkbox("FIX 4.4", &g_cat_fix44);
+    ImGui::SameLine();
+    ImGui::Checkbox("MT4", &g_cat_mt4);
     ImGui::Checkbox("Trade hint only", &g_cat_trade_only);
     ImGui::SameLine();
     ImGui::Checkbox("Reachable only", &g_cat_reachable_only);
@@ -1492,6 +1572,7 @@ void draw_catalogue_tab(bool observer) {
         g_cat_mt5 = true;
         g_cat_ctrade = true;
         g_cat_fix44 = true;
+        g_cat_mt4 = true;
         g_cat_trade_only = false;
         g_cat_reachable_only = false;
         g_cat_sort = 0;
@@ -1502,6 +1583,7 @@ void draw_catalogue_tab(bool observer) {
     filter.mt5 = g_cat_mt5;
     filter.ctrade = g_cat_ctrade;
     filter.fix44 = g_cat_fix44;
+    filter.mt4 = g_cat_mt4;
     filter.trade_only = g_cat_trade_only;
     filter.reachable_only = g_cat_reachable_only;
     const auto view = catalogue_view(
@@ -2825,7 +2907,18 @@ void draw_fix44_placeholder() {
     ImGui::EndDisabled();
 }
 
+// Per-terminal analyser state. Two buffers so scanning an MT4 list does not
+// overwrite the MT5 path the operator was about to run.
+char        g_mt4_scan_path[512] = {};
+std::string g_mt4_scan_status;
+
 void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
+    if (ImGui::CollapsingHeader("Server list analyser (.dat / .ini)")) {
+        draw_server_analyzer("MT5 SERVER ANALYSER", ConnectionKind::Mt5,
+                             g_scan_path, sizeof(g_scan_path), g_scan_status,
+                             "mt5", observer);
+        ImGui::Spacing();
+    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
     ImGui::BeginChild("mt5_editor_pane", ImVec2(editor_w, 0),
@@ -2840,6 +2933,12 @@ void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
 }
 
 void draw_mt4_section(ConnectionsPrefs& prefs, bool observer) {
+    if (ImGui::CollapsingHeader("Server list analyser (.ini / .srv)")) {
+        draw_server_analyzer("MT4 SERVER ANALYSER", ConnectionKind::Mt4,
+                             g_mt4_scan_path, sizeof(g_mt4_scan_path),
+                             g_mt4_scan_status, "mt4", observer);
+        ImGui::Spacing();
+    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
     ImGui::BeginChild("mt4_editor_pane", ImVec2(editor_w, 0),
@@ -2949,7 +3048,66 @@ bool executor_combo(const char* id, int& kind, std::string& name_a,
     return changed;
 }
 
+// Wire-symbol picker for one leg. The terminal's own Market Watch answer is
+// the only suggestion source: every broker spells the same instrument
+// differently, so a canonical config string must never be offered as a venue
+// symbol (it would silently point orders at the wrong chart). With no answer
+// yet, the explicit "type it manually" field is the fallback.
+// `out_of_list` reports a chosen name the terminal does not expose, which the
+// caller blocks START on: guessing a broker suffix is how an order lands on the
+// wrong instrument.
+void wire_symbol_picker(const char* id, const char* hint,
+                        std::string& value, const std::string& canonical,
+                        const hft::UiSymbolVenue* live, bool live_fresh,
+                        bool* out_of_list, bool locked) {
+    if (out_of_list != nullptr) *out_of_list = false;
+    const bool have_names = live != nullptr && live->complete != 0 &&
+                            live->count > 0;
+    if (have_names && !value.empty() && out_of_list != nullptr)
+        *out_of_list = !hft::ui_symbol_venue_has(*live, value.c_str());
+
+    ImGui::BeginDisabled(locked);
+    ImGui::SetNextItemWidth(220.0f);
+    const char* preview =
+        value.empty() ? (canonical.empty() ? "(select)" : canonical.c_str())
+                      : value.c_str();
+    // Always a combo, live list or not: the field must read as a dropdown.
+    if (ImGui::BeginCombo(id, preview)) {
+        if (have_names) {
+            ImGui::TextDisabled(live_fresh ? "TERMINAL (%d)"
+                                           : "LAST SEEN (%d) - engine offline",
+                                live->count);
+            for (int i = 0; i < live->count; ++i) {
+                const char* name = live->names[i];
+                if (name[0] == '\0') continue;
+                const bool active = value == name;
+                if (ImGui::Selectable(name, active)) value = name;
+                if (active) ImGui::SetItemDefaultFocus();
+            }
+        } else {
+            ImGui::TextDisabled("TERMINAL LIST UNAVAILABLE - type it below");
+        }
+        ImGui::EndCombo();
+    }
+    if (!have_names) {
+        // Never seen a terminal answer for this venue: manual entry is the
+        // only honest fallback, with its own ID so the combo keeps working.
+        ImGui::SetNextItemWidth(220.0f);
+        const std::string edit_id = std::string(id) + "_manual";
+        if (ImGui::InputTextWithHint(edit_id.c_str(),
+                                     hint != nullptr ? hint : "type manually",
+                                     &value))
+            ; // typing is the explicit fallback when the list is missing
+    }
+    ImGui::EndDisabled();
+    if (out_of_list != nullptr && *out_of_list)
+        text_colored(kNegative,
+                     std::string("not in terminal Market Watch: ") + value);
+}
+
 void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
+                         const hft::UiSymbolsBlob& symbols,
+                         bool symbols_fresh,
                          bool live, bool meta_fresh, bool has_meta,
                          bool observer, bool can_control,
                          hft::UiControls* controls, Nanos ui_now,
@@ -2988,10 +3146,23 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     if (!resolved.empty() && sym_info.loaded) {
         std::string select_error;
         if (!hft::select_config_symbol(sym_info.symbols, prefs.symbol,
-                                       &symbol_index, &select_error))
-            symbol_error = select_error;
-        else
+                                       &symbol_index, &select_error)) {
+            // The config symbol is no longer editable here (the per-leg field
+            // is the broker's spelling). A stale saved value from another
+            // config must not block the panel, so fall back to the config's
+            // first symbol and persist that choice.
+            if (!sym_info.symbols.empty() && !prefs.symbol.empty()) {
+                prefs.symbol = sym_info.symbols.front();
+                prefs.dirty = true;
+                symbol_index = 0;
+                canonical = sym_info.symbols.front();
+                notice("config symbol reset to " + canonical);
+            } else {
+                symbol_error = select_error;
+            }
+        } else {
             canonical = sym_info.symbols[symbol_index];
+        }
         if (symbol_error.empty() && one_leg && cfix_mode &&
             !sym_info.discover && symbol_index >= sym_info.cfix_ids.size())
             symbol_error = "config cfix_symbol has no id for " + canonical;
@@ -3015,46 +3186,46 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     ImGui::Spacing();
     ImGui::BeginDisabled(locked);
     if (sym_info.loaded) {
-        field_label("Strategy symbol");
-        const std::string preview =
-            prefs.symbol.empty()
-                ? (sym_info.symbols.empty()
-                       ? "(none)"
-                       : sym_info.symbols.front() + "  (config default)")
-                : prefs.symbol;
-        ImGui::SetNextItemWidth(300.0f);
-        if (ImGui::BeginCombo("##strategy_symbol", preview.c_str())) {
-            for (const auto& name : sym_info.symbols) {
-                const bool active = (prefs.symbol == name);
-                if (ImGui::Selectable(name.c_str(), active)) {
-                    prefs.symbol = name;
-                    prefs.dirty = true;
-                }
-                if (active) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(220.0f);
-        if (ImGui::InputTextWithHint("##strategy_symbol_manual", "XAUUSD",
-                                     &prefs.symbol))
-            prefs.dirty = true;
-        ImGui::SameLine();
-        ImGui::TextDisabled("dropdown from config symbols, or type one");
+        // The strategy symbol selects which config block (`engines`, venues,
+        // contract size) drives the pair. It is config-owned, not typed here:
+        // the per-leg field below is the broker's wire spelling.
+        ImGui::TextDisabled("config symbol: %s",
+                            canonical.empty()
+                                ? (sym_info.symbols.empty()
+                                       ? "(none)"
+                                       : sym_info.symbols.front().c_str())
+                                : canonical.c_str());
     }
     ImGui::EndDisabled();
     if (!symbol_error.empty()) text_colored(kNegative, symbol_error);
 
     section_label("ACCOUNT PROFILES");
+    if (!symbols_fresh) {
+        bool any_names = false;
+        for (std::uint32_t i = 0;
+             i < symbols.venue_count && i < hft::kUiSymbolVenues; ++i)
+            if (symbols.venues[i].complete != 0 &&
+                symbols.venues[i].count > 0)
+                any_names = true;
+        text_colored(kWarn,
+                     any_names
+                         ? "last known Market Watch list - start the engine to "
+                           "refresh it"
+                         : "live terminal symbol list unavailable - type the "
+                           "venue symbol or start the engine with its EA "
+                           "attached");
+    }
+    bool wire_a_out_of_list = false;
+    bool wire_b_out_of_list = false;
     if (ImGui::BeginTable("##strategy_legs", 3,
-                          ImGuiTableFlags_SizingStretchProp |
+                          ImGuiTableFlags_SizingFixedFit |
                               ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("leg", ImGuiTableColumnFlags_WidthFixed,
                                 110.0f);
         ImGui::TableSetupColumn("account profile",
-                                ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("venue symbol",
-                                ImGuiTableColumnFlags_WidthFixed, 230.0f);
+                                ImGuiTableColumnFlags_WidthFixed, 320.0f);
+        ImGui::TableSetupColumn("symbol",
+                                ImGuiTableColumnFlags_WidthFixed, 240.0f);
         ImGui::TableHeadersRow();
 
         ImGui::TableNextRow();
@@ -3068,14 +3239,13 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             prefs.dirty = true;
         ImGui::EndDisabled();
         ImGui::TableNextColumn();
-        ImGui::BeginDisabled(locked);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputTextWithHint(
-                "##wire_a",
-                canonical.empty() ? "XAUUSD" : canonical.c_str(),
-                &prefs.wire_a))
-            prefs.dirty = true;
-        ImGui::EndDisabled();
+        // The picker stays usable while the engine is live: it only edits the
+        // UI prefs used by the NEXT START, never the running engine's wire.
+        wire_symbol_picker(
+            "##wire_a", canonical.empty() ? "XAUUSD" : canonical.c_str(),
+            prefs.wire_a, canonical,
+            hft::ui_symbols_find_venue(symbols, 2), symbols_fresh,
+            &wire_a_out_of_list, observer);
 
         if (!one_leg) {
             ImGui::TableNextRow();
@@ -3089,14 +3259,11 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 prefs.dirty = true;
             ImGui::EndDisabled();
             ImGui::TableNextColumn();
-            ImGui::BeginDisabled(locked);
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::InputTextWithHint(
-                    "##wire_b",
-                    canonical.empty() ? "XAUUSD" : canonical.c_str(),
-                    &prefs.wire_b))
-                prefs.dirty = true;
-            ImGui::EndDisabled();
+            wire_symbol_picker(
+                "##wire_b", canonical.empty() ? "XAUUSD" : canonical.c_str(),
+                prefs.wire_b, canonical,
+                hft::ui_symbols_find_venue(symbols, 3), symbols_fresh,
+                &wire_b_out_of_list, observer);
         } else {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
@@ -3108,12 +3275,38 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 prefs.dirty = true;
             ImGui::EndDisabled();
             ImGui::TableNextColumn();
-            if (cfix_mode && symbol_error.empty() &&
-                symbol_index < sym_info.cfix_ids.size())
+            // The cFIX quote session is a FIX venue: its "Market Watch" is the
+            // wire keys (55=) it subscribed (engine publishes them under the
+            // fast venue). Offer those live; fall back to the config id only
+            // when the session has not reported a list.
+            const hft::UiSymbolVenue* cfix_live =
+                symbols_fresh ? hft::ui_symbols_find_venue(
+                                    symbols, sym_info.mode == "cfix-demo" ||
+                                                     sym_info.mode == "cfix"
+                                                 ? 1
+                                                 : 2)
+                              : nullptr;
+            std::string cfix_pick;
+            if (cfix_live != nullptr && cfix_live->complete != 0 &&
+                cfix_live->count > 0) {
+                cfix_pick = symbol_index < sym_info.cfix_ids.size()
+                                ? sym_info.cfix_ids[symbol_index]
+                                : std::string();
+                bool id_out_of_list = false;
+                wire_symbol_picker(
+                    "##wire_cfix", "cFIX id", cfix_pick, canonical, cfix_live,
+                    symbols_fresh, &id_out_of_list, observer);
+                if (!cfix_pick.empty() && cfix_pick != canonical &&
+                    symbol_index < sym_info.cfix_ids.size() &&
+                    cfix_pick == sym_info.cfix_ids[symbol_index])
+                    ImGui::TextDisabled("cFIX id %s (config)", cfix_pick.c_str());
+            } else if (cfix_mode && symbol_error.empty() &&
+                       symbol_index < sym_info.cfix_ids.size()) {
                 ImGui::TextDisabled("cFIX id %s (config)",
                                     sym_info.cfix_ids[symbol_index].c_str());
-            else
+            } else {
                 ImGui::TextDisabled("cFIX id n/a");
+            }
         }
         ImGui::EndTable();
     }
@@ -3194,6 +3387,15 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     if (!one_leg && wire_error.empty() && !wire_b_out.empty() &&
         !hft::valid_wire_symbol(wire_b_out))
         wire_error = "venue symbol B must be 1..11 chars of [A-Za-z0-9._#-]";
+    // A name the terminal does not expose is a hard block while the live list
+    // is present: starting would send orders for an instrument the broker may
+    // not have (or a different one with a lookalike suffix).
+    if (wire_error.empty() && wire_a_out_of_list)
+        wire_error = "venue symbol A '" + wire_a_out +
+                     "' is not in the terminal Market Watch list";
+    if (!one_leg && wire_error.empty() && wire_b_out_of_list)
+        wire_error = "venue symbol B '" + wire_b_out +
+                     "' is not in the terminal Market Watch list";
     if (!wire_error.empty()) text_colored(kNegative, wire_error);
 
     // Never reload the baseline from an empty/unknown symbol: a manual typo
@@ -3628,8 +3830,9 @@ void draw_connections_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
 }
 
 void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
-                       bool live, bool meta_fresh, bool has_meta,
-                       bool observer, bool can_control,
+                       const hft::UiSymbolsBlob& symbols,
+                       bool symbols_fresh, bool live, bool meta_fresh,
+                       bool has_meta, bool observer, bool can_control,
                        hft::UiControls* controls, std::uint64_t ui_now,
                        ConnectionsPrefs& prefs) {
     init_state(prefs);
@@ -3676,9 +3879,9 @@ void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 prefs.strategy = 0;
                 prefs.dirty = true;
             }
-            draw_strategy_panel(snapshot, meta, live, meta_fresh, has_meta,
-                                observer, can_control, controls,
-                                static_cast<Nanos>(ui_now), prefs);
+            draw_strategy_panel(snapshot, meta, symbols, symbols_fresh, live,
+                                meta_fresh, has_meta, observer, can_control,
+                                controls, static_cast<Nanos>(ui_now), prefs);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("TwoLeg", nullptr, two_flags)) {
@@ -3686,9 +3889,9 @@ void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 prefs.strategy = 1;
                 prefs.dirty = true;
             }
-            draw_strategy_panel(snapshot, meta, live, meta_fresh, has_meta,
-                                observer, can_control, controls,
-                                static_cast<Nanos>(ui_now), prefs);
+            draw_strategy_panel(snapshot, meta, symbols, symbols_fresh, live,
+                                meta_fresh, has_meta, observer, can_control,
+                                controls, static_cast<Nanos>(ui_now), prefs);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

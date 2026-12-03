@@ -34,6 +34,7 @@ enum class ConnectionKind : std::int32_t {
     Mt5    = 0,
     CTrade = 1,
     Fix44  = 2,
+    Mt4    = 3,   // MT4 terminal server list (servers.ini / *.srv)
 };
 
 const char* connection_kind_name(ConnectionKind kind) noexcept;
@@ -55,6 +56,9 @@ struct ServerScan {
     std::size_t bytes_read = 0;
     bool        binary = false;    // binary/UTF-16 extraction was used
     bool        truncated = false; // entry cap hit
+    // Kind stamped on every produced row. Set by the caller (MT5 export vs MT4
+    // servers.ini) so one parser can serve both terminals.
+    ConnectionKind kind = ConnectionKind::Mt5;
 };
 
 // Upper bounds are part of the fail-closed contract.
@@ -62,13 +66,23 @@ constexpr std::size_t kServerScanMaxBytes = 8u * 1024u * 1024u;
 constexpr std::size_t kCatalogueMaxEntries = 512;
 constexpr std::size_t kCatalogueMaxFileBytes = 256u * 1024u;
 
-// Scan an MT5 servers.dat (binary) / INI / plain list export. The leaf name is
-// refused when it looks like an account, login, credential, password, secret
-// or token store, so an accidental accounts.dat pick never reaches the parser.
+// Scan a terminal server export. The leaf name is refused when it looks like
+// an account, login, credential, password, secret or token store, so an
+// accidental accounts.dat pick never reaches the parser.
+//
+// `kind` tags every produced row: ConnectionKind::Mt5 for an MT5 export,
+// ConnectionKind::Mt4 for an MT4 servers.ini / *.srv. The old name
+// scan_mt5_server_file is kept as a thin wrapper (kind = Mt5) so existing
+// callers and tests stay valid.
+bool scan_server_file(const std::string& path, ConnectionKind kind,
+                      ServerScan& out, std::string* error = nullptr);
 bool scan_mt5_server_file(const std::string& path, ServerScan& out,
                           std::string* error = nullptr);
 
 // Same parser over already-loaded text (tests / clipboard import).
+bool scan_server_text(std::string_view text, std::string_view source_leaf,
+                      ConnectionKind kind, ServerScan& out,
+                      std::string* error = nullptr);
 bool scan_mt5_server_text(std::string_view text,
                           std::string_view source_leaf,
                           ServerScan& out, std::string* error = nullptr);
@@ -92,6 +106,7 @@ struct CatalogueFilter {
     bool        mt5 = true;
     bool        ctrade = true;
     bool        fix44 = true;
+    bool        mt4 = true;
     bool        trade_only = false;
     bool        reachable_only = false; // latency_ms >= 0
 };
@@ -138,6 +153,7 @@ struct TradeReadiness {
 };
 
 TradeReadiness check_mt5_trade_readiness(const Mt5Profile& profile);
+TradeReadiness check_mt4_trade_readiness(const Mt4Profile& profile);
 TradeReadiness check_ctrade_trade_readiness(const CTradeProfile& profile);
 
 // One bounded ASCII line for the UI/audit trail. Never contains passwords.
@@ -146,6 +162,8 @@ std::string trade_readiness_text(const TradeReadiness& readiness);
 // Prefill only routing fields. Existing endpoint ports, IDs and any password
 // stay untouched; a new profile keeps ProfileStore defaults.
 bool prefill_mt5_from_server(Mt5Profile& out, const DiscoveredServer& server,
+                             std::string* error = nullptr);
+bool prefill_mt4_from_server(Mt4Profile& out, const DiscoveredServer& server,
                              std::string* error = nullptr);
 bool prefill_ctrade_from_server(CTradeProfile& out,
                                 const DiscoveredServer& server,

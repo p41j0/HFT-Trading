@@ -33,10 +33,14 @@ Live-verified on demo accounts (2026-11-21..23):
   selection, all-venue execution-model overrides, Orders/Equity/Gap report
   views, baseline compare, CSV exports; no second `hft_mvp`). Commands remain
   two paths: Strategy Trading owns engine START TRADING / STOP TRADING (STOP
-  blocks new entries, is a graceful shutdown and never a flatten);
+  blocks new entries, is a graceful shutdown and never a flatten; a TwoLeg
+  START/STOP reaches both legs of the pair from one button);
   Processors owns per-engine START/STOP, Pause/Resume entries, and
-  press-and-hold FLATTEN
-  engine/PAIR/ALL.
+  press-and-hold FLATTEN engine/PAIR/ALL. The Strategy Trading symbol per leg
+  is a dropdown fed by the terminal's live Market Watch list (`LIST|SYMBOLS`
+  over the EA wire, the cFIX subscription keys on FIX legs, cached as
+  `LAST SEEN` when the engine is offline) — broker suffixes are read, never
+  guessed.
   S17 Copier, S18 Remote, S19 Clicker and S23 Alerts are not included. DPAPI-
   encrypted connection profiles are stored OUTSIDE the repo. Connections also carries
   **Catalogue (S1)**: analyze MT5 `servers.dat` / INI exports, filter and
@@ -85,14 +89,18 @@ When `Apply baseline at START` is checked, the UI writes the values to
 lot cap before prepending the values to its in-memory config; repo config files
 are never modified and the override contains no ports or passwords.
 
-**Catalogue (S1)** in Connections imports an MT5 `servers.dat` or INI export
-(bounded 8 MiB; credential-like file names are refused), filters by text/kind,
-sorts by name or measured latency, and prefills the MT5/cTrade forms with the
-**Use** action after guarding against unsaved editor fields. **Check** reports
-offline routing/profile readiness and lists live terminal or FIX Trades
-Discovery as deferred; **Ping** is an explicit TCP connect with no payload.
-Rows live in `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` outside the
-repo and never contain logins, passwords or latency values.
+**Catalogue (S1)** in Connections imports an MT5 `servers.dat` / `.dat` or an
+MT4 `servers.ini` / `.srv` export (bounded 8 MiB; credential-like file names
+are refused; the MT4 terminal's own `servers.ini` is stored encoded, so only
+an exported text file parses — the analyser fails closed and says so), filters
+by text/kind (MT5, cTrade, FIX 4.4, MT4), sorts by name or measured latency,
+and prefills the MT5/MT4/cTrade forms with the **Use** action after guarding
+against unsaved editor fields. **Check** reports offline routing/profile
+readiness and lists live terminal or FIX Trades Discovery as deferred;
+**Ping** is an explicit TCP connect with no payload. The analyser form lives
+inside the MT5 and MT4 sub-tabs, not the Catalogue tab. Rows live in
+`%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` outside the repo and
+never contain logins, passwords or latency values.
 
 **Connector SDK (S25)** in Connections is an offline breadth catalogue, not a
 live adapter switch. It lists all 41 WP7 connector pages plus the native

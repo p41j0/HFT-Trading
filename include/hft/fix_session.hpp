@@ -132,6 +132,11 @@ public:
     std::size_t poll(TickBuffer& sink) override;
 
     bool          subscribed() const noexcept { return state_ == State::Subscribed; }
+    // Wire-key -> symbol-name pairs actually subscribed (55= on the wire).
+    // The UI symbol picker uses this for FIX venues: cTrader/cFIX have no EA
+    // to answer LIST|SYMBOLS, so the subscription list is the live symbol set.
+    const std::vector<std::pair<std::string, std::string>>&
+    subscribed_symbols() const noexcept { return cfg_.symbols; }
     std::uint64_t frames_rx() const noexcept { return frames_rx_; }
     std::uint64_t snaps_rx() const noexcept { return snaps_rx_; }
     std::uint64_t gaps() const noexcept { return gaps_; }

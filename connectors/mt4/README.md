@@ -6,7 +6,7 @@ This directory holds the MetaTrader 4 counterpart of the MT5 EA bridge:
   `TcpSource` (slow feed, default port `20003`).
 - `MqlTradeExecutor.mq4` - TCP client for `EaOrderVenue` (default port
   `21003`), with `ORDER`, `PROTECT`, `CANCEL`, `AUDIT`, `SPEC`, `AUTH`,
-  `REPORT`, `POS` and `AUDITEND`.
+  `REPORT`, `POS`, `AUDITEND` and `LIST|SYMBOLS`.
 
 The wire format is the same one documented in
 [`include/hft/ea_executor.hpp`](../../include/hft/ea_executor.hpp) and in the
@@ -119,6 +119,10 @@ is the default.
   `recv` every timer tick. A graceful engine shutdown is seen as `recv == 0`
   and triggers reconnect. Before this fix `FIONREAD == 0` also covered EOF, so
   the EA stayed attached to a dead socket until the chart was reloaded.
+- `LIST|SYMBOLS` answers `SYMBOL|<name>` for every Market Watch symbol plus
+  `SYMBOLEND|<count>` (always sent, `0` = empty list; capped at 512). The
+  engine publishes this list for the Strategy Trading symbol dropdown, so
+  broker suffixes (`XAUUSDs`, `EURUSD.ecn`) are offered instead of guessed.
 
 ## Security
 
