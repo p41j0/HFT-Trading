@@ -69,3 +69,4 @@ slow-unit-*
 
 # gcov intermediate files (leak into CWD when running gcov from root)
 *.gcov
+build_*/
