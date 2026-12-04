@@ -99,28 +99,44 @@ jobs:
       - name: Install ONNX Runtime
         run: |
           set -euo pipefail
-          # Try a few known-good releases so a single bad/short-lived asset URL
-          # cannot fail the whole gate. Each release ships
-          # onnxruntime-linux-x64-<VER>.tgz (CPU).
-          got=""
-          for ORT_VER in 1.17.3 1.17.0 1.16.3; do
-            url="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
-            echo "trying ${url}"
-            if curl -fsSL -o /tmp/ort.tgz "${url}"; then
-              tar -xzf /tmp/ort.tgz -C /tmp
-              sudo rm -rf /opt/onnxruntime
-              sudo mv "/tmp/onnxruntime-linux-x64-${ORT_VER}" /opt/onnxruntime
-              got="${ORT_VER}"
-              break
-            fi
+          # Assemble a minimal ONNX Runtime SDK without relying on the
+          # GitHub-release tarballs (those asset URLs 404 for this project, so
+          # the earlier release-download approach failed on the runner):
+          #   * shared lib  -> official PyPI wheel (CPU, manylinux x86_64)
+          #   * C/C++ headers -> jsDelivr mirror of the matching repo tag
+          # Only the .so is used from the wheel (we never import it), so the
+          # wheel's CPython ABI tag does not matter; python3 -m zipfile just
+          # extracts it. Matches the locally verified build (ORT 1.32.0).
+          ORT_VER=1.32.0
+          mkdir -p /tmp/ortlib /opt/onnxruntime/include /opt/onnxruntime/lib
+          # 1) wheel -> libonnxruntime.so
+          wheel_url=$(python3 - "$ORT_VER" <<'PY'
+          import json, sys, urllib.request
+          ver = sys.argv[1]
+          d = json.load(urllib.request.urlopen(
+              f"https://pypi.org/pypi/onnxruntime/{ver}/json"))
+          for u in d["urls"]:
+              n = u["filename"]
+              if "manylinux" in n and "x86_64" in n and "cp3" in n:
+                  print(u["url"]); break
+          PY
+          )
+          echo "wheel: $wheel_url"
+          curl -fsSL -o /tmp/ort.whl "$wheel_url"
+          python3 -m zipfile -e /tmp/ort.whl /tmp/ortlib
+          so=$(find /tmp/ortlib -name 'libonnxruntime.so.*' | head -1)
+          echo "so: $so"
+          sudo cp "$so" /opt/onnxruntime/lib/
+          sudo ln -sf "$(basename "$so")" /opt/onnxruntime/lib/libonnxruntime.so
+          sudo ln -sf "$(basename "$so")" /opt/onnxruntime/lib/libonnxruntime.so.1
+          # 2) headers from jsDelivr (same tag), core/session set
+          base="https://cdn.jsdelivr.net/gh/microsoft/onnxruntime@v${ORT_VER}/include/onnxruntime/core/session"
+          for h in onnxruntime_c_api.h onnxruntime_cxx_api.h onnxruntime_cxx_inline.h \
+                   onnxruntime_error_code.h onnxruntime_float16.h onnxruntime_ep_c_api.h; do
+            curl -fsSL -o "/opt/onnxruntime/include/$h" "$base/$h"
           done
-          if [ -z "${got}" ]; then
-            echo "could not download any ONNX Runtime linux-x64 release" >&2
-            exit 1
-          fi
-          echo "installed ONNX Runtime ${got}"
           test -f /opt/onnxruntime/include/onnxruntime_cxx_api.h
-          ls /opt/onnxruntime/lib
+          ls -la /opt/onnxruntime/lib /opt/onnxruntime/include
       - name: Configure with ONNX
         run: |
           set -euo pipefail
@@ -139,4 +155,6 @@ jobs:
       - name: Build
         run: cmake --build build_onnx -j
       - name: Tests
+        env:
+          LD_LIBRARY_PATH: /opt/onnxruntime/lib
         run: ctest --test-dir build_onnx --output-on-failure
