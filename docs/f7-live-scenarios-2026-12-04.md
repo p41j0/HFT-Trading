@@ -38,12 +38,24 @@ CLOSE combined_gap both -> A pos=0.00 +$0.21, B pos=0.00 -$0.24
 ```
 Both legs flat; net -$0.03 (pair spread).
 
-### Scenario 3 — TwoLeg MT4 vs MT4 — INVALID (engine fail-closed) 
-Both saved MT4 profiles (MT4-A / MT4-B) are the **same Exness account**
-(login 70711965 / Exness-Trial9). The engine correctly refused:
+### Scenario 3 — TwoLeg MT4 vs MT4 — PASS (after assigning two distinct accounts)
+First attempt was correctly refused: both saved MT4 profiles shared the Exness
+account (login 70711965), and the engine enforces
 `FATAL profile: legs A and B use the same broker account; TwoLeg needs two accounts`.
-This is the intended guard, not a failure. A second, distinct MT4 account is
-required to run a genuine MT4↔MT4 pair.
+
+The terminals were then re-assigned to distinct accounts and `MT4-B.json`
+updated to match reality (it was stale):
+- MT4-A / 21006 / feeder 20006 = **Exness-Trial9 70711965** (Octa MT4, XAUUSD 3-digit)
+- MT4-B / 21005 / feeder 20005 = **ICMarketsSC-Demo04 44980411** (FBS MT4, XAUUSD 2-digit)
+
+Config `config/live_s3_twoleg_mt4_mt4.json` (`--mt4-profile-a=MT4-A --mt4-profile-b=MT4-B`):
+```
+SPEC [XAUUSD/A] digits=3 point=0.001 (Exness)   SPEC [XAUUSD/B] digits=2 point=0.01 (ICMarkets)
+FILLED A @3722.719 / FILLED B @3722.86  -> PAIR locked 1000000/2000000
+CLOSE combined_gap both -> A pos=0.00 +$1.15, B pos=0.00 -$1.12
+```
+Both MT4 legs flat; per-leg digits correct (A 3dp, B 2dp). AUDIT 21005 and
+21006 both `AUDITEND|XAUUSD|0|0.00`.
 
 ### Scenario 4 — TwoLeg MT5 (TradeQuo) vs MT4 (Exness) — PASS
 Config `config/live_s4_twoleg_mt5_mt4.json` (`--mt5-profile-a=MT5-A`, `--mt4-profile-b=MT4-A`).
@@ -85,7 +97,10 @@ No orphan positions on any terminal.
 
 ## Verdict
 
-**3 of 4 scenarios executed a full OPEN→FILLED→CLOSE round trip on live demo
-accounts, all flat afterwards; the 4th is correctly refused by the
-two-distinct-accounts guard.** Execution across MT4, MT5, and cross-platform
+**All 4 scenarios executed a full OPEN→FILLED→CLOSE round trip on live demo
+accounts, all flat afterwards (AUDIT 0 positions on 21003/21004/21005/21006).**
+Scenario 3 required assigning two distinct MT4 accounts; the engine's
+two-distinct-accounts guard first refused the same-account attempt (correct
+fail-closed behavior), then the pair traded cleanly once MT4-B was set to
+ICMarketsSC-Demo04 44980411. Execution across MT4, MT5, and cross-platform
 MT5↔MT4 is proven with per-venue native symbol names and per-leg digit scales.
