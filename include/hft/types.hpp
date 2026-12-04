@@ -37,25 +37,29 @@ inline Px parse_px(const char* s, std::size_t len) noexcept {
         neg = s[i] == '-';
         ++i;
     }
-    Px intpart = 0;
+    // Accumulate in unsigned to avoid signed-overflow UB on hostile input
+    // (e.g. "-9223372036854775808" or a 30-digit integer). Unsigned wraparound
+    // is defined; the value is meaningless for such inputs but must not trap.
+    std::uint64_t intpart = 0;
     while (i < len && s[i] >= '0' && s[i] <= '9') {
-        intpart = intpart * 10 + (s[i] - '0');
+        intpart = intpart * 10u + static_cast<std::uint64_t>(s[i] - '0');
         ++i;
     }
-    Px frac = 0;
+    std::uint64_t frac = 0;
     int digits = 0;
     if (i < len && s[i] == '.') {
         ++i;
         while (i < len && s[i] >= '0' && s[i] <= '9' && digits < 8) {
-            frac = frac * 10 + (s[i] - '0');
+            frac = frac * 10u + static_cast<std::uint64_t>(s[i] - '0');
             ++digits;
             ++i;
         }
         while (i < len && s[i] >= '0' && s[i] <= '9') ++i; // beyond 8: skip
     }
-    for (int d = digits; d < 8; ++d) frac *= 10;
-    const Px v = intpart * PX_SCALE + frac;
-    return neg ? -v : v;
+    for (int d = digits; d < 8; ++d) frac *= 10u;
+    std::uint64_t v = intpart * static_cast<std::uint64_t>(PX_SCALE) + frac;
+    if (neg) v = ~v + 1u; // two's-complement negate on unsigned (defined)
+    return static_cast<Px>(v);
 }
 
 inline Px parse_px(const std::string& s) noexcept {
@@ -72,21 +76,23 @@ inline bool parse_lots(const char* s, std::size_t len, Lots& out) noexcept {
         neg = s[i] == '-';
         ++i;
     }
-    Lots intpart = 0;
+    // Unsigned accumulation to avoid signed-overflow UB on hostile input; see
+    // parse_px. Two's-complement negation on unsigned is defined.
+    std::uint64_t intpart = 0;
     bool any     = false;
     while (i < len && s[i] >= '0' && s[i] <= '9') {
-        intpart = intpart * 10 + (s[i] - '0');
+        intpart = intpart * 10u + static_cast<std::uint64_t>(s[i] - '0');
         any = true;
         ++i;
     }
-    Lots frac = 0;
+    std::uint64_t frac = 0;
     int digits = 0;
     bool overflow_tail = false;
     if (i < len && s[i] == '.') {
         ++i;
         while (i < len && s[i] >= '0' && s[i] <= '9') {
             if (digits < 2) {
-                frac = frac * 10 + (s[i] - '0');
+                frac = frac * 10u + static_cast<std::uint64_t>(s[i] - '0');
                 ++digits;
             } else if (s[i] != '0') {
                 overflow_tail = true; // sub-micro-lot precision: reject
@@ -95,9 +101,10 @@ inline bool parse_lots(const char* s, std::size_t len, Lots& out) noexcept {
         }
     }
     if (!any || overflow_tail) return false;
-    for (int d = digits; d < 2; ++d) frac *= 10;
-    const Lots v = intpart * LOT_SCALE + frac;
-    out = neg ? -v : v;
+    for (int d = digits; d < 2; ++d) frac *= 10u;
+    std::uint64_t v = intpart * static_cast<std::uint64_t>(LOT_SCALE) + frac;
+    if (neg) v = ~v + 1u;
+    out = static_cast<Lots>(v);
     return true;
 }
 
@@ -116,11 +123,15 @@ inline Lots parse_lots_lenient(const std::string& s) noexcept {
 // Px -> printable decimal string (trailing zeros trimmed).
 inline std::string px_to_string(Px v) {
     const bool neg = v < 0;
-    const Px   a   = neg ? -v : v;
+    // Magnitude via unsigned two's-complement so INT64_MIN does not trap on
+    // negation (defined overflow only in unsigned).
+    const std::uint64_t a =
+        neg ? (~static_cast<std::uint64_t>(v) + 1u)
+            : static_cast<std::uint64_t>(v);
     char buf[40];
-    std::snprintf(buf, sizeof(buf), "%s%lld.%08lld", neg ? "-" : "",
-                  static_cast<long long>(a / PX_SCALE),
-                  static_cast<long long>(a % PX_SCALE));
+    std::snprintf(buf, sizeof(buf), "%s%llu.%08llu", neg ? "-" : "",
+                  static_cast<unsigned long long>(a / PX_SCALE),
+                  static_cast<unsigned long long>(a % PX_SCALE));
     std::string s(buf);
     while (s.back() == '0') s.pop_back();
     if (s.back() == '.') s.pop_back();
@@ -131,11 +142,13 @@ inline std::string px_to_string(Px v) {
 // Lots -> printable lots string ("0.01", "1.00", "-0.01").
 inline std::string lots_to_string(Lots micro) {
     const bool neg = micro < 0;
-    const Lots a   = neg ? -micro : micro;
+    const std::uint64_t a =
+        neg ? (~static_cast<std::uint64_t>(micro) + 1u)
+            : static_cast<std::uint64_t>(micro);
     char buf[24];
-    std::snprintf(buf, sizeof(buf), "%s%lld.%02lld", neg ? "-" : "",
-                  static_cast<long long>(a / LOT_SCALE),
-                  static_cast<long long>(a % LOT_SCALE));
+    std::snprintf(buf, sizeof(buf), "%s%llu.%02llu", neg ? "-" : "",
+                  static_cast<unsigned long long>(a / LOT_SCALE),
+                  static_cast<unsigned long long>(a % LOT_SCALE));
     return buf;
 }
 

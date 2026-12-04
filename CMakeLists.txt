@@ -39,13 +39,16 @@ if(HFT_COVERAGE AND NOT MSVC)
     add_link_options(--coverage)
 endif()
 
+# ONNX Runtime detection. The target (hft_core) is defined further below, so
+# only DETECT here and store the result; the HFT_HAS_ONNX define / include /
+# link are applied right after add_library(hft_core ...) below. Applying them
+# here would fail configure ("target hft_core is not built by this project").
+set(HFT_ONNX_FOUND FALSE)
 if(HFT_ENABLE_ONNX)
     find_path(ONNX_INCLUDE_DIR onnxruntime_cxx_api.h)
     find_library(ONNX_LIBRARY NAMES onnxruntime)
     if(ONNX_INCLUDE_DIR AND ONNX_LIBRARY)
-        target_compile_definitions(hft_core PUBLIC HFT_HAS_ONNX)
-        target_include_directories(hft_core PUBLIC ${ONNX_INCLUDE_DIR})
-        target_link_libraries(hft_core PUBLIC ${ONNX_LIBRARY})
+        set(HFT_ONNX_FOUND TRUE)
         message(STATUS "ONNX Runtime: ${ONNX_LIBRARY}")
     else()
         message(WARNING "HFT_ENABLE_ONNX set but onnxruntime not found - JSON only")
@@ -115,6 +118,12 @@ target_include_directories(hft_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hft_core PUBLIC mbedtls_vendored)
 if(WIN32)
     target_link_libraries(hft_core PUBLIC crypt32) # DPAPI (connections passwords)
+endif()
+# ONNX Runtime applied here, after the target exists (see detection block above).
+if(HFT_ONNX_FOUND)
+    target_compile_definitions(hft_core PUBLIC HFT_HAS_ONNX)
+    target_include_directories(hft_core PUBLIC ${ONNX_INCLUDE_DIR})
+    target_link_libraries(hft_core PUBLIC ${ONNX_LIBRARY})
 endif()
 
 # ----------------------------------------------------------------------------

@@ -48,6 +48,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -4614,6 +4615,33 @@ int main() {
         CHECK(hft::parse_security_list(no_tail, &nt));
         CHECK(nt.entries.size() == 1);
         CHECK(nt.entries[0].first == "41" && nt.entries[0].second == "XAUUSD");
+    }
+
+    // 44d. Fixed-point parsers must not trap on extreme input. libFuzzer/UBSan
+    // found signed-overflow and "negation of INT64_MIN" UB; the parsers now
+    // accumulate in unsigned and negate two's-complement (defined). These must
+    // run cleanly under ASan/UBSan (CI fuzz gate) and not crash.
+    {
+        // INT64_MIN as a Px literal: negation must be UB-free.
+        const Px  minpx = hft::parse_px("-9223372036854775808", 20);
+        (void)minpx;  // value is implementation-defined for overflow but no trap
+        const Px  minpx2 = hft::parse_px("-9223372036854775808.0", 22);
+        (void)minpx2;
+        // INT64_MIN as Lots.
+        Lots lv = 0;
+        (void)hft::parse_lots("-9223372036854775808", 20, lv);
+        // Formatting the most-negative value must not negate-trap.
+        const std::string s1 = hft::px_to_string(std::numeric_limits<Px>::min());
+        const std::string s2 =
+            hft::lots_to_string(std::numeric_limits<Lots>::min());
+        CHECK(s1.rfind("-", 0) == 0);           // sign preserved
+        CHECK(s2.rfind("-", 0) == 0);
+        // Normal values still parse/format exactly (no regression).
+        CHECK(hft::parse_px("1.08500", 7) == 108500000);
+        CHECK(hft::px_to_string(108500000) == "1.085");
+        Lots ok = 0;
+        CHECK(hft::parse_lots("0.01", 4, ok) && ok == 1);
+        CHECK(hft::lots_to_string(1) == "0.01");
     }
 
     // 45. TwoLeg account identity: login + server, server case-insensitive.
