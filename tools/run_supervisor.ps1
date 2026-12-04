@@ -5,11 +5,11 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File tools\run_supervisor.ps1 `
-#       -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe `
+#       -Config config\cfix_multiasset_live.json -Engine build_release\Release\hft_mvp.exe `
 #       -Ui build_release\Release\hft_ui.exe
 param(
   [string]$Engine = "build_release\Release\hft_mvp.exe",
-  [string]$Config = "config\oneleg_xauusd.json",
+  [string]$Config = "config\cfix_multiasset_live.json",
   [string]$Ui = "",
   [string]$LogDir = "logs",
   [int]$MaxLogMB = 64,

@@ -45,7 +45,7 @@ absolute shift is host/run variance, not a code regression.)
 - `--check-config` 13/13 exit 0 (valid).
 - invalid `<SYM>.point=0` → exit **2**.
 - `cfix_symbol`/`symbols` count mismatch → exit **2**.
-- `oneleg_xauusd.json` per-symbol points unchanged and correct (XAUUSD 0.01,
+- `cfix_multiasset_live.json` per-symbol points unchanged and correct (XAUUSD 0.01,
   FX 0.00001, USDJPY 0.001, BTCUSD 0.1, ETHUSD 0.01); `security_list=yes`.
 
 ## Hygiene

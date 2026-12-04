@@ -952,7 +952,7 @@ struct UiOptions {
     int  start_tab = 0;
     int  span_sec = 60;
     int  ws_view = WsView_Overview;
-    char bt_config[512] = "config/oneleg_xauusd.json";
+    char bt_config[512] = "config/cfix_multiasset_live.json";
     char bt_ticks[512] = "ticks";
     char trace_dir[512] = "state/trace";
     bool   bt_model_override = false;

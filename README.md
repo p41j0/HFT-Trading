@@ -126,14 +126,14 @@ directory; an explicitly supplied missing file is fatal (exit `2`):
 
 ```bat
 cd /d C:\workspace\hft-platform\build_release\Release
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json --check-config
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json
 ```
 
 Named profiles can be selected by argument instead of the legacy DPAPI store:
 
 ```bat
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json ^
   --symbol=XAUUSDs --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 

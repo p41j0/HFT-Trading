@@ -77,7 +77,7 @@ new code.
 - Per-symbol `<SYM>.point` overrides the global point; all engine-scoped math
   (spread, gap, TP/SL, PnL points, vol filter, exec offsets) uses
   `eng->point_px`. `resolve_symbol_point_px()` / `point_px_digits()` helpers
-  with unit tests. `oneleg_xauusd.json` carries 10 instruments with broker-true
+  with unit tests. `cfix_multiasset_live.json` carries 10 instruments with broker-true
   points.
 
 ### Execution symbol alias

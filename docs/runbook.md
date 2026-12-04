@@ -83,8 +83,8 @@ cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****
 set EA_AUTH_TOKEN=****        rem optional; must match EA input InpAuthToken
 set METRICS_TOKEN=****        rem optional
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json --check-config
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json > ..\..\logs\run.log 2>&1
 ```
 
 `--check-config` is a preflight: it prints CWD, resolved config/risk paths,
@@ -102,7 +102,7 @@ over `CFIXAPI_PASSWORD`; env is the fallback when the profile password is
 empty):
 
 ```bat
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json ^
   --symbol=XAUUSDs --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
@@ -123,13 +123,13 @@ Relative paths resolve against the **CWD**, not the exe:
 
 | CWD | `--config` |
 |---|---|
-| repo root | `config\oneleg_xauusd.json` |
-| `build` | `..\config\oneleg_xauusd.json` |
-| `build\Release` | `..\..\config\oneleg_xauusd.json` |
-| `build_release\Release` | `..\..\config\oneleg_xauusd.json` |
+| repo root | `config\cfix_multiasset_live.json` |
+| `build` | `..\config\cfix_multiasset_live.json` |
+| `build\Release` | `..\..\config\cfix_multiasset_live.json` |
+| `build_release\Release` | `..\..\config\cfix_multiasset_live.json` |
 
 Running from `build\Release` with `..\config` looks for
-`build\config\oneleg_xauusd.json`, which does not exist.
+`build\config\cfix_multiasset_live.json`, which does not exist.
 
 3. Start `hft_ui.exe` before or after the engine. Its bridge readers retry
    every 500 ms, so a UI-first launch attaches without a restart:
@@ -146,8 +146,8 @@ hft_ui.exe
    - `ea audit :21003 <SYM>|<count>|<net>` appears periodically — this is the
      terminal ground truth used for reconciliation.
 
-Example configs: `config/oneleg_xauusd.json` (cFIX fast + TradeQuo MT5 slow),
-`config/twoleg_live.json` (two MT5 brokers, hedge pairs).
+Example configs: `config/cfix_multiasset_live.json` (cFIX fast + TradeQuo MT5 slow),
+`config/twoleg_multi_live.json` (two MT5 brokers, hedge pairs).
 
 ## 3b. Supervisor & persistence
 
@@ -158,7 +158,7 @@ Example configs: `config/oneleg_xauusd.json` (cFIX fast + TradeQuo MT5 slow),
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools
 un_supervisor.ps1 ^
-  -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe ^
+  -Config config\cfix_multiasset_live.json -Engine build_release\Release\hft_mvp.exe ^
   -Ui build_release\Release\hft_ui.exe
 ```
 

@@ -121,9 +121,9 @@ Semua dijalankan ulang setelah perbaikan terakhir.
 | Test inti | `hft_tests.exe` | **ALL TESTS PASSED** |
 | Test roadmap | `hft_tests_roadmap.exe` | **ALL ROADMAP TESTS PASSED** |
 | Chaos EA | `python tools/chaos_test.py ...` | **PASSED**: entries / probe / no_fill |
-| Backtest sintetis | `hft_backtest config/oneleg_xauusd.json ticks/synth_xau.tfx` | **PASS**: 2400 tick, 3 trade, net -10.14, maxDD 12.22, Sharpe -1.24; CSV+JSON tertulis |
+| Backtest sintetis | `hft_backtest config/cfix_multiasset_live.json ticks/synth_xau.tfx` | **PASS**: 2400 tick, 3 trade, net -10.14, maxDD 12.22, Sharpe -1.24; CSV+JSON tertulis |
 | Compliance chain | `hft_compliance --verify state/compliance/orders.csv` | **CHAIN OK (6 events)** |
-| Export kepatuhan | `hft_compliance config/oneleg_xauusd.json state/compliance/orders.csv` | rts_transactions.csv, best_execution.csv tertulis |
+| Export kepatuhan | `hft_compliance config/cfix_multiasset_live.json state/compliance/orders.csv` | rts_transactions.csv, best_execution.csv tertulis |
 | Benchmark | `hft_bench.exe 200000` | parse_px 23.9 ns; parse_lots 33.4 ns; momentum 40.4 ns; risk 230 ns; EA cmd 510 ns; TickBuffer 22.4 ns (semua KPI CPU < batas) |
 | GCC 11 Release | `cmake ... build_gcc && ctest` | **2/2 passed** |
 | ASan+UBSan | `cmake ... build_asan -DHFT_SANITIZE=ON && ctest` | **2/2 passed**, 0 sanitizer report |
@@ -172,7 +172,7 @@ cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****          rem hanya dari env, jangan ditulis ke config
 set EA_AUTH_TOKEN=****            rem opsional, samakan dengan InpAuthToken
 set METRICS_TOKEN=****            rem opsional
-hft_mvp.exe ..\..\config\oneleg_xauusd.json
+hft_mvp.exe ..\..\config\cfix_multiasset_live.json
 ```
 
 Setelah `SYSTEM entries ENABLED` dan EA connected:
@@ -201,7 +201,7 @@ port/simbol EA). Pada `WATCHDOG no-fill`, tidak perlu intervensi manual kecuali
 
 ```bat
 hft_compliance --verify state\compliance\orders.csv
-hft_compliance config\oneleg_xauusd.json state\compliance\orders.csv
+hft_compliance config\cfix_multiasset_live.json state\compliance\orders.csv
 ```
 
 `--verify` mencetak `CHAIN OK (N events)` atau lokasi baris yang rusak. Mode kedua
@@ -213,7 +213,7 @@ Isi `MIFID_BUYER_ID` / `MIFID_SELLER_ID` (LEI) di environment untuk export nyata
 ```bat
 python tools\make_ticks.py --out ticks\synth_xau.tfx --symbol XAUUSDs ^
   --minutes 5 --rate 4 --lag-sec 0.6 --vol-per-sqrt-sec 0.6 --seed 11
-hft_backtest.exe config\oneleg_xauusd.json ticks\synth_xau.tfx
+hft_backtest.exe config\cfix_multiasset_live.json ticks\synth_xau.tfx
 hft_bench.exe 200000
 python tools\chaos_test.py --engine build_release\Release\hft_mvp.exe ^
   --config config\chaos_replay.json

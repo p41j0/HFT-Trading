@@ -47,8 +47,8 @@ struct ConnectionsPrefs {
     // changing the strategy symbol clears A/B so an old venue name cannot
     // silently remap the new instrument.
     std::string wire_base_symbol;
-    std::string engine_cfg_one = "config/oneleg_xauusd.json";
-    std::string engine_cfg_two = "config/twoleg_live.json";
+    std::string engine_cfg_one = "config/cfix_multiasset_live.json";
+    std::string engine_cfg_two = "config/twoleg_multi_live.json";
     bool        dirty = false;
     StrategyBaseline baseline;
 };

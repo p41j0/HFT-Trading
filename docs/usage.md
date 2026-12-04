@@ -90,8 +90,8 @@ attach/quote/fill/PROTECT/STOP, serta hasil PROTECT accept/reject; MT4 juga
 partial close dan pending expiry; loopback).
 
 Contoh config siap pakai:
-- `config/oneleg_xauusd.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
-- `config/twoleg_live.json` — TwoLeg hedge BTCUSD/DOGUSD 2 broker
+- `config/cfix_multiasset_live.json` — OneLeg cFIX XAUUSD (id 41) — **live-verified**
+- `config/twoleg_multi_live.json` — TwoLeg hedge BTCUSD/DOGUSD 2 broker
 - `config/backtest_replay.json` — replay untuk backtester
 - `config/chaos_replay.json` — skenario chaos (UDP + EA kehilangan REPORT pertama)
 
@@ -718,7 +718,7 @@ attach tiap 500 ms; tidak perlu menutup UI. Profil FIX 4.4 sengaja
 Argumen engine ekuivalen (tanpa UI):
 
 ```bat
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --symbol=XAUUSDs ^
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json --symbol=XAUUSDs ^
   --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
@@ -836,14 +836,14 @@ cd /d C:\workspace\hft-platform\build_release\Release
 set CFIXAPI_PASSWORD=****
 set EA_AUTH_TOKEN=****            rem optional; same as InpAuthToken
 set METRICS_TOKEN=****           rem optional
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json --check-config
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json > ..\..\logs\run.log 2>&1
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json --check-config
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json > ..\..\logs\run.log 2>&1
 ```
 
 Untuk profil bernama:
 
 ```bat
-hft_mvp.exe --config=..\..\config\oneleg_xauusd.json ^
+hft_mvp.exe --config=..\..\config\cfix_multiasset_live.json ^
   --mt5-profile-a="TradeQuo A" --ctrade-profile="ICM cFIX"
 ```
 
@@ -1020,7 +1020,7 @@ jadi penyuntingan/penyisipan terdeteksi saat verifikasi.
 
 ```bat
 hft_compliance --verify state\compliance\orders.csv
-hft_compliance config\oneleg_xauusd.json state\compliance\orders.csv
+hft_compliance config\cfix_multiasset_live.json state\compliance\orders.csv
 ```
 
 - `--verify` → `CHAIN OK (N events)` atau lokasi pelanggaran.
@@ -1079,7 +1079,7 @@ python tools\make_ticks.py --out ticks\synth_xau.tfx --symbol XAUUSDs ^
   --minutes 5 --rate 4 --lag-sec 0.6 --vol-per-sqrt-sec 0.6 --seed 11
 
 rem replay
-hft_backtest.exe config\oneleg_xauusd.json ticks\synth_xau.tfx
+hft_backtest.exe config\cfix_multiasset_live.json ticks\synth_xau.tfx
 ```
 
 Output: ringkasan konsol (trades, pairs, win rate, gross/fees/net, max DD,
@@ -1177,7 +1177,7 @@ order-encode < 1 µs — semuanya lulus untuk komponen CPU.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\run_supervisor.ps1 `
-  -Config config\oneleg_xauusd.json -Engine build_release\Release\hft_mvp.exe `
+  -Config config\cfix_multiasset_live.json -Engine build_release\Release\hft_mvp.exe `
   -Ui build_release\Release\hft_ui.exe
 ```
 

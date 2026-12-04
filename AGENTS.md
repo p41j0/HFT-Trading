@@ -5,6 +5,29 @@ constraints, not suggestions. They exist because this is a trading engine: a
 "green" test run that is actually mis-scaled or wire-breaking is worse than a
 red one.
 
+## Repo map (where things live)
+
+- `src/` — engine, one domain per subdir: `market_data/`, `strategy/`,
+  `execution/`, `risk/`, `config/`, `ui/`, `persistence/`, `compliance/`,
+  `metrics/`. `src/main.cpp` is the (large) engine entry; CLI + wiring live here.
+- `include/hft/` — public headers (the `hft::` API). Frozen shm/wire types are
+  here; do not reorder/shrink them (see Contract freeze).
+- `apps/` — entrypoints: `apps/ui/` is the ImGui desktop UI; `apps/backtest`,
+  `apps/compliance` are separate tools.
+- `tests/` — custom `CHECK()` suites (8 ctest targets; see Build & test).
+- `config/` — runnable engine configs. **Read `config/README.md` before picking
+  one**; names encode mode/venue/purpose. `risk_limits.json` is loaded from the
+  config's own directory.
+- `models/` — ML model files loaded relative to repo root.
+- `connectors/mt5`, `connectors/mt4` — MQL EA sources (+ compiled `.ex5`/`.ex4`).
+  Wire changes require a manual MetaEditor recompile.
+- `fuzz/` — libFuzzer harness + seed corpus.
+- `third_party/` — vendored (mbedtls, imgui, ...). Do not edit.
+- `docs/` — **start at `docs/INDEX.md`**. Pipeline reports under
+  `docs/pipeline/YYYY-MM/`.
+- `build_release/`, `build_gcc/`, `build_asan/`, `build_fuzz/`, `build_onnx/` —
+  generated build dirs (gitignored). Never commit or edit.
+
 ## Build & test (read this first)
 
 - **Always run tests from the repository root**, not from `build_release/`.
