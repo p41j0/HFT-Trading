@@ -108,14 +108,36 @@ struct FixSessionConfig {
     // R-08: wait for a ResendRequest answer before dropping the missing depth
     // levels and rebuilding the book from a fresh subscribe (ms).
     int           gap_timeout_ms = 2000;
+    // cTrader Security List (35=x/35=y): request the full symbol directory
+    // after logon. Populates name_by_key_ with official id->name map.
+    bool          cfix_security_list = false;
     // Multi-symbol subscription: (wire key on 55=, TickData.symbol name).
     // Empty -> use the single-symbol constructor arguments below.
     std::vector<std::pair<std::string, std::string>> symbols;
 };
 
+// Parsed cTrader Security List (FIX 35=y) header fields plus the repeating
+// 55/1007/1008 group. Kept free-standing so it is unit-testable without a
+// socket (F2-M2). Pointers may be null when the caller only needs the header.
+struct SecurityListParse {
+    std::string security_req_id;      // 320
+    std::string security_resp_id;     // 322
+    int         request_result = -1;  // 560 (0 = ok)
+    int         no_related_sym = 0;   // 146
+    // Repeating group, in wire order, de-duplicated by SecurityID (55) keeping
+    // the first occurrence: (id, name). name may be empty if 1007 was absent.
+    std::vector<std::pair<std::string, std::string>> entries;
+};
+
+// Single-pass parse of a 35=y Security List frame body. Accepts the raw frame
+// (SOH separated, may include 8=/9=/35= header). Returns true when the frame
+// is a well-formed Security List with result==0 and at least one entry; the
+// header fields are always filled for diagnostics. No allocation per tag.
+bool parse_security_list(const std::string& frame, SecurityListParse* out);
+
 // --- market data session ------------------------------------------------------
-// State machine: Disconnected -> connect+logon -> LogonSent -> subscribe on
-// 35=A ack -> Subscribed (35=W snapshots into the TickBuffer; heartbeats).
+// State machine: Disconnected -> connect+logon -> LogonSent -> SecurityListSent
+// (optional) -> Subscribed (35=W snapshots into the TickBuffer; heartbeats).
 // Reconnects with a short backoff after any failure or 35=5 logout.
 class TlsSocket; // S24: TLS transport lives in tls_socket.hpp (mbedTLS backend)
 class FixMarketDataSession final : public IMarketDataSource {
@@ -135,8 +157,9 @@ public:
     // Wire-key -> symbol-name pairs actually subscribed (55= on the wire).
     // The UI symbol picker uses this for FIX venues: cTrader/cFIX have no EA
     // to answer LIST|SYMBOLS, so the subscription list is the live symbol set.
+    // After Security List (35=y) discovery, this returns the official id->name map.
     const std::vector<std::pair<std::string, std::string>>&
-    subscribed_symbols() const noexcept { return cfg_.symbols; }
+    subscribed_symbols() const noexcept { return subscribed_symbols_; }
     std::uint64_t frames_rx() const noexcept { return frames_rx_; }
     std::uint64_t snaps_rx() const noexcept { return snaps_rx_; }
     std::uint64_t gaps() const noexcept { return gaps_; }
@@ -148,10 +171,11 @@ public:
     static std::uint64_t total_gap_resyncs() noexcept;
 
 private:
-    enum class State { Disconnected, LogonSent, Subscribed };
+    enum class State { Disconnected, LogonSent, SecurityListSent, Subscribed };
 
     std::vector<std::string> header(const char* msg_type); // 35/34/49/50/52/56/57
     void connect_and_logon();
+    void request_security_list();
     void subscribe();
     void send_frame(std::vector<std::string> fields);
     void handle_frame(const std::string& frame, TickBuffer& sink);
@@ -164,10 +188,12 @@ private:
     std::string         symbol_name_;
     std::unordered_map<std::string, std::string> name_by_key_; // multi-symbol
     std::unordered_map<std::string, OrderBook<>>  books_;        // wire key -> L2
+    std::vector<std::pair<std::string, std::string>> subscribed_symbols_; // official id->name after Security List
     bool          gap_waiting_ = false;
     Nanos         gap_deadline_ns_ = 0;
     std::int64_t        out_seq_ = 1;   // 34= (141=Y resets both sides at logon)
     int                 md_req_seq_ = 0;
+    int                 sl_req_seq_ = 0;   // 320= SecurityReqID for 35=x
     std::uint64_t       frames_rx_ = 0;
     std::uint64_t       snaps_rx_  = 0;
     std::uint64_t       gaps_      = 0;

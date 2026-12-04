@@ -1,0 +1,83 @@
+# AGENTS.md — hft-platform
+
+Ground rules for any agent working in this repository. These are hard
+constraints, not suggestions. They exist because this is a trading engine: a
+"green" test run that is actually mis-scaled or wire-breaking is worse than a
+red one.
+
+## Build & test (read this first)
+
+- **Always run tests from the repository root**, not from `build_release/`.
+  Several tests load `models/...` and futures relative to CWD; running from the
+  build dir produces false failures.
+- Canonical gate (MSVC, the path CI uses):
+  ```
+  cmake --build build_release --config Release
+  ctest --test-dir build_release -C Release --output-on-failure
+  ```
+  `ctest` and `cmake` may not be on PATH; they live under
+  `...\BuildTools\...\CMake\bin\`.
+- The test harness is a **custom `CHECK()` macro**, not GTest. Do not assume
+  `TEST()`/`gtest`. New test cases go in `tests/*.cpp` and use `CHECK(...)`.
+- There are **8 ctest suites**: `core, provider_registry, strategy_instance,
+  connection_catalogue, connector_catalogue, roadmap, stop_acceptance,
+  pair_start_acceptance`. The two `*_acceptance` suites spawn `hft_mvp.exe` and
+  need the config named in `CMakeLists.txt` (`chaos_replay.json`,
+  `twoleg_pair_test.json`). They bind loopback ports — **never run them while a
+  live engine is running** (port clash, flaky TIMEOUT).
+- Trust `ci.yml` + source over `docs/*.md` when they disagree (docs drift; e.g.
+  coverage floor is 60 per CI, older docs said 30).
+
+## Contract freeze (do NOT break without a version bump)
+
+The following are external contracts. Changing them in place breaks the UI or
+the MetaTrader EA, which cannot be tested in CI.
+
+- **Shared memory layouts** (magic + version are the contract):
+  - `hft_ui_bridge_v2` (`kUiBridgeMagic` HUI2 v2) — **FROZEN**
+  - `hft_ui_meta_v1` (`kUiMetaMagic` UIM1 v1) — **FROZEN**
+  - `hft_ui_bridge_v3` (HUI3 v3), `hft_ui_trades_v1` (UTR1),
+    `hft_ui_symbols_v1` (USM1), `hft_ui_schedule_*` (USC1/USC2/USE1) —
+    **additive only**: append fields / bump version, never reorder or shrink.
+  - Rule: a new need for per-symbol or extra data in a frozen blob means a
+    **new versioned struct (v-next)**, not an in-place edit of v2/v1.
+- **EA wire protocol** (`src/execution/ea_executor.cpp`): line verbs
+  `ORDER|`, `REPORT|`, `AUDIT|`, `AUDITEND|`, `SPEC|`, `SPECERR|`,
+  `PROTECT|`, `PROTECTED|`, `PROTECTFAIL|`, `CANCEL|`, `LIST|SYMBOLS`.
+  Any change requires recompiling `connectors/mt5/*.mq5` /
+  `connectors/mt4/*.mq4` in MetaEditor (manual gate, not CI).
+- **Config JSON keys are a public API.** `--check-config` is the contract:
+  exit `0` = valid, `2` = invalid/refused. Do not rename/remove keys silently.
+  `symbols` and `cfix_symbol` are **index-aligned (1:1)**; a mismatch is
+  rejected.
+- **Journal / preset formats**: journal record prefixes `O| C| P| S| R| A| D|`;
+  preset file `schema` = 1. TFW tick file header magic `TFW1`; compliance CSV
+  hash chain column layout. Treat all as append-only.
+
+## Secrets
+
+- Never print or log `CFIXAPI_PASSWORD`, `HFTFEED_PASSWORD`, `EA_AUTH_TOKEN`,
+  `METRICS_TOKEN`, `HFT_ANCHOR_PRIVATE_KEY`. `--check-config` may only report
+  `present|missing`, never the value.
+
+## Multi-asset correctness
+
+- Price increment is **per symbol**: `<SYM>.point` overrides the global
+  `point` (`cfg.point`). Resolve via `hft::resolve_symbol_point_px()` in
+  `include/hft/config.hpp`. EURUSD is 5dp (0.00001), USDJPY 3dp (0.001),
+  XAUUSD/ETHUSD 2dp (0.01), BTCUSD 1dp (0.1). Never scale trading math with a
+  single global point for a mixed-asset config.
+- Engine-scoped math (spread, gap, TP/SL, breakeven/trailing, PnL points, vol
+  filter, execution offsets, per-trade journal) must use `eng->point_px`.
+
+## Working style
+
+- One batch = one purpose = one commit. Do not mix a wire/shm/config-key change
+  with an unrelated behavior refactor in the same commit.
+- After each change: build + the relevant suite; run full `ctest` if core is
+  touched; re-run `--check-config` on every `config/*.json` if config parsing
+  changed.
+- Do not touch `third_party/**`, `assets/**`, or generated build output.
+- Keep `build_release/` artifacts out of commits.
+- F2 (discovery review) and F6 (verification review) must be different sessions
+  to avoid confirmation bias.

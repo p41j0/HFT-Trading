@@ -1,0 +1,14 @@
+# Minimal checks for the F6 dead-code / hygiene audit. Deliberately small:
+# correctness-adjacent and low-noise. third_party/** must be excluded because
+# mbedtls/imgui are vendored and out of scope. Run with:
+#   clang-tidy -p build_release (compile_commands.json required)
+---
+Checks: >
+  -*,
+  bugprone-*,
+  misc-unused-parameters,
+  misc-unused-using-decls,
+  readability-redundant-declaration,
+  performance-*
+HeaderFilterRegex: '^(include/hft|src|apps)/'
+FormatStyle: file

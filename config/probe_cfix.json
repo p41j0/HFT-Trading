@@ -12,6 +12,7 @@
   "cfix_target_comp_id": "cServer",
   "cfix_username": "10139618",
   "cfix_symbol": "41,43,1",
+  "cfix_security_list": 1,
   "cfix_chunk": 1,
   "symbols": "F41,F43,F1",
   "point": 0.01,

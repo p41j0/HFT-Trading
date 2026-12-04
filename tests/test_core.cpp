@@ -4538,6 +4538,84 @@ int main() {
         CHECK(!select_config_symbol(none, "", &index, &error));
     }
 
+    // 44b. Per-symbol price increment: the fixed-point helper must give each
+    // asset class its own scale so a multi-symbol config cannot silently
+    // mis-scale spread/gap/TP-SL/PnL (EURUSD 5dp vs XAUUSD 2dp vs USDJPY 3dp).
+    {
+        // FX 5-digit: 0.00001 -> 1000 in 1e-8 px, 5 display digits.
+        CHECK(resolve_symbol_point_px(0.00001) == 1000);
+        CHECK(point_px_digits(resolve_symbol_point_px(0.00001)) == 5);
+        // JPY 3-digit: 0.001 -> 100000 px, 3 digits.
+        CHECK(resolve_symbol_point_px(0.001) == 100000);
+        CHECK(point_px_digits(resolve_symbol_point_px(0.001)) == 3);
+        // Metals 2-digit: 0.01 -> 1000000 px, 2 digits.
+        CHECK(resolve_symbol_point_px(0.01) == 1000000);
+        CHECK(point_px_digits(resolve_symbol_point_px(0.01)) == 2);
+        // BTC 0.1 -> 10000000 px, 1 digit.
+        CHECK(resolve_symbol_point_px(0.1) == 10000000);
+        CHECK(point_px_digits(resolve_symbol_point_px(0.1)) == 1);
+        // Distinct scales must differ (the whole point of the fix).
+        CHECK(resolve_symbol_point_px(0.00001) != resolve_symbol_point_px(0.01));
+        // Rejections (fail-closed) so a bad config never becomes a 0 divisor.
+        CHECK(resolve_symbol_point_px(0.0) == 0);
+        CHECK(resolve_symbol_point_px(-0.01) == 0);
+        CHECK(resolve_symbol_point_px(2.0) == 0);
+        CHECK(resolve_symbol_point_px(std::nan("")) == 0);
+    }
+
+    // 44c. Security List (35=y) parser: single pass, id->name de-duplicated by
+    // SecurityID, gated on 560==0. Guards F2-M1 (no duplicate growth) and
+    // F2-M2 (one parse). Uses the same SOH-separated wire form the session sees.
+    {
+        const char SOH = '\x01';
+        auto frame = [&](const std::string& body) {
+            return std::string("35=y") + SOH + body + SOH;
+        };
+        // Two symbols, well-formed, result ok.
+        std::string body =
+            std::string("320=1") + SOH + "322=R1" + SOH + "560=0" + SOH +
+            "146=2" + SOH +
+            "55=41" + SOH + "1007=XAUUSD" + SOH + "1008=2" + SOH +
+            "55=1" + SOH + "1007=EURUSD" + SOH + "1008=5";
+        hft::SecurityListParse sl;
+        CHECK(hft::parse_security_list(frame(body), &sl));
+        CHECK(sl.security_req_id == "1");
+        CHECK(sl.security_resp_id == "R1");
+        CHECK(sl.request_result == 0);
+        CHECK(sl.no_related_sym == 2);
+        CHECK(sl.entries.size() == 2);
+        CHECK(sl.entries[0].first == "41" && sl.entries[0].second == "XAUUSD");
+        CHECK(sl.entries[1].first == "1" && sl.entries[1].second == "EURUSD");
+
+        // Duplicate SecurityID must collapse to one entry (first wins).
+        std::string dup =
+            std::string("560=0") + SOH + "146=2" + SOH +
+            "55=41" + SOH + "1007=XAUUSD" + SOH +
+            "55=41" + SOH + "1007=XAUUSD_DUP";
+        hft::SecurityListParse d;
+        CHECK(hft::parse_security_list(frame(dup), &d));
+        CHECK(d.entries.size() == 1);
+        CHECK(d.entries[0].first == "41" && d.entries[0].second == "XAUUSD");
+
+        // Non-zero result (broker rejected) => not ok, no entries consumed.
+        std::string bad =
+            std::string("560=1") + SOH + "146=1" + SOH +
+            "55=41" + SOH + "1007=XAUUSD";
+        hft::SecurityListParse b;
+        CHECK(!hft::parse_security_list(frame(bad), &b));
+        CHECK(b.request_result == 1);
+
+        // F-03: a frame whose final tag has no trailing SOH must still keep the
+        // last symbol (the parser treats end-of-buffer as the terminator).
+        std::string no_tail =
+            std::string("560=0") + SOH + "146=1" + SOH +
+            "55=41" + SOH + "1007=XAUUSD";  // no trailing SOH after XAUUSD
+        hft::SecurityListParse nt;
+        CHECK(hft::parse_security_list(no_tail, &nt));
+        CHECK(nt.entries.size() == 1);
+        CHECK(nt.entries[0].first == "41" && nt.entries[0].second == "XAUUSD");
+    }
+
     // 45. TwoLeg account identity: login + server, server case-insensitive.
     // Empty fields cannot prove identity, so they must not block a leg.
     {

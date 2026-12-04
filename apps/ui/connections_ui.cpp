@@ -2991,7 +2991,9 @@ bool ctrade_combo(const char* label, const char* id,
                   std::string& selected) {
     if (label != nullptr && label[0] != '\0')
         ImGui::TextDisabled("%s", label);
-    ImGui::SetNextItemWidth(380.0f);
+    // Fit inside the 320px account-profile column; a wider combo pushes the
+    // chevron under the next column and makes the dropdown look unclickable.
+    ImGui::SetNextItemWidth(300.0f);
     const char* preview =
         selected.empty() ? "select a saved cTrade profile" : selected.c_str();
     bool changed = false;
@@ -3103,6 +3105,71 @@ void wire_symbol_picker(const char* id, const char* hint,
     if (out_of_list != nullptr && *out_of_list)
         text_colored(kNegative,
                      std::string("not in terminal Market Watch: ") + value);
+}
+
+// cTrade symbol picker. The dropdown must read as the instrument name
+// (e.g. "XAUUSDs"), never the numeric FIX SecurityID: the FIX id stays in the
+// config `cfix_symbol` list and is what the engine resolves for sorting. When a
+// live cFIX snapshot is present we prefer those names; otherwise we fall back
+// to the configured `symbols` list so the field is still a working dropdown.
+// Returns true when the caller should persist the (name) selection.
+bool cfix_symbol_picker(const char* id, const std::string& canonical,
+                        const std::vector<std::string>& names,
+                        const std::vector<std::string>& fix_ids,
+                        const hft::UiSymbolVenue* live, bool live_fresh,
+                        std::string& selected, bool locked) {
+    bool changed = false;
+    ImGui::BeginDisabled(locked);
+    ImGui::SetNextItemWidth(220.0f);
+    const char* preview =
+        selected.empty() ? (canonical.empty() ? "(select)" : canonical.c_str())
+                         : selected.c_str();
+    if (ImGui::BeginCombo(id, preview)) {
+        const bool have_live = live != nullptr && live->complete != 0 &&
+                               live->count > 0;
+        if (have_live) {
+            ImGui::TextDisabled(live_fresh ? "cFIX QUOTES (%d)"
+                                           : "LAST SEEN (%d) - engine offline",
+                                live->count);
+            // Map each subscribed wire id back to a friendly name where the
+            // config pairs it; otherwise show the raw wire id honestly.
+            for (int i = 0; i < live->count; ++i) {
+                const char* wire = live->names[i];
+                if (wire[0] == '\0') continue;
+                std::string label = wire;
+                for (std::size_t k = 0; k < fix_ids.size() && k < names.size();
+                     ++k)
+                    if (fix_ids[k] == wire) {
+                        label = names[k];
+                        break;
+                    }
+                const bool active = selected == label;
+                if (ImGui::Selectable(label.c_str(), active)) {
+                    if (!active) changed = true;
+                    selected = label;
+                }
+                if (active) ImGui::SetItemDefaultFocus();
+            }
+        } else {
+            ImGui::TextDisabled("CONFIG SYMBOLS");
+            for (std::size_t k = 0; k < names.size(); ++k) {
+                const bool active = selected == names[k];
+                std::string label = names[k];
+                if (k < fix_ids.size() && !fix_ids[k].empty())
+                    label += "  (FIX " + fix_ids[k] + ")";
+                if (ImGui::Selectable(label.c_str(), active)) {
+                    if (!active) changed = true;
+                    selected = names[k];
+                }
+                if (active) ImGui::SetItemDefaultFocus();
+            }
+            if (names.empty())
+                ImGui::TextDisabled("no symbols in config");
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    return changed;
 }
 
 void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
@@ -3277,35 +3344,23 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             ImGui::TableNextColumn();
             // The cFIX quote session is a FIX venue: its "Market Watch" is the
             // wire keys (55=) it subscribed (engine publishes them under the
-            // fast venue). Offer those live; fall back to the config id only
-            // when the session has not reported a list.
+            // fast venue). Offer those live; when the list is unavailable the
+            // picker falls back to a manual entry field (consistent with MT4/MT5).
             const hft::UiSymbolVenue* cfix_live =
                 symbols_fresh ? hft::ui_symbols_find_venue(
-                                    symbols, sym_info.mode == "cfix-demo" ||
-                                                     sym_info.mode == "cfix"
-                                                 ? 1
-                                                 : 2)
+                                    symbols, cfix_mode ? 1 : 2)
                               : nullptr;
-            std::string cfix_pick;
-            if (cfix_live != nullptr && cfix_live->complete != 0 &&
-                cfix_live->count > 0) {
-                cfix_pick = symbol_index < sym_info.cfix_ids.size()
-                                ? sym_info.cfix_ids[symbol_index]
-                                : std::string();
-                bool id_out_of_list = false;
-                wire_symbol_picker(
-                    "##wire_cfix", "cFIX id", cfix_pick, canonical, cfix_live,
-                    symbols_fresh, &id_out_of_list, observer);
-                if (!cfix_pick.empty() && cfix_pick != canonical &&
-                    symbol_index < sym_info.cfix_ids.size() &&
-                    cfix_pick == sym_info.cfix_ids[symbol_index])
-                    ImGui::TextDisabled("cFIX id %s (config)", cfix_pick.c_str());
-            } else if (cfix_mode && symbol_error.empty() &&
-                       symbol_index < sym_info.cfix_ids.size()) {
-                ImGui::TextDisabled("cFIX id %s (config)",
-                                    sym_info.cfix_ids[symbol_index].c_str());
-            } else {
-                ImGui::TextDisabled("cFIX id n/a");
+            // Show the instrument name, not the FIX SecurityID. The FIX id
+            // stays in config `cfix_symbol` and still drives sorting; the
+            // selection here only changes `prefs.symbol`.
+            if (cfix_symbol_picker("##cfix_sym", canonical, sym_info.symbols,
+                                   sym_info.cfix_ids, cfix_live, symbols_fresh,
+                                   prefs.symbol, observer)) {
+                prefs.dirty = true;
+            }
+            if (!sym_info.loaded) {
+                text_colored(kWarn,
+                             "config not found - set a valid oneleg config");
             }
         }
         ImGui::EndTable();

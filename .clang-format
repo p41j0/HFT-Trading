@@ -1,0 +1,18 @@
+# Minimal formatting contract for hft-platform. Derived from the existing code
+# style (4-space indent, 80 columns, attached braces, single-line short
+# returns). Not enforced in CI yet; exists so formatting diffs are reviewable
+# and clang-format does not fight the codebase. Excludes third_party/.
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+IndentWidth: 4
+ColumnLimit: 80
+UseTab: Never
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortBlocksOnASingleLine: Empty
+PointerAlignment: Left
+SortIncludes: Never
+IncludeBlocks: Preserve

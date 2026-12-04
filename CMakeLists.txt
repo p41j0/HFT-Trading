@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(hft_platform LANGUAGES C CXX)
 
+# Emit compile_commands.json for clang-tidy / clangd / include-cleaner. This is
+# a prerequisite for serious dead-code audits (F6) and symbol navigation; it has
+# no effect on the produced binaries.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

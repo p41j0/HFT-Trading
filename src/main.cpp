@@ -104,6 +104,12 @@ struct SymbolEngine {
     std::size_t  slot   = 0;
     std::uint32_t trade_venue = 0;               // executor venue this engine trades on
     double        contract_size = 100000.0;      // S14: broker units per 1.00 lot
+    // Per-symbol price increment (1e-8 fixed point) and display digits. This
+    // must be per-engine: EURUSD (5dp/0.00001) and XAUUSD (2dp/0.01) cannot
+    // share one scalar without mis-scaling spread, gap, TP/SL and PnL by
+    // orders of magnitude. Resolved from "<SYM>.point" (fallback cfg.point).
+    Px            point_px      = 0;
+    int           price_digits  = 0;
     double        price_multiplier = 1.0;        // S14: raw px -> synthetic gap unit
     hft::ExecutionPolicy exec_policy;            // S11: magic/comment/fill/ttl
     // S12: last broker contract spec reported by this engine's EA bridge. The
@@ -257,6 +263,10 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
     e->trade_provider = trade;
     e->exit_dev    = preset.exit_dev_points;
     e->exit_mode   = preset.exit_mode;
+    e->point_px    = preset.point_px;
+    // Recover display digits from the fixed-point increment (0.00001 -> 5) so
+    // a cloned/preset engine keeps the same tick grid as its base.
+    e->price_digits = hft::point_px_digits(preset.point_px);
     e->keeper.set_point_px(preset.point_px);
     e->hold_policy.min_hold_ms =
         static_cast<std::int64_t>(std::llround(
@@ -1453,6 +1463,19 @@ int main(int argc, char** argv) {
         std::printf("error: config 'symbols' list is empty\n");
         return 1;
     }
+    // Index-mapping contract: cfix_symbol[i] is the SecurityID for symbols[i].
+    // A count mismatch silently mis-maps ids (or falls back to the last id),
+    // so reject it whenever the cFIX quote session is in use. Discovery walks
+    // the whole Security List and needs no per-symbol id.
+    if ((cfg.mode == "cfix" || cfg.mode == "cfix-demo" ||
+         cfg.order_venue == "cfixapi") &&
+        !cfg.cfix_discover && !cfix_ids.empty() &&
+        cfix_ids.size() != symbol_names.size()) {
+        std::printf("FATAL config: cfix_symbol has %zu ids but symbols has %zu; "
+                    "they must be index-aligned (1:1)\n",
+                    cfix_ids.size(), symbol_names.size());
+        return 2;
+    }
     // Strategy Trading symbol picker: narrow every index-aligned list to the
     // one selected instrument. Failing here is safer than silently trading the
     // first configured symbol with the wrong venue id.
@@ -2292,7 +2315,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned>(cfg.legb_tcp_port),
                     static_cast<unsigned>(cfg.ea_port_b));
         std::printf("  cfix       : host=%s quote=%u trade=%u sender=%s target=%s "
-                    "user=%s sub=%s symbol=%s chunk=%d discover=%s\n",
+                    "user=%s sub=%s symbol=%s chunk=%d discover=%s security_list=%s\n",
                     cfg.cfix_host.c_str(),
                     static_cast<unsigned>(cfg.cfix_quote_port),
                     static_cast<unsigned>(cfg.cfix_trade_port),
@@ -2300,7 +2323,8 @@ int main(int argc, char** argv) {
                     cfg.cfix_target_comp_id.c_str(), cfg.cfix_username.c_str(),
                     cfg.cfix_sender_sub_id.c_str(),
                     cfg.cfix_symbol.c_str(), cfg.cfix_chunk,
-                    cfg.cfix_discover ? "yes" : "no");
+                    cfg.cfix_discover ? "yes" : "no",
+                    cfg.cfix_security_list ? "yes" : "no");
         const std::string fix_logs =
             cfg.fix_log_enabled ? "on dir=" + cfg.fix_log_dir : "off";
         std::printf("  fix tls    : hftfeed=%s/%s quote=%s/%s trade=%s/%s "
@@ -2351,6 +2375,38 @@ int main(int argc, char** argv) {
                     cfg.startup_cooldown_sec,
                     cfg.use_microprice ? "yes" : "no",
                     cfg.algo_execution.empty() ? "off" : cfg.algo_execution.c_str());
+        // Per-symbol price increment: the trading math resolves "<SYM>.point"
+        // (fallback cfg.point). Print each so a mis-scaled multi-asset config
+        // is visible in --check-config, not just in the trade log. A symbol
+        // that inherits the global point while others override is called out.
+        {
+            std::string inherited;
+            bool point_invalid = false;
+            for (const auto& nm : symbol_names) {
+                const std::string key = nm + ".point";
+                const bool has_override = lookup_str(cfg.raw, key, "") != "";
+                const double pt = lookup_num(cfg.raw, key, cfg.point);
+                std::printf("  symbol pt  : %-8s point=%.8f (%s)\n",
+                            nm.c_str(), pt,
+                            has_override ? "config" : "global default");
+                if (hft::resolve_symbol_point_px(pt) <= 0) {
+                    std::printf("  FATAL config: %s.point must be > 0 and <= 1 "
+                                "(got %g)\n", nm.c_str(), pt);
+                    point_invalid = true;
+                }
+                if (!has_override) {
+                    if (!inherited.empty()) inherited += ",";
+                    inherited += nm;
+                }
+            }
+            if (!inherited.empty() &&
+                symbol_names.size() > 1) {
+                std::printf("  WARN multi-asset: %s inherit global point=%.8f; "
+                            "set <SYM>.point per asset class\n",
+                            inherited.c_str(), cfg.point);
+            }
+            if (point_invalid) return 2;
+        }
         for (const auto& [nm, specs] : multi_specs) {
             std::string legs;
             for (const auto& s : specs) {
@@ -2369,7 +2425,8 @@ int main(int argc, char** argv) {
                 lookup_str(cfg.raw, "venue_contract_sizes", ""));
             if (!contracts_src.empty())
                 std::printf("  contracts  : %s venues=%s strategy_point=%.8f\n",
-                            nm.c_str(), contracts_src.c_str(), cfg.point);
+                            nm.c_str(), contracts_src.c_str(),
+                            lookup_num(cfg.raw, nm + ".point", cfg.point));
         }
         for (const auto& nm : symbol_names) {
             if (multi_specs.count(nm) != 0) continue;
@@ -2378,7 +2435,8 @@ int main(int argc, char** argv) {
                 lookup_str(cfg.raw, "venue_contract_sizes", ""));
             if (!contracts_src.empty())
                 std::printf("  contracts  : %s venues=%s strategy_point=%.8f\n",
-                            nm.c_str(), contracts_src.c_str(), cfg.point);
+                            nm.c_str(), contracts_src.c_str(),
+                            lookup_num(cfg.raw, nm + ".point", cfg.point));
         }
         for (const auto& [nm, hp] : hidden_plans) {
             std::printf("  hidden     : %s fast=%u primary=%u hedge=%u "
@@ -2704,6 +2762,18 @@ int main(int argc, char** argv) {
         std::uint8_t group_idx = 0;
         for (const auto& stype : split_list(engines_list)) {
             const std::string pf(nm + ".");
+            // Per-symbol price increment: "<SYM>.point" overrides the global
+            // cfg.point. Without this EURUSD/USDJPY would be scaled by XAUUSD's
+            // 0.01 and every point-denominated number would be off by 10x-1000x.
+            const double sym_point_d =
+                lookup_num(cfg.raw, pf + "point", cfg.point);
+            const Px sym_point_px = hft::resolve_symbol_point_px(sym_point_d);
+            if (sym_point_px <= 0) {
+                std::printf("FATAL config: %s.point must be > 0 and <= 1 "
+                            "(got %g)\n", nm.c_str(), sym_point_d);
+                return 2;
+            }
+            const int sym_digits = hft::point_px_digits(sym_point_px);
             std::int64_t gap_i = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "min_gap_points", cfg.min_gap_points)));
             std::int64_t spread_i = static_cast<std::int64_t>(std::llround(
@@ -2747,7 +2817,7 @@ int main(int argc, char** argv) {
                     std::printf("WARN  preset %s: strategy/symbol changed in "
                                 "config - config wins for endpoints\n",
                                 candidate.path.c_str());
-                } else if (candidate.preset.point_px != point_px) {
+                } else if (candidate.preset.point_px != sym_point_px) {
                     std::printf("WARN  preset %s: point_px changed in config - "
                                 "preset state only\n",
                                 candidate.path.c_str());
@@ -2788,7 +2858,7 @@ int main(int argc, char** argv) {
                 const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
                 e->strat = std::make_unique<MlAlphaStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px, model, lot_i,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px, model, lot_i,
                     static_cast<std::size_t>(win_i > 0 ? win_i : 32));
                 std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s\n",
                             e->name.c_str(), static_cast<long long>(win_i),
@@ -2797,7 +2867,7 @@ int main(int argc, char** argv) {
                 const auto& hp = hidden_plans[nm];
                 e->strat = std::make_unique<OneLegHiddenStrategy>(
                     hp.fast_venue, hp.primary_venue, hp.hedge_venue,
-                    hp.state, nm.c_str(), point_px, gap_i, spread_i, lot_i);
+                    hp.state, nm.c_str(), sym_point_px, gap_i, spread_i, lot_i);
                 e->hidden_mode    = true;
                 e->hidden_primary = venue_i == hp.primary_venue;
                 e->hidden_hedge   = venue_i == hp.hedge_venue;
@@ -2821,13 +2891,13 @@ int main(int argc, char** argv) {
                 const PairSettings& pair_cfg = pair_settings[nm];
                 if (ml_it != multi_specs.end()) {
                     e->strat = std::make_unique<MultiLegSpreadStrategy>(
-                        ml_it->second, multi_books[nm], nm.c_str(), point_px,
+                        ml_it->second, multi_books[nm], nm.c_str(), sym_point_px,
                         gap_i, spread_i, lot_i, multi_confirm_ns[nm]);
                     e->multi_leg = true;
                 } else {
                     e->strat = std::make_unique<TwoLegSpreadStrategy>(
                         cfg.slow_venue_id, cfg.legb_venue_id, nm.c_str(),
-                        point_px, gap_i, spread_i, lot_i,
+                        sym_point_px, gap_i, spread_i, lot_i,
                         pair_cfg.confirm_ns, pair_cfg.slots,
                         pair_cfg.slot_wait_ns);
                     // S13 slots: engine-side mirror for the entry gate and
@@ -2892,7 +2962,7 @@ int main(int argc, char** argv) {
                 if (lookup_str(cfg.raw, pf + "exit_mode", "at_mean") == "at_mean")
                     e->exit_mode = "at_mean";
                 e->strat = std::make_unique<MeanReversionStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px, dev_i, lot_i,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px, dev_i, lot_i,
                     static_cast<std::size_t>(win_i > 0 ? win_i : 20));
                 std::printf("strategy [%s] meanrev dev=%lld win=%lld lot=%s exit_dev=%lld\n",
                             e->name.c_str(), static_cast<long long>(dev_i),
@@ -2901,7 +2971,7 @@ int main(int argc, char** argv) {
                             static_cast<long long>(e->exit_dev));
             } else if (stype == "leadlag") {
                 e->strat = std::make_unique<LeadLagStrategy>(
-                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     gap_i, spread_i, lot_i,
                     static_cast<int>(lookup_num(cfg.raw, pf + "confirm_ticks", 3)));
                 std::printf("strategy [%s] leadlag fast=v%u slow=v%u gap=%lld confirm=%.0f\n",
@@ -2910,7 +2980,7 @@ int main(int argc, char** argv) {
                             lookup_num(cfg.raw, pf + "confirm_ticks", 3));
             } else if (stype == "rangefade") {
                 e->strat = std::make_unique<RangeFadeStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     static_cast<std::int64_t>(std::llround(
                         lookup_num(cfg.raw, pf + "band_points", gap_i * 2))),
                     spread_i, lot_i,
@@ -2922,7 +2992,7 @@ int main(int argc, char** argv) {
                             lookup_num(cfg.raw, pf + "window", 24));
             } else if (stype == "microrev") {
                 e->strat = std::make_unique<MicropriceReversionStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     static_cast<std::int64_t>(std::llround(
                         lookup_num(cfg.raw, pf + "min_div_points", gap_i))),
                     spread_i, lot_i);
@@ -2931,7 +3001,7 @@ int main(int argc, char** argv) {
                             lookup_num(cfg.raw, pf + "min_div_points", gap_i));
             } else if (stype == "vwaprev") {
                 e->strat = std::make_unique<VwapReversionStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     static_cast<std::int64_t>(std::llround(
                         lookup_num(cfg.raw, pf + "band_points", gap_i * 2))),
                     spread_i, lot_i);
@@ -2940,7 +3010,7 @@ int main(int argc, char** argv) {
                             lookup_num(cfg.raw, pf + "band_points", gap_i * 2));
             } else if (stype == "imbalance") {
                 e->strat = std::make_unique<ImbalanceScalperStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     lookup_num(cfg.raw, pf + "imbalance_threshold", 0.6),
                     spread_i, lot_i);
                 std::printf("strategy [%s] imbalance thr=%.2f spread=%lld lot=%s\n",
@@ -2955,7 +3025,7 @@ int main(int argc, char** argv) {
                 const double commission_pts = lookup_num(
                     cfg.raw, pf + "commission_points", cfg.commission_points);
                 e->strat = std::make_unique<MomentumArbitrageStrategy>(
-                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), point_px,
+                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     gap_i, spread_i, lot_i, sig_mode, commission_pts);
                 if (auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
                         e->strat.get())) {
@@ -2968,11 +3038,11 @@ int main(int argc, char** argv) {
                         mo->configure_gap(git->second);
                 }
                 std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s "
-                            "sig_mode=%d commission=%.2fpt\n",
+                            "sig_mode=%d commission=%.2fpt point=%.8f(%ddp)\n",
                             e->name.c_str(), static_cast<long long>(gap_i),
                             static_cast<long long>(spread_i),
                             lots_to_string(lot_i).c_str(), sig_mode,
-                            commission_pts);
+                            commission_pts, sym_point_d, sym_digits);
                 if (multi_fast_ids.size() > 1)
                     std::printf("strategy [%s] reference providers=%zu "
                                 "primary=%u signal=%zu\n",
@@ -3058,7 +3128,9 @@ int main(int argc, char** argv) {
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
             e->trade_venue = venue_i;
-            e->keeper.set_point_px(point_px);
+            e->point_px = sym_point_px;
+            e->price_digits = sym_digits;
+            e->keeper.set_point_px(sym_point_px);
             if (e->multi_leg && multi_specs.count(nm) != 0) {
                 for (const auto& s : multi_specs[nm]) {
                     if (s.venue_id == e->trade_venue)
@@ -3158,7 +3230,7 @@ int main(int argc, char** argv) {
             ip.trade_venue       = venue_i;
             ip.fast_venues       = multi_fast_ids;
             ip.signal_venues     = signal_ids;
-            ip.point_px          = point_px;
+            ip.point_px          = sym_point_px;
             ip.min_gap_points    = gap_i;
             ip.max_spread_points = spread_i;
             ip.lot               = lot_i;
@@ -3440,6 +3512,7 @@ int main(int argc, char** argv) {
         sc.username        = cfg.cfix_username;
         sc.md_update_type_incremental = true;
         sc.md_chunk_size              = cfg.cfix_chunk;
+        sc.cfix_security_list         = cfg.cfix_security_list;
         sc.gap_timeout_ms             = cfg.fix_gap_timeout_ms;
         sc.password = cfg.cfix_password; // Connections window (DPAPI)
         if (sc.password.empty()) {
@@ -3598,6 +3671,28 @@ int main(int argc, char** argv) {
         ea_venue->set_recovery_venue(cfg.slow_venue_id);
         if (!wire_a.empty())
             ea_venue->set_audit_alias(canonical_symbol, wire_a);
+        // Multi-symbol execution: the cFIX quote venue speaks bare names
+        // (XAUUSD) while the MT terminal may use native names (XAUUSDs,
+        // EURUSD.ecn). SPEC/ORDER/AUDIT must carry the native name. The
+        // symbol_map convention is FROM=wire(native) TO=canonical (see
+        // resolve_wire / SymbolRemapSource), so the EA alias is
+        // (canonical=TO, wire=FROM). Without this a >1-symbol config aliases
+        // nothing and the EA rejects every order with "symbol not found".
+        {
+            std::string smap = lookup_str(
+                cfg.raw,
+                "provider." + std::to_string(cfg.slow_venue_id) + ".symbol_map",
+                "");
+            if (smap.empty()) smap = lookup_str(cfg.raw, "symbol_map", "");
+            for (const auto& kv : split_list(smap)) {
+                const auto eq = kv.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 >= kv.size())
+                    continue;
+                const std::string wire = kv.substr(0, eq);     // native name
+                const std::string canon = kv.substr(eq + 1);   // strategy name
+                ea_venue->set_audit_alias(canon, wire);
+            }
+        }
         multi.set_route(cfg.slow_venue_id, venue);
         std::printf("ea executor A: listening :%u (venue %u)\n",
                     static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
@@ -4074,8 +4169,17 @@ int main(int argc, char** argv) {
 #else
     const std::uint32_t meta_pid = 0;
 #endif
+    // Meta is a single blob (frozen v1), so it carries one representative
+    // point/digits. Use the first engine (the primary configured symbol) so
+    // the display matches what the UI selects by default; per-feed values
+    // still come from venue_quotes but share this scale (UI multi-digit is a
+    // separate, additive v-next concern).
+    Px meta_point_px = point_px;
     int meta_price_digits = 0;
-    {
+    if (!engines.empty() && engines.front()->point_px > 0) {
+        meta_point_px = engines.front()->point_px;
+        meta_price_digits = engines.front()->price_digits;
+    } else {
         double step = cfg.point;
         while (step < 0.999 && meta_price_digits < 8) {
             step *= 10.0;
@@ -4344,7 +4448,7 @@ int main(int argc, char** argv) {
              clock_guard.breached(cfg.max_clock_offset_ms)) ? 1 : 0;
         meta.stale_ms = static_cast<std::int32_t>(
             std::llround(cfg.stale_limit_sec * 1000.0));
-        meta.point_px = point_px;
+        meta.point_px = meta_point_px;
         std::snprintf(meta.build, sizeof(meta.build), "%s %s", __DATE__, __TIME__);
         std::snprintf(meta.mode, sizeof(meta.mode), "%s", cfg.mode.c_str());
         std::snprintf(meta.env, sizeof(meta.env), "%s", meta_env.c_str());
@@ -4362,9 +4466,9 @@ int main(int argc, char** argv) {
                 f.connected = 1;
                 f.bid_px = qit->second.bid;
                 f.ask_px = qit->second.ask;
-                if (point_px > 0 && f.ask_px > 0 && f.bid_px > 0)
+                if (meta_point_px > 0 && f.ask_px > 0 && f.bid_px > 0)
                     f.spread_pts = static_cast<std::int32_t>(
-                        (f.ask_px - f.bid_px) / point_px);
+                        (f.ask_px - f.bid_px) / meta_point_px);
                 f.subscribed = qit->second.fresh ? 1 : 0;
             }
             const auto tit = last_tick_ns.find(vid);
@@ -4821,22 +4925,22 @@ int main(int argc, char** argv) {
         row.venue = static_cast<std::int32_t>(ref.venue);
         row.pnl_currency = realized_delta;
         row.entry_slip_pts = static_cast<double>(ref.entry_slip_pts);
-        if (ref.requested_px > 0 && point_px > 0) {
+        if (ref.requested_px > 0 && eng->point_px > 0) {
             const double adverse =
                 ref.close_side == Side::Buy
                     ? static_cast<double>(rep.avg_price - ref.requested_px)
                     : static_cast<double>(ref.requested_px - rep.avg_price);
             row.exit_slip_pts =
                 adverse > 0.0
-                    ? adverse / static_cast<double>(point_px)
+                    ? adverse / static_cast<double>(eng->point_px)
                     : 0.0;
         }
-        if (ref.entry_px > 0 && point_px > 0) {
+        if (ref.entry_px > 0 && eng->point_px > 0) {
             const double diff =
                 ref.entry_side == Side::Buy
                     ? static_cast<double>(rep.avg_price - ref.entry_px)
                     : static_cast<double>(ref.entry_px - rep.avg_price);
-            row.pnl_points = diff / static_cast<double>(point_px);
+            row.pnl_points = diff / static_cast<double>(eng->point_px);
         }
         row.exec_entry_ms = ref.entry_latency_ms;
         row.exec_exit_ms =
@@ -6391,9 +6495,9 @@ int main(int argc, char** argv) {
                     rep->avg_price > 0 && oref->second > 0) {
                     const double pts = osd == Side::Buy
                         ? static_cast<double>(rep->avg_price - oref->second) /
-                              static_cast<double>(point_px)
+                              static_cast<double>(eng->point_px)
                         : static_cast<double>(oref->second - rep->avg_price) /
-                              static_cast<double>(point_px);
+                              static_cast<double>(eng->point_px);
                     metrics_snap.slip_sum_points.fetch_add(
                         static_cast<std::int64_t>(std::llround(pts)), std::memory_order_relaxed);
                     metrics_snap.slip_n.fetch_add(1, std::memory_order_relaxed);
@@ -6891,7 +6995,7 @@ int main(int argc, char** argv) {
                             eng->entry_slip_pts =
                                 adverse_norm > 0.0
                                     ? static_cast<std::int64_t>(
-                                          std::llround(adverse_norm / point_px))
+                                          std::llround(adverse_norm / eng->point_px))
                                     : 0;
                             eng->entry_edge_pts =
                                 report_edge_pts > 0.0
@@ -6913,11 +7017,11 @@ int main(int argc, char** argv) {
                             const Px tp_off = static_cast<Px>(
                                 std::llround(cfg.tp_points +
                                             cfg.broker_tp_pad_points)) *
-                                point_px;
+                                eng->point_px;
                             const Px sl_off = static_cast<Px>(
                                 std::llround(cfg.sl_points +
                                             cfg.broker_sl_pad_points)) *
-                                point_px;
+                                eng->point_px;
                             ProtectState ps{};
                             ps.eng      = eng;
                             ps.ticket   = rep->position_id;
@@ -7765,11 +7869,11 @@ int main(int argc, char** argv) {
                         static_cast<Nanos>(cfg.protect_throttle_ms) *
                         1000000LL;
                     const Px be_off = static_cast<Px>(std::llround(
-                        cfg.breakeven_points)) * point_px;
+                        cfg.breakeven_points)) * eng->point_px;
                     const Px tr_off = static_cast<Px>(std::llround(
-                        cfg.trailing_points)) * point_px;
+                        cfg.trailing_points)) * eng->point_px;
                     const Px step_off = static_cast<Px>(std::llround(
-                        cfg.trailing_step_points)) * point_px;
+                        cfg.trailing_step_points)) * eng->point_px;
                     for (const auto& op : eng->open_pos) {
                         const auto key =
                             std::make_pair(eng->trade_venue, op.first);
@@ -7839,7 +7943,7 @@ int main(int argc, char** argv) {
                                 : (tl->last_a_ask() - tl->last_b_bid());
                             const double combined_pts =
                                 static_cast<double>(gap - unwind) /
-                                static_cast<double>(point_px);
+                                static_cast<double>(eng->point_px);
                             auto& st = eng->pair_slot_state;
                             if (st.pair_id != eng->pair_id) {
                                 st.pair_id = eng->pair_id;
@@ -7889,8 +7993,8 @@ int main(int argc, char** argv) {
                     // latch: once armed, the pair is held until the combined
                     // target is reached; there is NO loss-side pair stop —
                     // the hedge is held)
-                    pts = pside == Side::Buy ? (px - pent) / point_px
-                                             : (pent - px) / point_px;
+                    pts = pside == Side::Buy ? (px - pent) / eng->point_px
+                                             : (pent - px) / eng->point_px;
                     if (pts >= eng->leg_tp || pts <= -eng->leg_sl) {
                         eng->pair_armed = true;
                         if (twin != nullptr) twin->pair_armed = true;
@@ -7911,8 +8015,8 @@ int main(int argc, char** argv) {
                         eng->strat->dev_metric()));
                     exit_now = pts <= eng->exit_dev && pts >= -eng->exit_dev;
                 } else {
-                    pts = pside == Side::Buy ? (px - pent) / point_px
-                                             : (pent - px) / point_px;
+                    pts = pside == Side::Buy ? (px - pent) / eng->point_px
+                                             : (pent - px) / eng->point_px;
                     const std::int64_t exit_slip_pts =
                         cfg.smart_close_adjust_tpsl
                             ? eng->exit_slip_pts
@@ -7945,8 +8049,8 @@ int main(int argc, char** argv) {
                     now_ns() - eng->entry_filled_ns >=
                         static_cast<Nanos>(cfg.close_after_sec) * 1000000000LL) {
                     exit_now = true;
-                    pts = pside == Side::Buy ? (px - pent) / point_px
-                                             : (pent - px) / point_px;
+                    pts = pside == Side::Buy ? (px - pent) / eng->point_px
+                                             : (pent - px) / eng->point_px;
                 }
                 // a broker-rejected close keeps its ticket; do not hammer it
                 if (exit_now && eng->close_retry_ns != 0 &&
@@ -7971,7 +8075,7 @@ int main(int argc, char** argv) {
                                 "%.1f pt avgSlow=%.1f\n",
                                 eng->name.c_str(),
                                 static_cast<double>(tick.ask - tick.bid) /
-                                    static_cast<double>(point_px),
+                                    static_cast<double>(eng->point_px),
                                 mo->gap_avg_slow_spread_points());
                         }
                     }
@@ -8150,7 +8254,7 @@ int main(int argc, char** argv) {
                 if (cfg.max_vol_points > 0) {
                     const auto vf = vol_filters.find(eng->symbol);
                     if (vf != vol_filters.end() &&
-                        !vf->second.ok(point_px, cfg.max_vol_points)) {
+                        !vf->second.ok(eng->point_px, cfg.max_vol_points)) {
                         metrics_snap.risk_rejected.fetch_add(1,
                             std::memory_order_relaxed);
                         risk_audit(eng->name, "volatility",
@@ -8631,7 +8735,7 @@ int main(int argc, char** argv) {
                 const std::string& open_type = eng->exec_policy.open_type;
                 if (open_type != "market") {
                     const Px off = static_cast<Px>(std::llround(
-                        eng->exec_policy.open_offset_points)) * point_px;
+                        eng->exec_policy.open_offset_points)) * eng->point_px;
                     if (open_type == "stop") {
                         o.type = OrderType::Stop;
                         o.limit_price = sig->side == Side::Buy

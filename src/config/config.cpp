@@ -421,6 +421,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.startup_cooldown_sec = get_int(s, "startup_cooldown_sec",
                                        cfg.startup_cooldown_sec);
     cfg.cfix_discover = get_bool(s, "cfix_discover", false);
+    cfg.cfix_security_list = get_bool(s, "cfix_security_list", false);
     cfg.cfix_chunk    = get_int(s, "cfix_chunk", 100);
     cfg.stale_limit_sec   = get_num(s, "stale_limit_sec", cfg.stale_limit_sec);
     return cfg;

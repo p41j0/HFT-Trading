@@ -164,6 +164,8 @@ struct AppConfig {
                               // dedicated Open->Close connection test)
     bool cfix_discover = false; // subscribe every cfix_symbol id as "F<id>"
                                 // (symbol-id discovery — find BTC by price)
+    bool cfix_security_list = false; // request Security List (35=x/35=y) after logon
+                                     // to get official id->name map from cTrader
     int  cfix_chunk    = 100;   // symbols per MarketDataRequest (cServer cap)
     int startup_cooldown_sec = 5; // entries gated until feeders+executors are
                                   // connected, then this cooldown elapses
@@ -372,6 +374,30 @@ inline bool valid_wire_symbol(std::string_view symbol) {
         if (!ok) return false;
     }
     return true;
+}
+
+// Resolve a symbol's price increment in 1e-8 fixed point. "<SYM>.point"
+// overrides the global default; a non-positive / non-finite value is rejected
+// (returns 0). This is the single source of truth for per-symbol scaling:
+// EURUSD 0.00001 (5dp) and XAUUSD 0.01 (2dp) must never share one scalar or
+// spread/gap/TP-SL/PnL are off by 10x-1000x.
+inline std::int64_t resolve_symbol_point_px(double point) {
+    if (!(point > 0.0) || point > 1.0) return 0;  // also rejects NaN
+    const double px = point * 1e8;
+    if (!(px >= 1.0) || px > 1e8) return 0;
+    return static_cast<std::int64_t>(px + 0.5);
+}
+
+// Price display digits for an increment (0.00001 -> 5, 0.01 -> 2).
+inline int point_px_digits(std::int64_t point_px) {
+    if (point_px <= 0) return 0;
+    double step = static_cast<double>(point_px) / 1e8;
+    int d = 0;
+    while (step < 0.999 && d < 8) {
+        step *= 10.0;
+        ++d;
+    }
+    return d;
 }
 
 // Pick one canonical symbol out of the config `symbols` list. An empty `want`

@@ -47,6 +47,61 @@ std::atomic<std::uint64_t> g_fix_gap_resyncs{0};
 
 } // namespace
 
+// --- Security List (35=y) parser --------------------------------------------
+// Single pass (F2-M2): read header tags 320/322/560/146 and the repeating
+// 55/1007/1008 group in one traversal. De-duplicates by SecurityID (55) so a
+// resent or replayed list cannot grow the caller's list (F2-M1). Free function
+// so it is unit-testable without a socket.
+bool parse_security_list(const std::string& frame, SecurityListParse* out) {
+    if (out == nullptr) return false;
+    *out = SecurityListParse{};
+
+    std::string current_id;
+    std::string current_name;
+    // Commit the symbol being accumulated. De-duplicate by SecurityID: a
+    // resent/replayed list must not grow the caller's list (F2-M1). The first
+    // occurrence (including whichever 1007 it carried) wins.
+    auto flush_pending = [&]() {
+        if (current_id.empty()) return;
+        bool dup = false;
+        for (const auto& e : out->entries)
+            if (e.first == current_id) { dup = true; break; }
+        if (!dup) out->entries.emplace_back(current_id, current_name);
+        current_id.clear();
+        current_name.clear();
+    };
+
+    std::size_t p = 0;
+    while (p < frame.size()) {
+        const std::size_t eq = frame.find('=', p);
+        if (eq == std::string::npos) break;
+        // A trailing tag may lack a closing SOH (end of buffer). Treat the end
+        // of the frame as the terminator so the last tag is not dropped (F-03).
+        const std::size_t soh_found = frame.find(SOH, eq + 1);
+        const std::size_t soh =
+            soh_found == std::string::npos ? frame.size() : soh_found;
+        const std::string tag = frame.substr(p, eq - p);
+        const std::string val = frame.substr(eq + 1, soh - eq - 1);
+
+        if (tag == "320") out->security_req_id = val;
+        else if (tag == "322") out->security_resp_id = val;
+        else if (tag == "560") out->request_result = std::atoi(val.c_str());
+        else if (tag == "146") out->no_related_sym = std::atoi(val.c_str());
+        else if (tag == "55") {
+            flush_pending();     // finalize the previous symbol+name
+            current_id = val;    // start the next group entry
+        } else if (tag == "1007" && !current_id.empty()) {
+            current_name = val;  // belongs to the current 55
+        }
+        // 1008 (SymbolDigits) is intentionally ignored here; digits are derived
+        // from config `point` which stays the source of truth (F2-L5).
+        p = soh + 1;
+    }
+    flush_pending();
+
+    return out->request_result == 0 && !out->entries.empty();
+}
+
 // --- FixCodec ----------------------------------------------------------------
 
 std::string FixCodec::encode_frame(const std::string& begin,
@@ -144,6 +199,10 @@ FixMarketDataSession::FixMarketDataSession(FixSessionConfig cfg, std::uint32_t v
         name_by_key_[kn.first] = kn.second;
     if (name_by_key_.empty())
         name_by_key_[symbol_key_] = symbol_name_;
+    // Seed the published symbol set from config only when Security List is
+    // off. When it is on, subscribed_symbols_ starts empty and is rebuilt
+    // from 35=y so it can never carry duplicates (F2-M1).
+    if (!cfg_.cfix_security_list) subscribed_symbols_ = cfg_.symbols;
     log_.open(cfg_.log_prefix); // S24: per-session FIX logs (may be empty)
 }
 
@@ -188,6 +247,11 @@ void FixMarketDataSession::close_socket(Nanos retry_delay_ns) {
     sock_  = -1;
     state_ = State::Disconnected;
     books_.clear();      // stale depth must not survive a reconnect
+    // The Security List symbol set is rebuilt on the next 35=y; dropping it
+    // here prevents a stale set (or duplicates) from leaking into the UI after
+    // a reconnect. Falls back to cfg_.symbols in the ctor only when Security
+    // List is off.
+    subscribed_symbols_.clear();
     codec_.reset();      // nor stale partial-frame bytes
     in_seq_.reset(1);    // 141=Y: the next session restarts inbound at 34=1
     gap_waiting_ = false;
@@ -373,6 +437,20 @@ void FixMarketDataSession::connect_and_logon() {
     }
 }
 
+void FixMarketDataSession::request_security_list() {
+    // cTrader Security List Request (35=x) per cTrader FIX spec:
+    // 320=SecurityReqID (unique), 559=SecurityListRequestType (0=Symbol), 55=Symbol (optional)
+    // We request the full symbol list (no 55 filter) to get all id->name mappings.
+    auto f = header("x");
+    f.push_back("320=" + std::to_string(++sl_req_seq_)); // SecurityReqID
+    f.push_back("559=0");                                // SecurityListRequestType=0 (Symbol)
+    send_frame(std::move(f));
+    if (connected()) {
+        state_ = State::SecurityListSent;
+        std::printf("fixsession: Security List request sent (35=x)\n");
+    }
+}
+
 void FixMarketDataSession::subscribe() {
     // cServer silently drops oversized MarketDataRequests — large discovery
     // lists are split into chunks, one request each (same MDReqID counter).
@@ -406,6 +484,10 @@ void FixMarketDataSession::subscribe() {
         std::printf("fixsession: subscribed %zu/%zu symbols\n", done,
                     cfg_.symbols.size());
     } while (done < cfg_.symbols.size());
+    // Without Security List there is no 35=y to rebuild the published set, so
+    // (re)seed it from config here. This also restores it after close_socket
+    // cleared it on a reconnect (F-02). With Security List on, 35=y owns it.
+    if (!cfg_.cfix_security_list) subscribed_symbols_ = cfg_.symbols;
     if (connected()) state_ = State::Subscribed;
 }
 
@@ -470,12 +552,41 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
     }
 
     switch (msg_type) {
-        case 'A': // logon acknowledged -> restart inbound numbering + subscribe
+        case 'A': { // logon acknowledged -> Security List (if enabled) or subscribe
             if (seq >= 0) in_seq_.reset(seq + 1);
-            std::printf("fixsession: logon ack %s:%u - subscribing\n",
+            std::printf("fixsession: logon ack %s:%u\n",
                         cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
+            if (cfg_.cfix_security_list) {
+                request_security_list();
+            } else {
+                subscribe();
+            }
+            break;
+        }
+        case 'y': { // Security List (35=y) - parse id->name map (single pass)
+            SecurityListParse sl;
+            const bool ok = parse_security_list(frame, &sl);
+            std::printf("fixsession: 35=y Security List | req=%s resp=%s "
+                        "result=%d count=%d\n",
+                        sl.security_req_id.c_str(), sl.security_resp_id.c_str(),
+                        sl.request_result, sl.no_related_sym);
+            if (ok) {
+                // Rebuild (never append) so a reconnect or resent list cannot
+                // duplicate entries (F2-M1). De-dup is also enforced by the
+                // parser by SecurityID.
+                subscribed_symbols_.clear();
+                subscribed_symbols_.reserve(sl.entries.size());
+                for (const auto& e : sl.entries) {
+                    name_by_key_[e.first] = e.second;
+                    subscribed_symbols_.emplace_back(e.first, e.second);
+                }
+                std::printf("fixsession: Security List parsed %zu symbols\n",
+                            subscribed_symbols_.size());
+            }
+            // After Security List, proceed to subscribe
             subscribe();
             break;
+        }
         case 'Y': // market data request REJECTED — server tells us why
             std::printf("fixsession: 35=Y MD REJECT | %.200s\n", frame.c_str());
             break;
