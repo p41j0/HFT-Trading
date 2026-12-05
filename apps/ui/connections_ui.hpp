@@ -8,16 +8,13 @@
 #include "hft/ui_symbols.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 
 namespace hft::ui {
 
-struct StrategyBaseline {
-    bool        enabled = true;  // write the override and pass it at START
-    bool        loaded = false;
-    std::string source_config;   // absolute config these values came from
-    std::string error;           // last load/validation error (display only)
-    std::string symbol;          // selected strategy symbol
+// Effective strategy/risk values for one canonical config symbol.
+struct SymbolBaseline {
     double      min_gap_points = 50.0;
     double      max_spread_points = 150.0;
     double      lot = 0.01;
@@ -25,6 +22,46 @@ struct StrategyBaseline {
     double      combined_target_points = 50.0;
     double      leg_tp_points = 150.0;
     double      leg_sl_points = 600.0;
+    // One-leg tpsl exit bracket for this symbol (engine reads <SYM>.tp_points/
+    // <SYM>.sl_points, defaulting to the global config values).
+    double      tp_points = 150.0;
+    double      sl_points = 600.0;
+    // P2: remaining engine-accepted per-symbol overrides. These are already in
+    // the engine allow-list; the UI now surfaces and writes them too.
+    double      commission_points = 0.0;
+    int         signal_mode = 1;              // 0 = price-only, 1 = ref price
+    double      min_hold_sec = 0.0;
+    double      random_close_from_sec = 0.0;
+    double      random_close_to_sec = 0.0;
+    double      pair_confirm_ms = 0.0;
+    double      pair_tp_money = 0.0;
+    double      pair_sl_money = 0.0;
+    // P3: behavior knobs (engine-accepted per-symbol overrides).
+    double      exit_dev_points = 5.0;
+    int         window = 32;                   // strategy lookback
+    int         pair_slots = 1;                // grid pairs (1..8)
+    std::string entry_order_type = "market";   // market|limit|stop|postonly
+    double      entry_limit_offset_points = 0.0;
+};
+
+struct StrategyBaseline {
+    bool        enabled = true;  // write the override and pass it at START
+    bool        loaded = false;
+    std::string source_config;   // absolute config these values came from
+    std::string error;           // last load/validation error (display only)
+    std::string symbol;          // selected strategy symbol (UI focus)
+    // Per-symbol values keyed by canonical symbol. P0 populates only the
+    // selected symbol; P1 fills every configured symbol.
+    std::map<std::string, SymbolBaseline> symbols;
+    // P4 source badges: pristine values as loaded from config, and whether a
+    // symbol's max_spread_points inherited the risk_limits default (so the UI
+    // can label each field cfg / risk / override).
+    std::map<std::string, SymbolBaseline> loaded_values;
+    std::map<std::string, bool> max_spread_from_risk;
+    // P4 restart banner: fingerprint of the values last written at START. While
+    // the live engine runs, the editor is read-only and edits are pending until
+    // the next START rewrites strategy_override.ini.
+    std::string applied_fingerprint;
 };
 
 struct ConnectionsPrefs {

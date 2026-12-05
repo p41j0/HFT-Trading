@@ -1,6 +1,7 @@
 #include "connections_ui.hpp"
 
 #include "hft/config.hpp"
+#include "hft/strategy_override_schema.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/connector_catalogue.hpp"
@@ -210,6 +211,83 @@ std::string format_number(double value) {
     return out.str();
 }
 
+// M6: validate a per-symbol value set against the shared override schema so the
+// UI accepts exactly what the engine accepts. `current_value` returns the UI
+// value for a schema field name (nullptr for fields the struct does not carry).
+bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
+    const auto fail = [&](const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    const auto num = [&](const char* name) -> const double* {
+        const std::string n(name);
+        if (n == "min_gap_points") return &s.min_gap_points;
+        if (n == "max_spread_points") return &s.max_spread_points;
+        if (n == "lot") return &s.lot;
+        if (n == "combined_target_points") return &s.combined_target_points;
+        if (n == "leg_tp_points") return &s.leg_tp_points;
+        if (n == "leg_sl_points") return &s.leg_sl_points;
+        if (n == "tp_points") return &s.tp_points;
+        if (n == "sl_points") return &s.sl_points;
+        if (n == "pair_confirm_ms") return &s.pair_confirm_ms;
+        if (n == "pair_tp_money") return &s.pair_tp_money;
+        if (n == "pair_sl_money") return &s.pair_sl_money;
+        if (n == "min_hold_sec") return &s.min_hold_sec;
+        if (n == "random_close_from_sec") return &s.random_close_from_sec;
+        if (n == "random_close_to_sec") return &s.random_close_to_sec;
+        if (n == "commission_points") return &s.commission_points;
+        if (n == "exit_dev_points") return &s.exit_dev_points;
+        if (n == "entry_limit_offset_points")
+            return &s.entry_limit_offset_points;
+        return nullptr;
+    };
+    const auto integer = [&](const char* name) -> const int* {
+        const std::string n(name);
+        if (n == "signal_mode") return &s.signal_mode;
+        if (n == "window") return &s.window;
+        if (n == "pair_slots") return &s.pair_slots;
+        return nullptr;
+    };
+    const auto text = [&](const char* name) -> const std::string* {
+        const std::string n(name);
+        if (n == "exit_mode") return &s.exit_mode;
+        if (n == "entry_order_type") return &s.entry_order_type;
+        return nullptr;
+    };
+
+    for (std::size_t i = 0; i < hft::kOverrideFieldCount; ++i) {
+        const hft::OverrideField& f = hft::kOverrideFields[i];
+        const std::string fname(f.name);
+        if (f.kind == hft::OverrideKind::Enum) {
+            const std::string* v = text(f.name);
+            if (v != nullptr && !hft::override_enum_allowed(f, *v))
+                return fail(fname + " is not an allowed value");
+            continue;
+        }
+        double value = 0.0;
+        if (const double* d = num(f.name)) {
+            if (!std::isfinite(*d))
+                return fail(fname + " must be finite");
+            value = *d;
+        } else if (const int* iv = integer(f.name)) {
+            value = static_cast<double>(*iv);
+        } else {
+            continue;
+        }
+        if (!hft::override_number_allowed(f, value))
+            return fail(fname + " is out of range");
+    }
+    // Constraints the flat schema cannot express.
+    if (s.lot <= 0.0) return fail("lot must be above 0");
+    const long long micro = std::llround(s.lot * LOT_SCALE);
+    if (micro <= 0 ||
+        std::fabs(s.lot * LOT_SCALE - static_cast<double>(micro)) > 1e-6)
+        return fail("lot must step by 0.01");
+    if (s.random_close_from_sec > s.random_close_to_sec)
+        return fail("random_close_from_sec must not exceed random_close_to_sec");
+    return true;
+}
+
 bool baseline_values_ok(const StrategyBaseline& b, std::string* error) {
     const auto fail = [&](const std::string& message) {
         if (error != nullptr) *error = message;
@@ -223,25 +301,54 @@ bool baseline_values_ok(const StrategyBaseline& b, std::string* error) {
         if (c == '"' || c == '\\' ||
             static_cast<unsigned char>(c) < 0x20)
             return fail("symbol has unsupported characters");
-    const double non_negative[] = {
-        b.min_gap_points, b.max_spread_points,
-        b.combined_target_points, b.leg_tp_points, b.leg_sl_points};
-    for (const double v : non_negative) {
-        if (!std::isfinite(v) || v < 0.0 || v > 1e6)
-            return fail("point values must be finite and in 0..1000000");
+    for (const auto& [symbol, values] : b.symbols) {
+        std::string message;
+        if (!symbol_baseline_ok(values, &message))
+            return fail(symbol + ": " + message);
     }
-    if (!std::isfinite(b.lot) || b.lot <= 0.0 || b.lot > 10.0)
-        return fail("lot must be finite and above 0");
-    const long long micro = std::llround(b.lot * LOT_SCALE);
-    if (micro <= 0 ||
-        std::fabs(b.lot * LOT_SCALE - static_cast<double>(micro)) > 1e-6)
-        return fail("lot must step by 0.01");
-    if (!std::isfinite(b.max_spread_points) || b.max_spread_points < 0.0)
-        return fail("max spread must be finite and non-negative");
-    if (b.exit_mode != "combined_gap" && b.exit_mode != "at_mean" &&
-        b.exit_mode != "tpsl")
-        return fail("exit mode must be combined_gap, at_mean or tpsl");
     return true;
+}
+
+// Read-only view of the selected symbol's values for display. A missing entry
+// (e.g. before the first load) yields built-in defaults so the panel can still
+// render without mutating the map from a const path.
+const SymbolBaseline& selected_baseline(const StrategyBaseline& b) {
+    static const SymbolBaseline kDefault{};
+    const auto it = b.symbols.find(b.symbol);
+    return it == b.symbols.end() ? kDefault : it->second;
+}
+
+// P4: classify where the currently shown value came from.
+//   cfg      = inherits the value loaded from config
+//   risk     = max_spread_points defaulted from risk_limits.json
+//   override = operator changed it in the UI (pending START)
+const char* field_source(const char* field, double current, double loaded,
+                         bool risk_backed) {
+    if (current != loaded) return "override";
+    if (risk_backed && std::string(field) == "max_spread_points") return "risk";
+    return "cfg";
+}
+
+// P4: stable fingerprint of all per-symbol values, used to decide whether the
+// engine is running settings that differ from what the panel now shows.
+std::string baseline_fingerprint(const StrategyBaseline& b) {
+    std::string out;
+    for (const auto& [sym, s] : b.symbols) {
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "%s|%.6f,%.6f,%.6f,%s,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.6f,%.6f,"
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d,%s,%.6f;",
+            sym.c_str(), s.min_gap_points, s.max_spread_points, s.lot,
+            s.exit_mode.c_str(), s.combined_target_points, s.leg_tp_points,
+            s.leg_sl_points, s.tp_points, s.sl_points, s.signal_mode,
+            s.commission_points, s.min_hold_sec, s.random_close_from_sec,
+            s.random_close_to_sec, s.pair_confirm_ms, s.pair_tp_money,
+            s.pair_sl_money, s.exit_dev_points, s.window, s.pair_slots,
+            s.entry_order_type.c_str(), s.entry_limit_offset_points);
+        out += buf;
+    }
+    return out;
 }
 
 bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
@@ -251,6 +358,9 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
     b.loaded = false;
     b.source_config = cfg_path;
     b.error.clear();
+    b.symbols.clear();
+    b.loaded_values.clear();
+    b.max_spread_from_risk.clear();
 
     bool loaded = false;
     const AppConfig cfg = load_app_config(cfg_path, &loaded);
@@ -274,26 +384,66 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         return false;
     }
     const std::string symbol = symbols[symbol_index];
-    const std::string prefix = symbol + ".";
 
     const std::filesystem::path risk_path =
         std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
     const RiskLimits limits = load_risk_limits(risk_path.string());
 
-    b.symbol            = symbol;
-    b.min_gap_points    = lookup_num(cfg.raw, prefix + "min_gap_points",
-                                      cfg.min_gap_points);
-    b.max_spread_points = lookup_num(cfg.raw, prefix + "max_spread_points",
-                                      limits.max_spread_points);
-    b.lot               = lookup_num(cfg.raw, prefix + "lot", cfg.lot);
-    b.exit_mode         = lookup_str(cfg.raw, prefix + "exit_mode",
-                                     "combined_gap");
-    b.combined_target_points =
-        lookup_num(cfg.raw, prefix + "combined_target_points", 30.0);
-    b.leg_tp_points =
-        lookup_num(cfg.raw, prefix + "leg_tp_points", 3000.0);
-    b.leg_sl_points =
-        lookup_num(cfg.raw, prefix + "leg_sl_points", 3000.0);
+    // P1: resolve every configured symbol so each gets its own tp/sl (and the
+    // rest of the baseline) instead of a single edited symbol.
+    b.symbol = symbol;
+    b.symbols.clear();
+    for (const auto& sym : symbols) {
+        const std::string prefix = sym + ".";
+        SymbolBaseline& sb = b.symbols[sym];
+        sb.min_gap_points    = lookup_num(cfg.raw, prefix + "min_gap_points",
+                                          cfg.min_gap_points);
+        sb.max_spread_points = lookup_num(cfg.raw, prefix + "max_spread_points",
+                                          limits.max_spread_points);
+        // P4 badge: the max-spread default came from risk_limits.json rather
+        // than the config when no "<SYM>.max_spread_points" key exists.
+        b.max_spread_from_risk[sym] =
+            lookup_str(cfg.raw, prefix + "max_spread_points", "").empty();
+        sb.lot               = lookup_num(cfg.raw, prefix + "lot", cfg.lot);
+        sb.exit_mode         = lookup_str(cfg.raw, prefix + "exit_mode",
+                                          "combined_gap");
+        sb.combined_target_points =
+            lookup_num(cfg.raw, prefix + "combined_target_points", 30.0);
+        sb.leg_tp_points =
+            lookup_num(cfg.raw, prefix + "leg_tp_points", 3000.0);
+        sb.leg_sl_points =
+            lookup_num(cfg.raw, prefix + "leg_sl_points", 3000.0);
+        sb.tp_points = lookup_num(cfg.raw, prefix + "tp_points", cfg.tp_points);
+        sb.sl_points = lookup_num(cfg.raw, prefix + "sl_points", cfg.sl_points);
+        sb.commission_points = lookup_num(
+            cfg.raw, prefix + "commission_points", cfg.commission_points);
+        sb.signal_mode = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "signal_mode", cfg.signal_mode)));
+        sb.min_hold_sec = lookup_num(cfg.raw, prefix + "min_hold_sec",
+                                     cfg.min_hold_sec);
+        sb.random_close_from_sec =
+            lookup_num(cfg.raw, prefix + "random_close_from_sec",
+                       cfg.random_close_from_sec);
+        sb.random_close_to_sec =
+            lookup_num(cfg.raw, prefix + "random_close_to_sec",
+                       cfg.random_close_to_sec);
+        sb.pair_confirm_ms =
+            lookup_num(cfg.raw, prefix + "pair_confirm_ms", 0.0);
+        sb.pair_tp_money = lookup_num(cfg.raw, prefix + "pair_tp_money", 0.0);
+        sb.pair_sl_money = lookup_num(cfg.raw, prefix + "pair_sl_money", 0.0);
+        sb.exit_dev_points = lookup_num(cfg.raw, prefix + "exit_dev_points",
+                                        5.0);
+        sb.window = static_cast<int>(
+            std::llround(lookup_num(cfg.raw, prefix + "window", 32.0)));
+        sb.pair_slots = static_cast<int>(
+            std::llround(lookup_num(cfg.raw, prefix + "pair_slots", 1.0)));
+        sb.entry_order_type = lookup_str(cfg.raw, prefix + "entry_order_type",
+                                         cfg.entry_order_type);
+        sb.entry_limit_offset_points =
+            lookup_num(cfg.raw, prefix + "entry_limit_offset_points",
+                       cfg.entry_limit_offset_points);
+    }
+    b.loaded_values = b.symbols;
     b.loaded = true;
     b.enabled = enabled;
 
@@ -323,18 +473,16 @@ bool write_strategy_override(const std::string& cfg_path,
     bool cfg_loaded = false;
     const AppConfig cfg = load_app_config(cfg_path, &cfg_loaded);
     if (!cfg_loaded) return fail("config not loaded: " + cfg_path);
-    bool symbol_found = false;
-    for (const auto& s : split_list(cfg.symbols))
-        if (s == b.symbol) symbol_found = true;
-    if (!symbol_found) return fail("symbol not in config: " + b.symbol);
 
     const std::filesystem::path risk_path =
         std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
     const RiskLimits limits = load_risk_limits(risk_path.string());
-    const long long micro = std::llround(b.lot * LOT_SCALE);
-    if (limits.max_position_micro > 0 &&
-        micro > limits.max_position_micro)
-        return fail("lot exceeds risk max_position_per_symbol");
+
+    // P1: write a per-symbol block for every configured symbol that the
+    // baseline knows about, so each symbol keeps its own tp/sl (and the rest
+    // of the thresholds). Missing symbols fall back to the config value.
+    const std::vector<std::string> configured = split_list(cfg.symbols);
+    if (configured.empty()) return fail("config has no symbols");
 
     const std::filesystem::path out =
         std::filesystem::path(state_dir()) / "strategy_override.ini";
@@ -342,19 +490,57 @@ bool write_strategy_override(const std::string& cfg_path,
     if (!file) return fail("cannot write " + out.string());
     file << "# Generated by hft_ui Strategy Trading at START.\n"
          << "# Source config: " << cfg_path << "\n"
-         << "# Only strategy/risk thresholds; no ports or passwords.\n"
-         << b.symbol << ".min_gap_points="
-         << format_number(b.min_gap_points) << "\n"
-         << b.symbol << ".max_spread_points="
-         << format_number(b.max_spread_points) << "\n"
-         << b.symbol << ".lot=" << format_number(b.lot) << "\n"
-         << b.symbol << ".exit_mode=" << b.exit_mode << "\n"
-         << b.symbol << ".combined_target_points="
-         << format_number(b.combined_target_points) << "\n"
-         << b.symbol << ".leg_tp_points="
-         << format_number(b.leg_tp_points) << "\n"
-         << b.symbol << ".leg_sl_points="
-         << format_number(b.leg_sl_points) << "\n";
+         << "# Only strategy/risk thresholds; no ports or passwords.\n";
+
+    std::size_t written = 0;
+    for (const auto& sym : configured) {
+        const auto it = b.symbols.find(sym);
+        if (it == b.symbols.end()) continue;
+        const SymbolBaseline& sb = it->second;
+        const long long micro = std::llround(sb.lot * LOT_SCALE);
+        if (limits.max_position_micro > 0 &&
+            micro > limits.max_position_micro)
+            return fail(sym + ": lot exceeds risk max_position_per_symbol");
+        file << sym << ".min_gap_points="
+             << format_number(sb.min_gap_points) << "\n"
+             << sym << ".max_spread_points="
+             << format_number(sb.max_spread_points) << "\n"
+             << sym << ".lot=" << format_number(sb.lot) << "\n"
+             << sym << ".exit_mode=" << sb.exit_mode << "\n"
+             << sym << ".combined_target_points="
+             << format_number(sb.combined_target_points) << "\n"
+             << sym << ".leg_tp_points="
+             << format_number(sb.leg_tp_points) << "\n"
+             << sym << ".leg_sl_points="
+             << format_number(sb.leg_sl_points) << "\n"
+             << sym << ".tp_points=" << format_number(sb.tp_points) << "\n"
+             << sym << ".sl_points=" << format_number(sb.sl_points) << "\n"
+             << sym << ".commission_points="
+             << format_number(sb.commission_points) << "\n"
+             << sym << ".signal_mode=" << sb.signal_mode << "\n"
+             << sym << ".min_hold_sec="
+             << format_number(sb.min_hold_sec) << "\n"
+             << sym << ".random_close_from_sec="
+             << format_number(sb.random_close_from_sec) << "\n"
+             << sym << ".random_close_to_sec="
+             << format_number(sb.random_close_to_sec) << "\n"
+             << sym << ".pair_confirm_ms="
+             << format_number(sb.pair_confirm_ms) << "\n"
+             << sym << ".pair_tp_money="
+             << format_number(sb.pair_tp_money) << "\n"
+             << sym << ".pair_sl_money="
+             << format_number(sb.pair_sl_money) << "\n"
+             << sym << ".exit_dev_points="
+             << format_number(sb.exit_dev_points) << "\n"
+             << sym << ".window=" << sb.window << "\n"
+             << sym << ".pair_slots=" << sb.pair_slots << "\n"
+             << sym << ".entry_order_type=" << sb.entry_order_type << "\n"
+             << sym << ".entry_limit_offset_points="
+             << format_number(sb.entry_limit_offset_points) << "\n";
+        ++written;
+    }
+    if (written == 0)
+        return fail("baseline has no values for the config symbols; reload it");
     file.flush();
     if (!file) return fail("write failed: " + out.string());
     if (out_path != nullptr) *out_path = out.string();
@@ -2431,6 +2617,7 @@ struct ConfigSymbolInfo {
     bool        discover = false;
     std::vector<std::string> symbols;
     std::vector<std::string> cfix_ids;
+    std::string symbol_suffixes;  // curated broker suffixes ("m,ecn,pro")
 };
 
 const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
@@ -2458,6 +2645,7 @@ const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
         cached.discover = cfg.cfix_discover;
         cached.symbols = split_list(cfg.symbols);
         cached.cfix_ids = split_list(cfg.cfix_symbol);
+        cached.symbol_suffixes = lookup_str(cfg.raw, "symbol_suffixes", "");
     }
     return cached;
 }
@@ -2593,8 +2781,7 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
 
     std::string override_path;
     if (prefs.baseline.enabled) {
-        if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg ||
-            prefs.baseline.symbol != canonical) {
+        if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg) {
             std::string load_error;
             if (!load_strategy_baseline(cfg, prefs.baseline, canonical,
                                         &load_error)) {
@@ -2610,6 +2797,10 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
                 *error = "strategy override: " + write_error;
             return false;
         }
+        // P4: remember exactly what this START wrote so the panel can warn when
+        // the live engine is running settings that no longer match the editor.
+        prefs.baseline.applied_fingerprint =
+            baseline_fingerprint(prefs.baseline);
     }
 
     std::string command = quote_arg(engine.string()) + " --config=" +
@@ -3172,6 +3363,32 @@ bool cfix_symbol_picker(const char* id, const std::string& canonical,
     return changed;
 }
 
+// Broker-suffix auto-match (P6): when a live terminal list is available and
+// exactly one entry is a variant of the canonical base symbol, pick it as the
+// wire name. If zero or more than one match, leave the field untouched so the
+// operator chooses (the engine would reject a guessed, wrong chart).
+bool auto_match_wire(const hft::UiSymbolVenue* live, bool live_fresh,
+                     const std::string& canonical,
+                     const std::string& extra_suffixes, std::string& wire) {
+    if (!live_fresh || live == nullptr || live->complete == 0 ||
+        live->count <= 0 || canonical.empty())
+        return false;
+    const char* only = nullptr;
+    int matches = 0;
+    for (int i = 0; i < live->count; ++i) {
+        const char* name = live->names[i];
+        if (name[0] == '\0') continue;
+        if (!hft::symbol_variant_of(canonical, name, extra_suffixes)) continue;
+        only = name;
+        ++matches;
+        if (matches > 1) return false;  // ambiguous: do not guess
+    }
+    if (matches != 1 || only == nullptr) return false;
+    if (wire == only) return false;
+    wire = only;
+    return true;
+}
+
 void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                          const hft::UiSymbolsBlob& symbols,
                          bool symbols_fresh,
@@ -3284,6 +3501,19 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
     bool wire_a_out_of_list = false;
     bool wire_b_out_of_list = false;
+    // P6: auto-pick the broker's wire name for the canonical symbol when the
+    // terminal list has exactly one variant. Only touches the NEXT START prefs.
+    if (one_leg || prefs.strategy == 1) {
+        const std::string sfx =
+            config_symbol_info(resolved).symbol_suffixes;
+        if (auto_match_wire(hft::ui_symbols_find_venue(symbols, 2),
+                            symbols_fresh, canonical, sfx, prefs.wire_a))
+            prefs.dirty = true;
+        if (!one_leg &&
+            auto_match_wire(hft::ui_symbols_find_venue(symbols, 3),
+                            symbols_fresh, canonical, sfx, prefs.wire_b))
+            prefs.dirty = true;
+    }
     if (ImGui::BeginTable("##strategy_legs", 3,
                           ImGuiTableFlags_SizingFixedFit |
                               ImGuiTableFlags_RowBg)) {
@@ -3453,15 +3683,22 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                      "' is not in the terminal Market Watch list";
     if (!wire_error.empty()) text_colored(kNegative, wire_error);
 
-    // Never reload the baseline from an empty/unknown symbol: a manual typo
-    // must leave the last valid baseline untouched.
-    if (!resolved.empty() && !canonical.empty() &&
-        (prefs.baseline.source_config != resolved ||
-         prefs.baseline.symbol != canonical)) {
+    // Reload the baseline only when the selected config changes; P1 loads
+    // every symbol, so the edited-symbol selection survives a redraw. A manual
+    // symbol typo never triggers a reload (the config a typo names is empty).
+    if (!resolved.empty() &&
+        prefs.baseline.source_config != resolved) {
         std::string load_error;
         if (!load_strategy_baseline(resolved, prefs.baseline, canonical,
                                     &load_error))
             prefs.baseline.error = load_error;
+    } else if (prefs.baseline.loaded &&
+               prefs.baseline.symbols.count(prefs.baseline.symbol) == 0) {
+        // The edited symbol disappeared (config edited on disk): fall back to
+        // the first configured symbol rather than mutating an unknown one.
+        prefs.baseline.symbol = prefs.baseline.symbols.empty()
+                                    ? std::string{}
+                                    : prefs.baseline.symbols.begin()->first;
     }
 
     ImGui::Spacing();
@@ -3611,12 +3848,13 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     } else if (!resolved.empty() && prefs.baseline.loaded) {
         ImGui::SameLine();
         char baseline_note[160] = {};
+        const SymbolBaseline& note_bl = selected_baseline(prefs.baseline);
         std::snprintf(
             baseline_note, sizeof(baseline_note),
             "baseline %s | gap %.2f | spread %.2f | lot %.2f",
             prefs.baseline.enabled ? "ON" : "OFF",
-            prefs.baseline.min_gap_points,
-            prefs.baseline.max_spread_points, prefs.baseline.lot);
+            note_bl.min_gap_points,
+            note_bl.max_spread_points, note_bl.lot);
         text_colored(prefs.baseline.enabled ? kMuted : kWarn, baseline_note);
     }
 
@@ -3630,62 +3868,150 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             text_colored(kNegative, "baseline: " + prefs.baseline.error);
 
         char header[384] = {};
+        const SymbolBaseline& hdr_bl = selected_baseline(prefs.baseline);
         std::snprintf(
             header, sizeof(header),
             "STRATEGY BASELINE | %s | gap %.2f | spread %.2f | lot %.2f | "
             "target %.2f | TP %.2f | SL %.2f | %s###bl_section",
-            prefs.baseline.symbol.c_str(), prefs.baseline.min_gap_points,
-            prefs.baseline.max_spread_points, prefs.baseline.lot,
-            prefs.baseline.combined_target_points,
-            prefs.baseline.leg_tp_points, prefs.baseline.leg_sl_points,
-            prefs.baseline.exit_mode.c_str());
+            prefs.baseline.symbol.c_str(), hdr_bl.min_gap_points,
+            hdr_bl.max_spread_points, hdr_bl.lot,
+            hdr_bl.combined_target_points,
+            hdr_bl.tp_points, hdr_bl.sl_points,
+            hdr_bl.exit_mode.c_str());
 
         if (ImGui::CollapsingHeader(header)) {
             ImGui::TextDisabled(
                 "Runtime override at START; the repo config is never modified.");
+            // P1: pick which symbol to edit. The override written at START
+            // covers every symbol, so edits accumulate per symbol.
+            if (!prefs.baseline.symbols.empty()) {
+                ImGui::SetNextItemWidth(220.0f);
+                if (ImGui::BeginCombo("##bl_symbol", prefs.baseline.symbol.c_str())) {
+                    for (const auto& [sym, values] : prefs.baseline.symbols) {
+                        (void)values;
+                        const bool active = sym == prefs.baseline.symbol;
+                        if (ImGui::Selectable(sym.c_str(), active)) {
+                            prefs.baseline.symbol = sym;
+                            prefs.dirty = true;
+                        }
+                        if (active) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled(
+                    "config symbol to edit (%d)",
+                    static_cast<int>(prefs.baseline.symbols.size()));
+                if (prefs.baseline.symbols.size() == 1) {
+                    ImGui::TextDisabled(
+                        "This config defines one symbol; the override applies "
+                        "to it.");
+                }
+            }
+            // P4 restart banner: the engine only reads the override at process
+            // start, so any edit is pending until the next START. While live,
+            // edits cannot take effect at all.
+            if (prefs.baseline.loaded) {
+                const bool pending =
+                    baseline_fingerprint(prefs.baseline) !=
+                    prefs.baseline.applied_fingerprint;
+                if (engine_live) {
+                    text_colored(
+                        kWarn,
+                        "ENGINE LIVE: baseline edits are saved for the next "
+                        "START, not this run.");
+                } else if (pending) {
+                    text_colored(
+                        kWarn,
+                        "Changes pending: press START to write "
+                        "strategy_override.ini and apply them.");
+                } else {
+                    text_colored(kMuted,
+                                 "Baseline matches the last START.");
+                }
+            }
             ImGui::BeginDisabled(!prefs.baseline.loaded);
+            // Only bind to a real loaded entry; a missing/unknown symbol uses a
+            // local fallback so a redraw never mutates the per-symbol map with
+            // default rows that could later be written over real config values.
+            SymbolBaseline fallback{};
+            SymbolBaseline& cur =
+                (prefs.baseline.loaded &&
+                 prefs.baseline.symbols.count(prefs.baseline.symbol) != 0)
+                    ? prefs.baseline.symbols[prefs.baseline.symbol]
+                    : fallback;
             const char* modes[] = {"combined_gap", "at_mean", "tpsl"};
             int mode_index = 0;
             for (int i = 0; i < 3; ++i)
-                if (prefs.baseline.exit_mode == modes[i]) mode_index = i;
+                if (cur.exit_mode == modes[i]) mode_index = i;
+
+            // P4 source badge: append cfg/risk/override after a field label.
+            const auto lit_cur = prefs.baseline.loaded_values.find(
+                prefs.baseline.symbol);
+            const SymbolBaseline& loaded_cur =
+                lit_cur == prefs.baseline.loaded_values.end()
+                    ? cur
+                    : lit_cur->second;
+            const bool spread_risk =
+                prefs.baseline.max_spread_from_risk.count(
+                    prefs.baseline.symbol) != 0 &&
+                prefs.baseline.max_spread_from_risk.at(
+                    prefs.baseline.symbol);
+            const auto badge = [&](const char* field, double current,
+                                   double loaded) {
+                const char* src = field_source(field, current, loaded,
+                                               spread_risk);
+                ImGui::SameLine();
+                const ImU32 col = std::string(src) == "override"
+                                      ? kPositive
+                                      : (std::string(src) == "risk" ? kWarn
+                                                                    : kMuted);
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col), "[%s]",
+                                   src);
+            };
 
             if (ImGui::BeginTable("##bl_grid", 4,
                                   ImGuiTableFlags_SizingFixedFit |
                                       ImGuiTableFlags_PadOuterX)) {
                 ImGui::TableSetupColumn(
-                    "l1", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+                    "l1", ImGuiTableColumnFlags_WidthFixed, 150.0f);
                 ImGui::TableSetupColumn(
-                    "v1", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+                    "v1", ImGuiTableColumnFlags_WidthFixed, 150.0f);
                 ImGui::TableSetupColumn(
-                    "l2", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+                    "l2", ImGuiTableColumnFlags_WidthFixed, 150.0f);
                 ImGui::TableSetupColumn(
-                    "v2", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+                    "v2", ImGuiTableColumnFlags_WidthFixed, 150.0f);
 
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Min gap (pt)");
+                badge("min_gap_points", cur.min_gap_points,
+                      loaded_cur.min_gap_points);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::InputDouble("##bl_gap",
-                                   &prefs.baseline.min_gap_points,
+                                   &cur.min_gap_points,
                                    0.0, 0.0, "%.2f");
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Max spread (pt)");
+                badge("max_spread_points", cur.max_spread_points,
+                      loaded_cur.max_spread_points);
                 ImGui::TableSetColumnIndex(3);
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::InputDouble("##bl_spread",
-                                   &prefs.baseline.max_spread_points,
+                                   &cur.max_spread_points,
                                    0.0, 0.0, "%.2f");
 
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Lot");
+                badge("lot", cur.lot, loaded_cur.lot);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_lot", &prefs.baseline.lot,
+                ImGui::InputDouble("##bl_lot", &cur.lot,
                                    0.0, 0.0, "%.2f");
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
@@ -3693,7 +4019,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 ImGui::TableSetColumnIndex(3);
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::InputDouble("##bl_target",
-                                   &prefs.baseline.combined_target_points,
+                                   &cur.combined_target_points,
                                    0.0, 0.0, "%.2f");
 
                 ImGui::TableNextRow();
@@ -3702,15 +4028,163 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 ImGui::TextDisabled("Leg TP (pt)");
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_tp", &prefs.baseline.leg_tp_points,
+                ImGui::InputDouble("##bl_tp", &cur.leg_tp_points,
                                    0.0, 0.0, "%.2f");
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Leg SL (pt)");
                 ImGui::TableSetColumnIndex(3);
                 ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_sl", &prefs.baseline.leg_sl_points,
+                ImGui::InputDouble("##bl_sl", &cur.leg_sl_points,
                                    0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("TP (pt)");
+                badge("tp_points", cur.tp_points, loaded_cur.tp_points);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_tp_points", &cur.tp_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("SL (pt)");
+                badge("sl_points", cur.sl_points, loaded_cur.sl_points);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_sl_points", &cur.sl_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Commission (pt)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_commission", &cur.commission_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Signal mode");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##bl_sig_mode",
+                                      cur.signal_mode == 0 ? "0 mid/mid"
+                                                           : "1 tradable")) {
+                    if (ImGui::Selectable("0 mid/mid",
+                                          cur.signal_mode == 0)) {
+                        cur.signal_mode = 0;
+                        prefs.dirty = true;
+                    }
+                    if (ImGui::Selectable("1 tradable",
+                                          cur.signal_mode == 1)) {
+                        cur.signal_mode = 1;
+                        prefs.dirty = true;
+                    }
+                    ImGui::EndCombo();
+                }
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Min hold (s)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_min_hold", &cur.min_hold_sec,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Pair confirm (ms)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_pair_confirm", &cur.pair_confirm_ms,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Rand close from (s)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_rand_from",
+                                   &cur.random_close_from_sec,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Rand close to (s)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_rand_to", &cur.random_close_to_sec,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Pair TP (money)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_pair_tp", &cur.pair_tp_money,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Pair SL (money)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_pair_sl", &cur.pair_sl_money,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Exit dev (pt)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_exit_dev", &cur.exit_dev_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Window");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputInt("##bl_window", &cur.window, 0, 0);
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Pair slots");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputInt("##bl_pair_slots", &cur.pair_slots, 0, 0);
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Entry limit off (pt)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_entry_off",
+                                   &cur.entry_limit_offset_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Entry order type");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##bl_entry_type",
+                                      cur.entry_order_type.c_str())) {
+                    const char* types[] = {"market", "limit", "stop",
+                                           "postonly"};
+                    for (int i = 0; i < 4; ++i) {
+                        const bool active = cur.entry_order_type == types[i];
+                        if (ImGui::Selectable(types[i], active)) {
+                            cur.entry_order_type = types[i];
+                            prefs.dirty = true;
+                        }
+                        if (active) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
 
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
@@ -3722,7 +4196,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     for (int i = 0; i < 3; ++i) {
                         const bool active = mode_index == i;
                         if (ImGui::Selectable(modes[i], active)) {
-                            prefs.baseline.exit_mode = modes[i];
+                            cur.exit_mode = modes[i];
                             prefs.dirty = true;
                         }
                         if (active) ImGui::SetItemDefaultFocus();
