@@ -93,6 +93,46 @@ the MetaTrader EA, which cannot be tested in CI.
 - Engine-scoped math (spread, gap, TP/SL, breakeven/trailing, PnL points, vol
   filter, execution offsets, per-trade journal) must use `eng->point_px`.
 
+## Strategy override contract (UI <-> engine)
+
+- The per-symbol override allow-list lives in **one place**:
+  `include/hft/strategy_override_schema.hpp` (`hft::kOverrideFields`). The UI
+  writer/validator (`apps/ui/connections_ui.cpp`) and the engine validator
+  (`apply_strategy_override_file` in `src/main.cpp`) must both derive membership,
+  bounds, enum values, and JSON string-vs-number emission from it. Do **not**
+  reintroduce a hand-maintained key list in either place (M6 drift).
+- Only strategy/risk thresholds are overrideable (`<SYM>.<field>`, keys per the
+  schema). **Not** overrideable and config-only: `<SYM>.point`,
+  `contract_size`/`venue_contract_sizes`, strategy type, `hedge_mirror`,
+  `multileg_*`, ports, credentials, and all `risk_limits.json` limits.
+- `tp_points`/`sl_points` resolve per symbol (`<SYM>.tp_points`/`.sl_points`,
+  falling back to global `cfg.tp_points`/`cfg.sl_points`); the one-leg `tpsl`
+  exit and risk sizing use the per-engine values.
+- Override values apply **at START only** (read once at process start); there is
+  no live mutation. The UI must warn and lock the editor while the engine runs.
+- Value precedence: override file > `<SYM>.*` config > `risk_limits.json`
+  default. UI shows a per-field source badge (cfg / risk / override).
+
+## Adaptive symbols (broker suffix vs base symbol)
+
+- Config `symbols` holds the **base symbol** (`EURUSD`, `XAUUSD`), never a
+  broker spelling. The broker's wire name (`EURUSD.m`, `EURUSD.ecn`,
+  `EURUSD+`, `XAUUSDs`) is resolved at the wire layer, not in the strategy/risk
+  keys, so parameters are keyed on the base symbol and survive a suffix change.
+- Base↔variant matching is `hft::symbol_variant_of(base, candidate, extra)` in
+  `include/hft/config.hpp`. It is deliberately conservative: exact match;
+  separator suffix (`._+#-`) with a ≤8 tail; bare `+`; or a 1–2 char bare
+  alpha suffix (1-char must be lowercase). A 3-letter all-caps tail
+  (`EURUSDJPY`) is a different pair and must NOT match. An optional config
+  `symbol_suffixes` ("m,ecn,pro") supplies curated no-separator suffixes.
+- The UI auto-fills `--wire-a/--wire-b` **only when exactly one** terminal
+  symbol matches the canonical base. Zero or multiple matches leaves the field
+  to the operator (never guess a chart).
+- One symbol per START: the UI passes `--symbol=<base>`; presets are filtered to
+  the selected symbol. Multi-symbol in one process is a separate design.
+- `--symbol`, `--strategy-override`, `--wire-a/b` use `=` syntax only
+  (`--symbol=EURUSD`); a space-separated value is ignored by the CLI parser.
+
 ## Working style
 
 - One batch = one purpose = one commit. Do not mix a wire/shm/config-key change
