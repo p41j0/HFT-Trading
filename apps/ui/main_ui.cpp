@@ -6232,7 +6232,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                        static_cast<double>(bridge_ms), ui_now);
 
         // ---- Content area ------------------------------------------------
-        const float status_h = 52.0f * g_font_scale;
+        const float status_h = 28.0f * g_font_scale;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float content_h = avail.y - status_h - 8.0f > 120.0f
                                     ? avail.y - status_h - 8.0f
@@ -7457,12 +7457,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::BeginChild("status", ImVec2(view_sz.x, status_h),
                           ImGuiChildFlags_Borders);
         sample_sys_stats(g_sys);
-        char utc[64];
-        format_utc(live ? s.ts_ns
-                        : static_cast<std::uint64_t>(ui_now),
-                   utc, sizeof(utc));
         char status1[512];
-        char status2[512];
         if (meta_fresh && M.engine_count > 0) {
             std::uint32_t pick = 0;
             for (std::uint32_t i = 0; i < M.engine_count; ++i)
@@ -7471,54 +7466,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                     break;
                 }
             const auto& se = M.engines[pick];
-            const std::string fast_age =
-                fmt_age_ns(ui_now, se.fast.last_tick_ns);
-            const std::string slow_age =
-                fmt_age_ns(ui_now, se.slow.last_tick_ns);
-            const char* fast_link =
-                !se.fast.connected ? "down"
-                                   : (se.fast.subscribed ? "ok" : "wait");
-            const char* slow_link =
-                !se.slow.connected ? "down"
-                                   : (se.slow.subscribed ? "ok" : "wait");
-            std::snprintf(
-                status1, sizeof(status1),
-                "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  %s %s  |  "
-                "engine %s  |  up %s  |  PID %u  |  bridge %s",
-                g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
-                M.env, M.mode, se.name,
-                fmt_uptime_ns(s.uptime_ns).c_str(), M.pid,
-                fmt_age_ms(bridge_ms).c_str());
-            std::snprintf(
-                status2, sizeof(status2),
-                "FAST %s %s %s  /  SLOW %s %s %s  |  spacing %dms  |  "
-                "signals %llu  |  orders %llu  |  %s",
-                se.fast.source[0] ? se.fast.source : "-",
-                fast_link, fast_age.c_str(),
-                se.slow.source[0] ? se.slow.source : "-",
-                slow_link, slow_age.c_str(),
-                se.spacing_remain_ms,
-                static_cast<unsigned long long>(se.signals),
-                static_cast<unsigned long long>(s.orders_sent), utc);
+            // Bridge, feed ages, spacing, signals/orders and the clock live in
+            // the title bar / Dashboard / Workspace; the status bar keeps only
+            // machine health + identity so nothing is duplicated.
+            std::snprintf(status1, sizeof(status1),
+                          "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  %s %s  |  "
+                          "engine %s  |  up %s  |  PID %u",
+                          g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct, M.env,
+                          M.mode, se.name, fmt_uptime_ns(s.uptime_ns).c_str(),
+                          M.pid);
         } else {
             std::snprintf(status1, sizeof(status1),
-                          "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  v2 "
-                          "bridge  |  ticks %llu  |  orders %llu  |  %s",
+                          "CPU %.0f%%  MEM %.0f%%  DISK %.0f%%  |  v2 bridge  |  "
+                          "ticks %llu  |  orders %llu",
                           g_sys.cpu_pct, g_sys.mem_pct, g_sys.disk_pct,
                           static_cast<unsigned long long>(s.ticks_popped),
-                          static_cast<unsigned long long>(s.orders_sent), utc);
-            status2[0] = '\0';
+                          static_cast<unsigned long long>(s.orders_sent));
         }
         const float status_y = 5.0f * g_font_scale;
         ImGui::SetCursorPosX(12);
         ImGui::SetCursorPosY(status_y);
         ImGui::TextUnformatted(status1);
-        if (status2[0] != '\0') {
-            ImGui::SetCursorPosX(12);
-            ImGui::SetCursorPosY(status_y + ImGui::GetTextLineHeight() +
-                                 2.0f * g_font_scale);
-            ImGui::TextUnformatted(status2);
-        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
