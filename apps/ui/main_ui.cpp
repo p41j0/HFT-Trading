@@ -2284,20 +2284,19 @@ void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
     double lo = 1e18;
     double hi = -1e18;
     bool any = false;
+    const auto consider = [&](std::int64_t px) {
+        if (px <= 0) return;
+        const double d = static_cast<double>(px) / 1e8;
+        lo = d < lo ? d : lo;
+        hi = d > hi ? d : hi;
+        any = true;
+    };
     for (std::size_t k = first; k < h.count; ++k) {
         const WsPoint& v = h.at(k);
-        if (v.fast_px > 0) {
-            const double d = static_cast<double>(v.fast_px) / 1e8;
-            lo = d < lo ? d : lo;
-            hi = d > hi ? d : hi;
-            any = true;
-        }
-        if (v.slow_px > 0) {
-            const double d = static_cast<double>(v.slow_px) / 1e8;
-            lo = d < lo ? d : lo;
-            hi = d > hi ? d : hi;
-            any = true;
-        }
+        consider(v.fast_px);
+        consider(v.fast_ask_px);
+        consider(v.slow_px);
+        consider(v.slow_ask_px);
     }
     if (!any || hi <= lo) {
         dl->AddText(ImVec2(p.x + 12, p.y + 10), kColMutedFg,
@@ -2335,43 +2334,70 @@ void ws_price_chart(const WsHistory& h, const hft::UiEngineMeta& e,
         dl->AddLine(ImVec2(gx, ty), ImVec2(gx, by), grid);
     }
 
-    const auto series = [&](bool fast) {
+    // Four series: each provider's bid and ask. Bid is solid, ask is lighter
+    // and dashed-in-feel (thinner). Colors: provider A = blue, provider B =
+    // amber; ask reuses the same hue at a dimmer alpha so a mid is readable.
+    const auto series = [&](std::int64_t WsPoint::*field, ImU32 col,
+                            float thick) {
         bool have = false;
         ImVec2 prev{};
         for (std::size_t k = first; k < h.count; ++k) {
             const WsPoint& v = h.at(k);
-            const std::int64_t px = fast ? v.fast_px : v.slow_px;
+            const std::int64_t px = v.*field;
             if (px <= 0) {
                 have = false;
                 continue;
             }
             const ImVec2 cur(xof(v.ts_ns),
                              yof(static_cast<double>(px) / 1e8));
-            if (have)
-                dl->AddLine(prev, cur,
-                            fast ? kColInfo : kColWarnFg, 1.6f);
+            if (have) dl->AddLine(prev, cur, col, thick);
             prev = cur;
             have = true;
         }
     };
-    series(true);
-    series(false);
+    const ImU32 a_bid = kColInfo;
+    const ImU32 a_ask = IM_COL32(0x5A, 0xA0, 0xE0, 0xFF); // lighter blue
+    const ImU32 b_bid = kColWarnFg;
+    const ImU32 b_ask = IM_COL32(0xE0, 0xB0, 0x70, 0xFF); // lighter amber
+    series(&WsPoint::fast_ask_px, a_ask, 1.0f);
+    series(&WsPoint::slow_ask_px, b_ask, 1.0f);
+    series(&WsPoint::fast_px, a_bid, 1.8f);
+    series(&WsPoint::slow_px, b_bid, 1.8f);
     ws_draw_markers(dl, h, e, first, lx, rx, ty, by);
 
+    // Axis labels use the actual price digits per provider (not a fixed 5dp).
+    const int digits =
+        e.fast.price_digits > 0
+            ? e.fast.price_digits
+            : (e.slow.price_digits > 0 ? e.slow.price_digits : 5);
     char top[64];
     char bot[64];
-    std::snprintf(top, sizeof(top), "%.5f", hi);
-    std::snprintf(bot, sizeof(bot), "%.5f", lo);
+    char midbuf[64];
+    std::snprintf(top, sizeof(top), "%.*f", digits, hi);
+    std::snprintf(bot, sizeof(bot), "%.*f", digits, lo);
+    std::snprintf(midbuf, sizeof(midbuf), "%.*f", digits, (lo + hi) * 0.5);
     dl->AddText(ImVec2(rx + 8, ty - 6), kColMutedFg, top);
+    dl->AddText(ImVec2(rx + 8, (ty + by) * 0.5f - 6), kColMutedFg, midbuf);
     dl->AddText(ImVec2(rx + 8, by - 6), kColMutedFg, bot);
     const char* edge = hold ? "held" : "now";
     dl->AddText(ImVec2(rx - ImGui::CalcTextSize(edge).x, by + 2),
                 kColMutedFg, edge);
 
-    char leg[128];
-    std::snprintf(leg, sizeof(leg), "FAST %s   SLOW %s",
-                  fmt_px(e.fast.bid_px, e.fast.price_digits).c_str(),
-                  fmt_px(e.slow.bid_px, e.slow.price_digits).c_str());
+    // Provider names: OneLeg = cFIX fast vs MT4/5 slow; TwoLeg = broker A/B.
+    const bool two = e.kind == 2;
+    const char* pa = two ? "BROKER A (MT4/5)"
+                         : "FAST (cFIX)";
+    const char* pb = two ? "BROKER B (MT4/5)"
+                         : "SLOW (MT4/5)";
+    const int da = e.fast.price_digits;
+    const int db = e.slow.price_digits;
+    char leg[256];
+    std::snprintf(leg, sizeof(leg),
+                  "%s bid %s ask %s   |   %s bid %s ask %s", pa,
+                  fmt_px(e.fast.bid_px, da).c_str(),
+                  fmt_px(e.fast.ask_px, da).c_str(), pb,
+                  fmt_px(e.slow.bid_px, db).c_str(),
+                  fmt_px(e.slow.ask_px, db).c_str());
     dl->AddText(ImVec2(p.x + 10, p.y + 6), kColForeground, leg);
     ImGui::Dummy(ImVec2(width, height));
 }
@@ -5576,10 +5602,11 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
             }
             const WsHistory& h = g_ws_hist[sel];
             ImGui::TextDisabled("samples %zu  |  %.1f s window  |  "
-                                "fast/slow bid fixed-point  |  "
+                                "bid & ask per provider (actual prices)  |  "
                                 "markers E entry / X exit / P pair / R revert",
                                 h.count, static_cast<double>(g_ws.span_sec));
-            section_label("PRICE - FAST VS SLOW BID");
+            section_label(e.kind == 2 ? "PRICE - BROKER A VS BROKER B"
+                                      : "PRICE - FAST (cFIX) VS SLOW (MT4/5)");
             ws_price_chart(h, e, g_ws.span_sec,
                            ImGui::GetContentRegionAvail().x, 300.0f,
                            g_ws.hold);
