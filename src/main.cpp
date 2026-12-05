@@ -16,6 +16,7 @@
 #endif
 
 #include "hft/config.hpp"
+#include "hft/strategy_override_schema.hpp"
 #include "hft/economics.hpp"
 #include "hft/provider_registry.hpp"
 #include "hft/strategy_instance.hpp"
@@ -173,6 +174,12 @@ struct SymbolEngine {
     std::int64_t  combined_target = 30;    // gap-narrowing take-profit, points
     std::int64_t  leg_tp          = 3000;  // per-leg max take-profit, points (arms exit)
     std::int64_t  leg_sl          = 3000;  // per-leg max stop-loss, points (arms exit)
+    // One-leg tpsl exit bracket, resolved per symbol from
+    // "<SYM>.tp_points"/"<SYM>.sl_points" (falling back to the global
+    // cfg.tp_points/cfg.sl_points). Kept on the engine so a mixed-asset config
+    // gives each symbol its own TP/SL instead of one global scalar.
+    std::int64_t  tp_points       = 0;
+    std::int64_t  sl_points       = 0;
     // S13 PairSpec basket money exit: aggregate unrealized P&L of BOTH hedge
     // legs on the live mark, in account currency. 0 = disabled. TP closes at
     // >= pair_tp_money, SL at <= -pair_sl_money; the SL is the hard floor.
@@ -398,7 +405,15 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
     if (!hft::load_execution_policy(cfg.raw, std::string(), base, global,
                                    &exec_error))
         return fail("exec policy: " + exec_error);
-    if (!hft::load_execution_policy(cfg.raw, preset.symbol + ".", global,
+    // Per-symbol entry order type/offset (overrideable), then the exec_open_*
+    // refinement on top — mirrors the main engine loop.
+    hft::ExecutionPolicy sym_base = global;
+    sym_base.open_type = lookup_str(cfg.raw, preset.symbol + ".entry_order_type",
+                                    global.open_type);
+    sym_base.open_offset_points = lookup_num(
+        cfg.raw, preset.symbol + ".entry_limit_offset_points",
+        global.open_offset_points);
+    if (!hft::load_execution_policy(cfg.raw, preset.symbol + ".", sym_base,
                                     e->exec_policy, &exec_error))
         return fail("exec policy: " + exec_error);
 
@@ -721,17 +736,10 @@ bool apply_strategy_override_file(
             return false;
         }
 
-        const bool exit_mode = field == "exit_mode";
-        const bool numeric_field =
-            field == "min_gap_points" || field == "max_spread_points" ||
-            field == "lot" || field == "combined_target_points" ||
-            field == "leg_tp_points" || field == "leg_sl_points" ||
-            field == "pair_confirm_ms" || field == "pair_tp_money" ||
-            field == "pair_sl_money" ||
-            field == "min_hold_sec" || field == "random_close_from_sec" ||
-            field == "random_close_to_sec" || field == "signal_mode" ||
-            field == "commission_points";
-        if (!exit_mode && !numeric_field) {
+        // M6: membership and bounds come from the single shared schema so the
+        // UI writer and this validator cannot drift apart.
+        const hft::OverrideField* spec = hft::find_override_field(field);
+        if (spec == nullptr) {
             if (error != nullptr)
                 *error = "line " + std::to_string(line_no) +
                          ": parameter not overrideable: " + field;
@@ -744,11 +752,11 @@ bool apply_strategy_override_file(
             return false;
         }
 
-        if (exit_mode) {
-            if (val != "combined_gap" && val != "at_mean" && val != "tpsl") {
+        if (spec->kind == hft::OverrideKind::Enum) {
+            if (!hft::override_enum_allowed(*spec, val)) {
                 if (error != nullptr)
-                    *error = "line " + std::to_string(line_no) +
-                             ": exit_mode must be combined_gap, at_mean or tpsl";
+                    *error = "line " + std::to_string(line_no) + ": " +
+                             spec->name + " is not an allowed value";
                 return false;
             }
             values[key] = val;
@@ -772,22 +780,19 @@ bool apply_strategy_override_file(
             return false;
         }
 
-        const bool ge0 = d >= 0.0;
-        if (field == "min_gap_points" && (!ge0 || d > 1e6)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": min_gap_points out of range";
+        if (!hft::override_number_allowed(*spec, d)) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) + ": " + spec->name +
+                         " out of range";
             return false;
         }
-        if (field == "max_spread_points" && (!ge0 || d > 1e6)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": max_spread_points out of range";
-            return false;
-        }
+        // `lot` has extra constraints beyond the schema bounds: a positive
+        // 0.01 step and the risk position cap.
         if (field == "lot") {
             const long long micro = std::llround(d * LOT_SCALE);
             const double round_trip =
                 static_cast<double>(micro) / static_cast<double>(LOT_SCALE);
-            if (micro <= 0 || d > 10.0 || std::fabs(d - round_trip) > 1e-9) {
+            if (micro <= 0 || std::fabs(d - round_trip) > 1e-9) {
                 if (error != nullptr) *error = "line " + std::to_string(line_no) +
                     ": lot must be a positive 0.01 step";
                 return false;
@@ -797,39 +802,6 @@ bool apply_strategy_override_file(
                     ": lot above risk max_position_micro";
                 return false;
             }
-        }
-        if ((field == "combined_target_points" || field == "leg_tp_points" ||
-             field == "leg_sl_points") && (!ge0 || d > 1e6)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": points out of range";
-            return false;
-        }
-        if (field == "pair_confirm_ms" && (!ge0 || d > 600000.0)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": pair_confirm_ms out of range";
-            return false;
-        }
-        if ((field == "pair_tp_money" || field == "pair_sl_money") &&
-            (!ge0 || d > 1e12)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": pair money limit out of range";
-            return false;
-        }
-        if ((field == "min_hold_sec" || field == "random_close_from_sec" ||
-             field == "random_close_to_sec") && (!ge0 || d > 86400.0)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": seconds out of range";
-            return false;
-        }
-        if (field == "signal_mode" && d != 0.0 && d != 1.0) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": signal_mode must be 0 or 1";
-            return false;
-        }
-        if (field == "commission_points" && (!ge0 || d > 1e5)) {
-            if (error != nullptr) *error = "line " + std::to_string(line_no) +
-                ": commission_points out of range";
-            return false;
         }
         values[key] = val;
     }
@@ -866,8 +838,16 @@ bool apply_strategy_override_file(
         if (!first) overlay += ",\n";
         first = false;
         overlay += "  \"" + key + "\": ";
-        if (key.size() >= 9 &&
-            key.compare(key.size() - 9, 9, "exit_mode") == 0)
+        // Enum fields (exit_mode, entry_order_type, ...) are JSON strings;
+        // numeric fields are emitted bare. Decide from the shared schema so a
+        // new enum never needs a hand-maintained suffix check here.
+        const std::size_t dot = key.rfind('.');
+        const std::string field =
+            dot == std::string::npos ? key : key.substr(dot + 1);
+        const hft::OverrideField* spec = hft::find_override_field(field);
+        const bool string_field =
+            spec != nullptr && spec->kind == hft::OverrideKind::Enum;
+        if (string_field)
             overlay += "\"" + value + "\"";
         else
             overlay += value;
@@ -1678,11 +1658,29 @@ int main(int argc, char** argv) {
             return 2;
         }
         for (const auto& sym : symbol_names) {
-            hft::ExecutionPolicy policy = global;
-            if (!hft::load_execution_policy(cfg.raw, sym + ".", global,
+            // Per-symbol entry order type/offset ("<SYM>.entry_order_type",
+            // "<SYM>.entry_limit_offset_points"), defaulting to the global
+            // entry_* values already carried by `global`. The overlay makes
+            // these overrideable too. The execution-policy loader can still
+            // refine them via "<SYM>.exec_open_type"/".exec_open_offset_points".
+            hft::ExecutionPolicy sym_base = global;
+            sym_base.open_type = lookup_str(cfg.raw, sym + ".entry_order_type",
+                                            global.open_type);
+            sym_base.open_offset_points =
+                lookup_num(cfg.raw, sym + ".entry_limit_offset_points",
+                           global.open_offset_points);
+            hft::ExecutionPolicy policy = sym_base;
+            if (!hft::load_execution_policy(cfg.raw, sym + ".", sym_base,
                                             policy, &exec_error)) {
                 std::printf("FATAL exec config %s: %s\n", sym.c_str(),
                             exec_error.c_str());
+                return 2;
+            }
+            if (policy.open_type != "market" && policy.open_type != "limit" &&
+                policy.open_type != "stop" && policy.open_type != "postonly") {
+                std::printf("FATAL exec config %s: entry_order_type must be "
+                            "market|limit|stop|postonly (got '%s')\n",
+                            sym.c_str(), policy.open_type.c_str());
                 return 2;
             }
             exec_policies[sym] = policy;
@@ -2394,6 +2392,55 @@ int main(int argc, char** argv) {
                                 "(got %g)\n", nm.c_str(), pt);
                     point_invalid = true;
                 }
+                // Per-symbol TP/SL bracket ("<SYM>.tp_points"/".sl_points"),
+                // defaulting to the global cfg.tp_points/cfg.sl_points.
+                const double tp = lookup_num(cfg.raw, nm + ".tp_points",
+                                             cfg.tp_points);
+                const double sl = lookup_num(cfg.raw, nm + ".sl_points",
+                                             cfg.sl_points);
+                std::printf("  symbol tpsl: %-8s tp=%.2f sl=%.2f\n",
+                            nm.c_str(), tp, sl);
+                if (!std::isfinite(tp) || tp < 0.0 || tp > 1e6 ||
+                    !std::isfinite(sl) || sl < 0.0 || sl > 1e6) {
+                    std::printf("  FATAL config: %s tp_points/sl_points must "
+                                "be finite and in 0..1000000\n", nm.c_str());
+                    point_invalid = true;
+                }
+                // P3 per-symbol behavior knobs, all overrideable. Printed so
+                // the contract is observable and a bad value fails the gate.
+                const double exit_dev = lookup_num(
+                    cfg.raw, nm + ".exit_dev_points", 5.0);
+                const double window = lookup_num(
+                    cfg.raw, nm + ".window", 20.0);
+                const double slots = lookup_num(
+                    cfg.raw, nm + ".pair_slots", 1.0);
+                const std::string otype = lookup_str(
+                    cfg.raw, nm + ".entry_order_type", cfg.entry_order_type);
+                const double ooffset = lookup_num(
+                    cfg.raw, nm + ".entry_limit_offset_points",
+                    cfg.entry_limit_offset_points);
+                std::printf("  symbol exec: %-8s type=%-8s off=%.2f "
+                            "exit_dev=%.0f win=%.0f slots=%.0f\n",
+                            nm.c_str(), otype.c_str(), ooffset, exit_dev,
+                            window, slots);
+                if (!std::isfinite(exit_dev) || exit_dev < 0.0 ||
+                    exit_dev > 1e6 || !std::isfinite(window) ||
+                    window < 0.0 || window > 1e6 ||
+                    !std::isfinite(ooffset) || ooffset < 0.0 ||
+                    ooffset > 1e6 || std::round(slots) < 1.0 ||
+                    std::round(slots) > 8.0 || std::round(slots) != slots) {
+                    std::printf("  FATAL config: %s exit_dev_points/window/"
+                                "entry_limit_offset_points/pair_slots out of "
+                                "range\n", nm.c_str());
+                    point_invalid = true;
+                }
+                if (otype != "market" && otype != "limit" && otype != "stop" &&
+                    otype != "postonly") {
+                    std::printf("  FATAL config: %s entry_order_type must be "
+                                "market|limit|stop|postonly (got '%s')\n",
+                                nm.c_str(), otype.c_str());
+                    point_invalid = true;
+                }
                 if (!has_override) {
                     if (!inherited.empty()) inherited += ",";
                     inherited += nm;
@@ -2844,6 +2891,23 @@ int main(int argc, char** argv) {
             e->name     = instance_name;
             e->slot     = slot_i++;
             e->stg_type = stype;
+
+            // Per-symbol one-leg TP/SL bracket ("<SYM>.tp_points"/".sl_points"),
+            // defaulting to the global cfg.tp_points/cfg.sl_points. Resolved
+            // here so each symbol in a mixed-asset config gets its own band.
+            const double sym_tp_d =
+                lookup_num(cfg.raw, pf + "tp_points", cfg.tp_points);
+            const double sym_sl_d =
+                lookup_num(cfg.raw, pf + "sl_points", cfg.sl_points);
+            if (!std::isfinite(sym_tp_d) || sym_tp_d < 0.0 ||
+                sym_tp_d > 1e6 || !std::isfinite(sym_sl_d) || sym_sl_d < 0.0 ||
+                sym_sl_d > 1e6) {
+                std::printf("FATAL config: %s tp_points/sl_points must be "
+                            "finite and in 0..1000000\n", nm.c_str());
+                return 2;
+            }
+            e->tp_points = static_cast<std::int64_t>(std::llround(sym_tp_d));
+            e->sl_points = static_cast<std::int64_t>(std::llround(sym_sl_d));
 
 
             if (stype == "ml_alpha") {
@@ -4112,11 +4176,6 @@ int main(int argc, char** argv) {
     std::uint64_t lat_n   = 0;
     bool          stale_warned = false;
     bool          route_miss_warned = false;
-
-    const std::int64_t tp_pts =
-        static_cast<std::int64_t>(std::llround(cfg.tp_points));
-    const std::int64_t sl_pts =
-        static_cast<std::int64_t>(std::llround(cfg.sl_points));
 
     // Hedge pairs in flight (parallel ORDER_INTENT dispatch)
     std::vector<HedgePair> hedge_pairs;
@@ -8022,9 +8081,9 @@ int main(int argc, char** argv) {
                             ? eng->exit_slip_pts
                             : 0;
                     const std::int64_t eff_tp =
-                        hft::smart_close_tp_pts(tp_pts, exit_slip_pts);
+                        hft::smart_close_tp_pts(eng->tp_points, exit_slip_pts);
                     const std::int64_t eff_sl =
-                        hft::smart_close_sl_pts(sl_pts, exit_slip_pts);
+                        hft::smart_close_sl_pts(eng->sl_points, exit_slip_pts);
                     exit_now = pts >= eff_tp || pts <= -eff_sl;
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {
@@ -8152,7 +8211,7 @@ int main(int argc, char** argv) {
                 vspec.fixed_lots      = cfg.lot;
                 vspec.risk_pct        = cfg.volume_risk_pct;
                 vspec.equity          = equity_now;
-                vspec.stop_points     = cfg.sl_points;
+                vspec.stop_points     = static_cast<double>(eng->sl_points);
                 vspec.point_value_lot = contract_now * cfg.point;
                 vspec.equity_divider  = cfg.volume_equity_divider;
                 vspec.min_lots        = cfg.volume_min_lots;
