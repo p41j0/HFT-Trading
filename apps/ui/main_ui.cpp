@@ -299,13 +299,53 @@ void status_pill(bool ok, const char* ok_text, const char* bad_text) {
     ImGui::PopStyleColor();
 }
 
-void format_utc(std::uint64_t ns, char* out, std::size_t out_len) {
+// Display clock: the MT4/5 server clock is EET/EEST (UTC+2 winter, UTC+3 during
+// EU summer time). This affects only how timestamps are rendered, never the
+// engine's internal UTC. 0 = plain UTC, 120 = UTC+2, 180 = UTC+3.
+int g_display_offset_min = 120;
+
+// Minutes to add to UTC for the EU/EET server clock at `ns` (DST automatic:
+// last Sunday of March 01:00 UTC .. last Sunday of October 01:00 UTC).
+int eet_offset_min(std::uint64_t ns) {
+    if (ns == 0) return 120;
     const std::time_t secs = static_cast<std::time_t>(ns / 1000000000ULL);
+    const std::tm utc = hft::schedule_gmtime(secs);
+    const int year = utc.tm_year + 1900;
+    // DST starts last Sunday of March at 01:00 UTC, ends last Sunday of
+    // October at 01:00 UTC (EU rule; matches the MT5 server convention).
+    std::tm a{};
+    a.tm_year = year - 1900;
+    a.tm_mon = 2;
+    a.tm_mday = hft::schedule_last_weekday(year, 3, 0);
+    a.tm_hour = 1;
+    const std::time_t start = hft::schedule_timegm(&a);
+    std::tm b{};
+    b.tm_year = year - 1900;
+    b.tm_mon = 9;
+    b.tm_mday = hft::schedule_last_weekday(year, 10, 0);
+    b.tm_hour = 1;
+    const std::time_t end = hft::schedule_timegm(&b);
+    return (secs >= start && secs < end) ? 180 : 120;
+}
+
+void format_utc(std::uint64_t ns, char* out, std::size_t out_len) {
+    // Display-time offset for the server clock (EET: UTC+2 winter, UTC+3 in
+    // DST). Internal timestamps stay UTC ns; only the rendered string shifts.
+    const std::time_t base = static_cast<std::time_t>(ns / 1000000000ULL);
+    const std::int64_t ms =
+        static_cast<std::int64_t>((ns % 1000000000ULL) / 1000000ULL);
+    const int off = g_display_offset_min;
+    const char* zone = g_display_offset_min == 180
+                           ? "UTC+3"
+                           : (g_display_offset_min == 120 ? "UTC+2" : "UTC");
+    std::time_t secs = base;
+    if (off != 0) secs += static_cast<std::time_t>(off) * 60;
     std::tm tmv{};
     gmtime_s(&tmv, &secs);
-    std::snprintf(out, out_len, "%04d-%02d-%02d %02d:%02d:%02d UTC",
+    std::snprintf(out, out_len,
+                  "%04d-%02d-%02d %02d:%02d:%02d.%03lld %s",
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour,
-                  tmv.tm_min, tmv.tm_sec);
+                  tmv.tm_min, tmv.tm_sec, static_cast<long long>(ms), zone);
 }
 
 // ----------------------------------------------------------------------------
@@ -961,6 +1001,7 @@ struct UiOptions {
     double bt_max_slip = 2.0;
     double bt_zero_slip = 0.0;
     int  font_scale = 100; // 100 / 125 / 150
+    int  display_tz = 1;   // 0 = UTC, 1 = Server EET (UTC+2/+3, DST automatic)
     bool high_contrast = false;
     bool compact_density = false;
     bool hotkeys_enabled = true;
@@ -1257,7 +1298,9 @@ void load_ui_options() {
             const int s = std::atoi(val.c_str());
             g_opts.font_scale =
                 (s == 100 || s == 125 || s == 150) ? s : 100;
-        } else if (key == "high_contrast")
+        } else if (key == "display_tz")
+            g_opts.display_tz = std::atoi(val.c_str()) != 0 ? 1 : 0;
+        else if (key == "high_contrast")
             g_opts.high_contrast = std::atoi(val.c_str()) != 0;
         else if (key == "compact_density")
             g_opts.compact_density = std::atoi(val.c_str()) != 0;
@@ -1319,6 +1362,7 @@ bool save_ui_options() {
     out << "bt_max_slip=" << bt_number(g_opts.bt_max_slip) << "\n";
     out << "bt_zero_slip=" << bt_number(g_opts.bt_zero_slip) << "\n";
     out << "font_scale=" << g_opts.font_scale << "\n";
+    out << "display_tz=" << g_opts.display_tz << "\n";
     out << "high_contrast=" << (g_opts.high_contrast ? 1 : 0) << "\n";
     out << "compact_density=" << (g_opts.compact_density ? 1 : 0) << "\n";
     out << "hotkeys_enabled=" << (g_opts.hotkeys_enabled ? 1 : 0) << "\n";
@@ -1866,11 +1910,16 @@ void draw_ws_rail(const hft::UiMetaBlob& m, bool meta_fresh, int& sel,
 }
 
 void format_utc_short(std::uint64_t ns, char* out, std::size_t out_len) {
-    const std::time_t secs = static_cast<std::time_t>(ns / 1000000000ULL);
+    const std::time_t base = static_cast<std::time_t>(ns / 1000000000ULL);
+    const std::int64_t ms =
+        static_cast<std::int64_t>((ns % 1000000000ULL) / 1000000ULL);
+    std::time_t secs = base;
+    if (g_display_offset_min != 0)
+        secs += static_cast<std::time_t>(g_display_offset_min) * 60;
     std::tm tmv{};
     gmtime_s(&tmv, &secs);
-    std::snprintf(out, out_len, "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min,
-                  tmv.tm_sec);
+    std::snprintf(out, out_len, "%02d:%02d:%02d.%03lld", tmv.tm_hour,
+                  tmv.tm_min, tmv.tm_sec, static_cast<long long>(ms));
 }
 
 // UI-P1 Datafeed Analyse: the average is computed over the samples that are
@@ -1976,6 +2025,7 @@ bool draw_ws_overview(const hft::UiEngineMeta& e, const WsHistory& h,
                             static_cast<double>(e.gap_x100) / 100.0);
         ImGui::EndTable();
     }
+    ImGui::Spacing();
     ImGui::TextDisabled("order spacing remaining %d ms", e.spacing_remain_ms);
 
     ImGui::Spacing();
@@ -2132,10 +2182,10 @@ bool draw_ws_overview(const hft::UiEngineMeta& e, const WsHistory& h,
          --n) {
         const auto& ev = g_audit_tail[n];
         if (std::strcmp(ev.engine, e.name) != 0) continue;
-        char ts[16];
+        char ts[24];
         format_utc_short(ev.ts_ns, ts, sizeof(ts));
         ImGui::TextDisabled("%s", ts);
-        ImGui::SameLine(66.0f);
+        ImGui::SameLine(96.0f);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(
                                audit_kind_color(ev.kind)),
                            "%-6s", audit_kind_name(ev.kind));
@@ -2398,10 +2448,10 @@ void ws_gap_chart(const WsHistory& h, const hft::UiEngineMeta& e,
     if (open_level > 0.0)
         dashed_level(-open_level, IM_COL32(0x38, 0xBD, 0xF8, 110),
                      "MIN OPEN -");
-    dl->AddText(ImVec2(lx + 4.0f, mid_y - 18.0f), kColMutedFg,
-                "BUY EDGE +");
-    dl->AddText(ImVec2(lx + 4.0f, mid_y + 4.0f), kColMutedFg,
-                "SELL EDGE -");
+    dl->AddText(ImVec2(rx + 8.0f, mid_y - 14.0f), kColMutedFg,
+                "BUY +");
+    dl->AddText(ImVec2(rx + 8.0f, mid_y + 2.0f), kColMutedFg,
+                "SELL -");
 
     bool have = false;
     ImVec2 prev{};
@@ -2531,7 +2581,7 @@ void draw_ws_orders_audit(const hft::UiEngineMeta& e) {
                               ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_ScrollY |
                               ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 96.0f);
         ImGui::TableSetupColumn("kind", ImGuiTableColumnFlags_WidthFixed,
                                 72.0f);
         ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthFixed,
@@ -2650,7 +2700,7 @@ void draw_ws_orders(const hft::UiEngineMeta& e,
                               ImGuiTableFlags_Resizable |
                               ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupColumn("close utc",
-                                ImGuiTableColumnFlags_WidthFixed, 82.0f);
+                                ImGuiTableColumnFlags_WidthFixed, 96.0f);
         ImGui::TableSetupColumn("side", ImGuiTableColumnFlags_WidthFixed,
                                 46.0f);
         ImGui::TableSetupColumn("lots", ImGuiTableColumnFlags_WidthFixed,
@@ -3396,7 +3446,7 @@ void draw_ws_log(const hft::UiEngineMeta& e) {
                               ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_ScrollY |
                               ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("utc", ImGuiTableColumnFlags_WidthFixed, 215.0f);
         ImGui::TableSetupColumn("engine", ImGuiTableColumnFlags_WidthFixed,
                                 120.0f);
         ImGui::TableSetupColumn("kind", ImGuiTableColumnFlags_WidthFixed,
@@ -4045,6 +4095,23 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
         g_ui_compact = g_opts.compact_density;
         apply_oled_theme();
     }
+    ImGui::Spacing();
+    section_label("CLOCK");
+    ImGui::TextDisabled(
+        "Timestamps show server time with milliseconds. Display only; the "
+        "engine stores UTC.");
+    int tz = g_opts.display_tz != 0 ? 1 : 0;
+    if (ImGui::RadioButton("UTC", tz == 0)) {
+        g_opts.display_tz = 0;
+        g_prefs_status = "clock: UTC";
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Server UTC+2 (EET, DST on)", tz == 1)) {
+        g_opts.display_tz = 1;
+        g_prefs_status = "clock: server EET (UTC+2/+3)";
+    }
+    ImGui::TextDisabled(
+        "Server EET follows EU DST: UTC+2 in winter, UTC+3 in summer.");
     if (ImGui::Checkbox("Enable keyboard shortcuts (see F1)",
                         &g_opts.hotkeys_enabled))
         g_prefs_status = g_opts.hotkeys_enabled ? "hotkeys enabled"
@@ -4826,7 +4893,7 @@ void draw_bt_orders(const BtReport& rep) {
                               ImGuiTableFlags_SizingFixedFit,
                           ImVec2(0, 235))) {
         ImGui::TableSetupColumn("exit utc",
-                                 ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                                 ImGuiTableColumnFlags_WidthFixed, 96.0f);
         ImGui::TableSetupColumn("symbol", ImGuiTableColumnFlags_WidthFixed, 88.0f);
         ImGui::TableSetupColumn("side", ImGuiTableColumnFlags_WidthFixed, 44.0f);
         ImGui::TableSetupColumn("lots", ImGuiTableColumnFlags_WidthFixed, 58.0f);
@@ -5891,6 +5958,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // read engine state (read-only, seqlock-safe, ~100 ms fresh)
         const bool live = ui_reader.valid() && ui_reader->read_latest(snap);
         hft::UiSnapshot& s = snap;
+
+        // Display clock: server EET (UTC+2/+3, DST automatic) or plain UTC.
+        // Rendering only; the engine and all stored timestamps stay UTC ns.
+        g_display_offset_min =
+            g_opts.display_tz != 0 ? eet_offset_min(ui_now) : 0;
 
         // Optional diagnostics mapping. Absent = v2-only bridge.
         const bool meta_ok = meta_reader.valid() && meta_reader->read_latest(meta);
@@ -7324,7 +7396,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                         if (!ImGui::IsItemHovered()) return;
                         row_hovered = true;
                         ImGui::SetTooltip(
-                            "UTC    %s\nengine %s\nkind   %s\n\n%s",
+                            "time   %s\nengine %s\nkind   %s\n\n%s",
                             ts, e.engine, audit_kind_name(e.kind), e.text);
                     };
                     ImGui::TableNextColumn();
