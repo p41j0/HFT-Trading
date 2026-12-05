@@ -376,6 +376,80 @@ inline bool valid_wire_symbol(std::string_view symbol) {
     return true;
 }
 
+// Broker names append a suffix to the base symbol ("EURUSD.m", "EURUSD.ecn",
+// "XAUUSDs"). This decides whether `candidate` is a broker variant of the
+// canonical `base`, so the UI can auto-pick the wire name without guessing.
+// The rule is deliberately conservative to avoid cross-pair matches:
+//   - exact equal                       -> true
+//   - "base" + separator + <=8 suffix   -> true   (".m", ".ecn", "+", "_#")
+//   - "base" + 1..3 ASCII letters       -> true   ("s" in "XAUUSDs")
+//   - anything else (e.g. "EURUSDJPY")  -> false
+// `extra` is an optional comma list of curated suffixes ("m,ecn,pro") that are
+// accepted even when they carry no separator (matched case-insensitively).
+inline bool symbol_variant_of(std::string_view base,
+                              std::string_view candidate,
+                              std::string_view extra_suffixes = {}) {
+    if (base.empty() || candidate.empty()) return false;
+    if (base == candidate) return true;
+    if (candidate.size() <= base.size()) return false;
+    if (candidate.compare(0, base.size(), base) != 0) return false;
+    const std::string_view rem = candidate.substr(base.size());
+
+    // Curated suffixes (no separator): "EURUSD" + "pro".
+    std::size_t start = 0;
+    while (start <= extra_suffixes.size()) {
+        std::size_t comma = extra_suffixes.find(',', start);
+        if (comma == std::string_view::npos) comma = extra_suffixes.size();
+        std::string_view tok = extra_suffixes.substr(start, comma - start);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+            tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t'))
+            tok.remove_suffix(1);
+        if (!tok.empty() && tok.size() == rem.size()) {
+            bool same = true;
+            for (std::size_t i = 0; i < tok.size(); ++i) {
+                char a = rem[i];
+                char b = tok[i];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) { same = false; break; }
+            }
+            if (same) return true;
+        }
+        if (comma == extra_suffixes.size()) break;
+        start = comma + 1;
+    }
+
+    // Separator form: ".m", ".ecn", "+", "_s", "-x", "#p".
+    const char first = rem.front();
+    if (first == '.' || first == '+' || first == '_' || first == '-' ||
+        first == '#') {
+        // Bare "+" is a real cTrader suffix ("EURUSD+").
+        if (rem.size() == 1) return first == '+';
+        if (rem.size() > 9) return false;  // sep + <=8 chars
+        for (std::size_t i = 1; i < rem.size(); ++i) {
+            const char c = rem[i];
+            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '#';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    // Bare alphabetic suffix. Only 1..2 chars, and a 1-char suffix must be
+    // lowercase ("XAUUSDs"). A 3-letter all-caps tail is a currency code, i.e.
+    // a different pair ("EURUSD" + "JPY"), so it is rejected, not a suffix.
+    if (rem.size() >= 1 && rem.size() <= 2) {
+        for (const char c : rem)
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')))
+                return false;
+        if (rem.size() == 1 && rem.front() >= 'A' && rem.front() <= 'Z')
+            return false;
+        return true;
+    }
+    return false;
+}
+
 // Resolve a symbol's price increment in 1e-8 fixed point. "<SYM>.point"
 // overrides the global default; a non-positive / non-finite value is rejected
 // (returns 0). This is the single source of truth for per-symbol scaling:

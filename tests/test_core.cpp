@@ -4661,6 +4661,36 @@ int main() {
         CHECK(!hft::same_broker_account("", "", "", ""));
     }
 
+    // 46. Broker suffix matcher (P6): base symbol vs broker variant, used so
+    // the UI can auto-select a wire name without guessing or cross-pair hits.
+    {
+        using hft::symbol_variant_of;
+        // exact
+        CHECK(symbol_variant_of("EURUSD", "EURUSD"));
+        // separator suffixes
+        CHECK(symbol_variant_of("EURUSD", "EURUSD.m"));
+        CHECK(symbol_variant_of("EURUSD", "EURUSD.ecn"));
+        CHECK(symbol_variant_of("EURUSD", "EURUSD.pro"));
+        CHECK(symbol_variant_of("EURUSD", "EURUSD+"));
+        CHECK(symbol_variant_of("XAUUSD", "XAUUSD_#"));
+        CHECK(symbol_variant_of("BTCUSD", "BTCUSD-m"));
+        // bare alpha suffix (the "s" on TradeQuo gold)
+        CHECK(symbol_variant_of("XAUUSD", "XAUUSDs"));
+        CHECK(symbol_variant_of("EURUSD", "EURUSDm"));
+        // curated suffix list, case-insensitive, matches without a separator
+        CHECK(symbol_variant_of("EURUSD", "EURUSDpro", "m,ecn,pro"));
+        CHECK(symbol_variant_of("EURUSD", "EURUSDECN", "m,ecn,pro"));
+        // rejections
+        CHECK(!symbol_variant_of("EURUSD", "EURUSDJPY"));   // cross pair
+        CHECK(!symbol_variant_of("EURUSD", "EURUS"));       // not a prefix
+        CHECK(!symbol_variant_of("EURUSD", " GBPUSD"));     // leading space
+        CHECK(symbol_variant_of("EURUSD", "EURUSD.mm"));    // sep + <=8 chars
+        CHECK(!symbol_variant_of("EURUSD", ""));            // empty candidate
+        CHECK(!symbol_variant_of("", "EURUSD"));            // empty base
+        CHECK(!symbol_variant_of("EURUSD", "EURUSD.123456789"));  // >8 tail
+        CHECK(!symbol_variant_of("EURUSD", "EURUSD.ec-n")); // '-' inside tail
+    }
+
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");
         return 0;
