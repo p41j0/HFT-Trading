@@ -3431,6 +3431,75 @@ void draw_fix44_placeholder() {
     ImGui::SameLine();
     ImGui::Button("Delete##fix44_delete", ImVec2(120.0f, 28.0f));
     ImGui::EndDisabled();
+    ImGui::Spacing();
+    ImGui::Separator();
+    // Registry rows for FIX 4.4 (Fix family, generic/hftfeed templates).
+    draw_connector_registry_panel(ConnectorFamily::Fix,
+                                  ConnectorProtocol::Fix44,
+                                  ConnectorProtocol::Fix, true,
+                                  "fix44_registry", true);
+}
+
+// Batch B2: the Feed sub-tab is a read-only viewer. It never edits engine
+// config; feed wiring stays in the config file. It surfaces the registry feed
+// rows plus live local listener/replay scans so the operator can see what is
+// available without a second source of truth.
+void draw_feed_section(bool observer) {
+    section_label("FEED - MARKET DATA SOURCE (READ-ONLY)");
+    ImGui::TextDisabled(
+        "Configuring UDP/DPDK/Replay happens in the engine config "
+        "(mode, fast_udp_port/slow_udp_port, dpdk_*, ticks_dir). This tab only "
+        "inspects what is present.");
+    ImGui::Spacing();
+    const char* methods[] = {"UDP listeners", "Replay directory", "DPDK"};
+    static int method = 0;
+    ImGui::SetNextItemWidth(220.0f);
+    ImGui::Combo("##feed_method", &method, methods, IM_ARRAYSIZE(methods));
+    if (method == 0) {
+        if (ImGui::Button("Refresh listeners##feed_refresh")) {
+            g_find_status.clear();
+        }
+        const auto listeners = list_local_listeners();
+        if (listeners.empty()) {
+            ImGui::TextDisabled("No loopback UDP/TCP listeners detected.");
+        } else {
+            for (const auto& l : listeners)
+                ImGui::TextDisabled("%s :%u", l.udp ? "udp" : "tcp",
+                                    static_cast<unsigned>(l.port));
+        }
+    } else if (method == 1) {
+        ImGui::SetNextItemWidth(-160.0f);
+        ImGui::InputTextWithHint("##feed_replay", "ticks directory",
+                                 &g_find_replay_path);
+        ImGui::SameLine();
+        if (ImGui::Button("Scan##feed_replay_scan", ImVec2(90.0f, 0.0f))) {
+            std::vector<ReplayFileInfo> files;
+            std::string error;
+            if (!scan_replay_dir(g_find_replay_path, files, &error)) {
+                notice("Replay scan failed: " + error);
+            } else {
+                for (const auto& f : files)
+                    ImGui::TextDisabled("%-24s %-6s %llu B", f.leaf.c_str(),
+                                        f.kind.c_str(),
+                                        static_cast<unsigned long long>(
+                                            f.bytes));
+            }
+        }
+    } else {
+        ImGui::TextDisabled(
+            "DPDK is Linux-only; set dpdk_port / dpdk_eal_args in the engine "
+            "config. No NIC enumeration is performed by the UI.");
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    draw_connector_registry_panel(ConnectorFamily::NativeFeed,
+                                  ConnectorProtocol::Unknown,
+                                  ConnectorProtocol::Unknown, false,
+                                  "feed_registry", observer);
+    draw_connector_registry_panel(ConnectorFamily::Replay,
+                                  ConnectorProtocol::Unknown,
+                                  ConnectorProtocol::Unknown, false,
+                                  "replay_registry", observer);
 }
 
 void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
@@ -4679,6 +4748,10 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         }
         if (ImGui::BeginTabItem("FIX 4.4 - postponed")) {
             draw_fix44_placeholder();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Feed")) {
+            draw_feed_section(observer);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
