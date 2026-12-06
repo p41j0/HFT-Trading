@@ -37,6 +37,7 @@
 #include "hft/trace.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/exec_latency.hpp"
 #include "hft/trading_schedule.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/ui_bridge.hpp"
@@ -4759,6 +4760,24 @@ int main() {
         CHECK(!symbol_variant_of("", "EURUSD"));            // empty base
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.123456789"));  // >8 tail
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.ec-n")); // '-' inside tail
+    }
+
+    // L3: blank-spot ring p95 + "broker slow" verdict.
+    {
+        hft::BlankSpotRing ring(16);
+        CHECK(ring.count() == 0);
+        CHECK(ring.p95() == 0);
+        CHECK(!ring.broker_slow()); // not warm yet
+        ring.push(-1);              // ignored (not reported)
+        CHECK(ring.count() == 0);
+        for (int i = 1; i <= 100; ++i) ring.push(i); // 1..100 ms
+        CHECK(ring.count() == 16);  // window bounded
+        // window holds the last 16 pushes (85..100); p95 ~ 99-100
+        CHECK(ring.p95() >= 99 && ring.p95() <= 100);
+        CHECK(!ring.broker_slow()); // p95 ~100 < 300
+        for (int i = 0; i < 16; ++i) ring.push(400);
+        CHECK(ring.p95() == 400);
+        CHECK(ring.broker_slow());  // > 300 and warm
     }
 
     if (failures == 0) {

@@ -38,6 +38,7 @@
 #include "hft/tick_writer.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/exec_latency.hpp"
 #include "hft/execution_policy.hpp"
 #include "hft/position.hpp"
 #include "hft/protect.hpp"
@@ -59,8 +60,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <random>
@@ -188,6 +191,9 @@ struct SymbolEngine {
     std::int64_t  close_gap_points = 0;
     std::int64_t  close_gap_start_delay_ms = 0;
     bool          tp_sl_anchor_signal = false;
+    // L3: rolling accepted->deal window + "broker slow" verdict per engine.
+    hft::BlankSpotRing blank_ring{64};
+    bool          broker_slow_warned = false;
     // S13 PairSpec basket money exit: aggregate unrealized P&L of BOTH hedge
     // legs on the live mark, in account currency. 0 = disabled. TP closes at
     // >= pair_tp_money, SL at <= -pair_sl_money; the SL is the hard floor.
@@ -6806,13 +6812,90 @@ int main(int argc, char** argv) {
                     const long deal_ms = rep->ea_deal_dt_ms;
                     const long blank_ms =
                         (acc_ms >= 0 && deal_ms >= 0) ? (deal_ms - acc_ms) : -1;
+                    // L3: engine->MetaTrader send price (the reference the
+                    // engine requested) and the wall-clock send time derived
+                    // from the local RTT (send = done - latency).
+                    const Px send_px = report_ref_px;
+                    const Nanos send_ns =
+                        (rep->latency_ns > 0 && rep->done_ns > rep->latency_ns)
+                            ? rep->done_ns - rep->latency_ns
+                            : 0;
+                    // Engine send time (UTC HH:MM:SS.mmm) — the authoritative
+                    // "when the engine handed the price to MetaTrader".
+                    char send_utc[24] = "-";
+                    if (send_ns > 0) {
+                        const std::tm tmv = hft::schedule_gmtime(
+                            static_cast<std::time_t>(send_ns / 1000000000LL));
+                        std::snprintf(send_utc, sizeof(send_utc),
+                                      "%02d:%02d:%02d.%03lld", tmv.tm_hour,
+                                      tmv.tm_min, tmv.tm_sec,
+                                      static_cast<long long>(
+                                          (send_ns % 1000000000LL) / 1000000LL));
+                    }
                     std::printf(
-                        "BLANK [%s] id=%llu rtt=%.1fms ea_accept=%ldms "
-                        "accept_deal=%ldms ea_deal=%ldms @ %s\n",
+                        "BLANK [%s] id=%llu send=%s rtt=%.1fms ea_accept=%ldms "
+                        "accept_deal=%ldms ea_deal=%ldms send_px=%s fill_px=%s\n",
                         eng->name.c_str(),
                         static_cast<unsigned long long>(rep->client_order_id),
-                        rtt_ms, acc_ms, blank_ms, deal_ms,
+                        send_utc, rtt_ms, acc_ms, blank_ms, deal_ms,
+                        px_to_string(send_px).c_str(),
                         px_to_string(rep->avg_price).c_str());
+                    // CSV (header once), append-only; written off the send path.
+                    {
+                        const std::filesystem::path csv =
+                            "state/exec_latency.csv";
+                        std::error_code ec;
+                        std::filesystem::create_directories(csv.parent_path(),
+                                                            ec);
+                        const bool fresh = !std::filesystem::exists(csv, ec);
+                        std::ofstream f(csv, std::ios::app);
+                        if (f) {
+                            if (fresh)
+                                f << "done_ns,send_utc,engine,symbol,id,rtt_ms,"
+                                     "ea_accept_ms,accept_deal_ms,ea_deal_ms,"
+                                     "send_px,fill_px\n";
+                            f << static_cast<unsigned long long>(rep->done_ns)
+                              << ',' << send_utc << ',' << eng->name << ','
+                              << eng->symbol << ',' << rep->client_order_id << ','
+                              << std::fixed << std::setprecision(1) << rtt_ms
+                              << ',' << acc_ms << ',' << blank_ms << ','
+                              << deal_ms << ',' << px_to_string(send_px) << ','
+                              << px_to_string(rep->avg_price) << '\n';
+                        }
+                    }
+                    // Live UI (audit ring -> Workspace Log / Audit tab) + ring.
+                    // A genuine accepted->deal window is deal_ms > acc_ms > 0.
+                    // MT4 (sync) reports 0/0: there is no split, so do NOT feed
+                    // a 0 ms sample into the p95 ring (it would mask slow
+                    // brokers). The MT4 latency of interest is rtt_ms.
+                    const bool have_blank = acc_ms > 0 && deal_ms > acc_ms;
+                    if (have_blank)
+                        eng->blank_ring.push(
+                            static_cast<std::int32_t>(blank_ms));
+                    char lat[160];
+                    if (have_blank) {
+                        std::snprintf(
+                            lat, sizeof(lat),
+                            "LAT %s send=%s rtt=%.0fms accept=%ld deal=%ld "
+                            "p95=%dms%s",
+                            eng->symbol.c_str(), send_utc, rtt_ms, acc_ms,
+                            blank_ms, static_cast<int>(eng->blank_ring.p95()),
+                            eng->blank_ring.broker_slow() ? " BROKER-SLOW" : "");
+                    } else {
+                        // sync venue (MT4) or delta not reported: rtt only.
+                        std::snprintf(
+                            lat, sizeof(lat),
+                            "LAT %s send=%s rtt=%.0fms sync",
+                            eng->symbol.c_str(), send_utc, rtt_ms);
+                    }
+                    ui_audit(hft::UiAudit_Fill, eng->name, lat);
+                    if (have_blank && eng->blank_ring.broker_slow() &&
+                        !eng->broker_slow_warned) {
+                        eng->broker_slow_warned = true;
+                        ui_audit(hft::UiAudit_System, eng->name,
+                                 "accepted->deal p95 > 300ms - broker matching "
+                                 "slow (consider another broker)");
+                    }
                 }
 
                 // --- Online Learning Feedback Integration ---
