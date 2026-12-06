@@ -281,6 +281,12 @@ struct AppConfig {
     // when false the legacy behaviour (SL also waits) is restored.
     bool          protect_sl_from_hold     = true;
 
+    // A2: when true, a TP / combined-gap / at_mean close is held while a leg's
+    // spread exceeds its exit cap (max/exits spread points). Stop-losses are
+    // never gated. Default off keeps legacy behaviour; one-leg momentum keeps
+    // its existing exit-spread behaviour independent of this flag.
+    bool          use_exit_spread_gate     = false;
+
     // S8: broker-side Real TP/SL for single-leg entries (TwoLeg pairs keep
     // their combined market exit so one leg can never close alone). The
     // initial bracket is fill +/- (tp_points|sl_points + pad). Breakeven moves

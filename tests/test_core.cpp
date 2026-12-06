@@ -281,6 +281,30 @@ int main() {
         CHECK(!ml.pair_open());
     }
 
+    // 3c-ter.0 A2: exit_spread_ok gates TP/gap closes while a leg spread is
+    // wider than the per-leg cap. MultiLeg and TwoLeg both honour it.
+    {
+        // MultiLeg cap 20 pt: a 25 pt leg spread -> gate closed; normal -> open.
+        auto book = std::make_shared<MultiLegPairBook>();
+        MultiLegSpreadStrategy ml(
+            {{2, 1.0}, {4, 1.0}}, book, "EURUSD", 1000, 10, 20, 1);
+        CHECK(ml.exit_spread_ok()); // no quotes yet -> nothing gates
+        ml.on_tick(make_tick(2, 108450000, 108455000)); // 5 pt
+        CHECK(ml.exit_spread_ok());
+        ml.on_tick(make_tick(4, 108480000, 108505000)); // 25 pt > 20
+        CHECK(!ml.exit_spread_ok());
+    }
+    {
+        // TwoLeg cap 20 pt on both legs.
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 10, 20, 1);
+        CHECK(tl.exit_spread_ok()); // no quotes -> open
+        tl.on_tick(make_tick(2, 108450000, 108455000)); // A 5 pt
+        tl.on_tick(make_tick(3, 108480000, 108485000)); // B 5 pt
+        CHECK(tl.exit_spread_ok());
+        tl.on_tick(make_tick(3, 108480000, 108510000)); // B 30 pt > 20
+        CHECK(!tl.exit_spread_ok());
+    }
+
     // 3c-ter.1 S14 GapConfirmation is timed by the tick that evaluates the
     // spread, not by the (older) cheap quote that carries the price.
     {

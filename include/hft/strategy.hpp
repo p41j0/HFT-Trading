@@ -52,6 +52,13 @@ public:
     // never call it keep their legacy behaviour exactly.
     virtual void on_position(Lots net_lots_micro) noexcept { (void)net_lots_micro; }
 
+    // A2: exit-side spread gate. True when an exit may be attempted at the
+    // current quotes; false while a book is abnormally wide (the engine then
+    // holds a TP/gap close but never a stop-loss). Default true so strategies
+    // without a spread model keep their behaviour; Momentum/TwoLeg/MultiLeg
+    // override it with their per-leg spread caps.
+    virtual bool exit_spread_ok() const noexcept { return true; }
+
     // Symbol this strategy trades (TickData symbol).
     virtual const char* symbol_name() const = 0;
 };
@@ -150,7 +157,7 @@ public:
     }
     // S4 exit filter: false while a spread limit is breached (entry filters
     // and feed health never block exits).
-    bool exit_spread_ok() const noexcept {
+    bool exit_spread_ok() const noexcept override {
         return gap_.exit_allowed(fast_, slow_, point_px_);
     }
 
@@ -228,6 +235,19 @@ public:
 
     double dev_metric() const override; // combined pair profit in points
     const char* symbol_name() const override { return symbol_; }
+
+    // A2: hold a TP/gap close while any leg's spread exceeds the per-leg cap.
+    // A stop-loss is never gated here.
+    bool exit_spread_ok() const noexcept override {
+        if (max_spread_points_ <= 0 || point_px_ <= 0) return true;
+        for (const auto& leg : legs_) {
+            if (!leg.have) continue;
+            if ((leg.quote.ask - leg.quote.bid) >
+                max_spread_points_ * point_px_)
+                return false;
+        }
+        return true;
+    }
     double last_gap_points() const noexcept { return last_gap_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
     bool pair_open() const noexcept { return book_ && book_->open; }
@@ -400,6 +420,19 @@ public:
     // Combined profit of the open pair in points (0 while no pair is open).
     double dev_metric() const override;
     const char* symbol_name() const override { return symbol_; }
+
+    // A2: hold a TP/gap close while either leg's spread exceeds the per-leg
+    // cap (max_spread_points_). A stop-loss is never gated here.
+    bool exit_spread_ok() const noexcept override {
+        if (max_spread_points_ <= 0 || point_px_ <= 0) return true;
+        if (have_a_ && (a_.ask - a_.bid) >
+                          max_spread_points_ * point_px_)
+            return false;
+        if (have_b_ && (b_.ask - b_.bid) >
+                          max_spread_points_ * point_px_)
+            return false;
+        return true;
+    }
 
     // Hedge-pair lifecycle (called by main once the pair is live / closed).
     void begin_pair() { open_slot(0, 0, 0); }

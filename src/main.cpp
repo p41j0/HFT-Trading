@@ -2598,6 +2598,8 @@ int main(int argc, char** argv) {
                     cfg.smart_close_adjust_tpsl ? "on" : "off");
         std::printf("  protect sl  : %s (SL bypasses min-hold)\n",
                     cfg.protect_sl_from_hold ? "on" : "off");
+        std::printf("  exit spread : %s (hold TP/gap while spread wide)\n",
+                    cfg.use_exit_spread_gate ? "on" : "off");
         std::printf("  broker tpsl : %s tp_pad=%.1f sl_pad=%.1f "
                     "breakeven=%.1f trail=%.1f step=%.1f throttle=%dms\n",
                     cfg.broker_tp_sl_enabled ? "on" : "off",
@@ -8123,14 +8125,18 @@ int main(int argc, char** argv) {
                 if (exit_now && eng->close_retry_ns != 0 &&
                     now_ns() < eng->close_retry_ns)
                     exit_now = false;
-                // S4 exit-side spread filter: hold the exit while the fast
-                // or slow book is abnormally wide. Feed health / bad-data
-                // never traps a position, and the forced close test is
-                // exempt.
-                if (exit_now && cfg.close_after_sec <= 0) {
-                    auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
-                        eng->strat.get());
-                    if (mo != nullptr && !mo->exit_spread_ok()) {
+                // A2/S4 exit-side spread filter: hold a TP/gap close while a
+                // leg's book is abnormally wide. A stop-loss is never gated
+                // (is_sl_exit), feed health must never trap a position, and the
+                // forced close test is exempt.
+                //   - one-leg momentum keeps its historical gate unconditionally
+                //   - TwoLeg/MultiLeg gate only when use_exit_spread_gate is on
+                if (exit_now && !is_sl_exit && cfg.close_after_sec <= 0) {
+                    const bool momentum =
+                        dynamic_cast<MomentumArbitrageStrategy*>(
+                            eng->strat.get()) != nullptr;
+                    if ((momentum || cfg.use_exit_spread_gate) &&
+                        !eng->strat->exit_spread_ok()) {
                         exit_now = false;
                         static Nanos last_gap_hold_log = 0;
                         const Nanos gap_now = now_ns();
@@ -8138,12 +8144,11 @@ int main(int argc, char** argv) {
                             2000000000LL) {
                             last_gap_hold_log = gap_now;
                             std::printf(
-                                "HOLD  [%s] exit gated: gap spread "
-                                "%.1f pt avgSlow=%.1f\n",
+                                "HOLD  [%s] exit gated: spread too wide "
+                                "%.1f pt\n",
                                 eng->name.c_str(),
                                 static_cast<double>(tick.ask - tick.bid) /
-                                    static_cast<double>(eng->point_px),
-                                mo->gap_avg_slow_spread_points());
+                                    static_cast<double>(eng->point_px));
                         }
                     }
                 }
