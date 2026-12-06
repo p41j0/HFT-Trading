@@ -113,6 +113,24 @@ the MetaTrader EA, which cannot be tested in CI.
 - Value precedence: override file > `<SYM>.*` config > `risk_limits.json`
   default. UI shows a per-field source badge (cfg / risk / override).
 
+## Exit behavior (A1–A4 contract)
+
+- A stop-loss must never be held by `min_hold_sec` / randomized closure
+  (`protect_sl_from_hold`, default on). Hold policy applies to TP/gap only.
+- The spread-for-close gate holds TP/gap while a leg spread exceeds its cap;
+  never an SL. Momentum gates always; TwoLeg/MultiLeg gate when
+  `use_exit_spread_gate` is on.
+- `tp_sl_anchor=entry|signal`: signal anchors on the strategy reference; the
+  signal price is journaled (`O|` 8th field) and restored on restart. `signal`
+  requires `order_venue=ea` or `--check-config` exits 2.
+- `use_close_gap`/`close_gap_points`/`close_gap_start_delay_ms`/`tp_sl_anchor`
+  are **per symbol** (`<SYM>.*`, fallback `cfg.*`) and in `kOverrideFields`.
+  `use_close_gap` with TwoLeg `pair_slots>1` is refused (exit 2). All four are
+  validated in the `--check-config` pass, not only at engine init.
+- The lock models (`lock_type=buy|sell`, TwoLegLock, TwoLegSimpleHedge) are
+  **not implemented**; only always-hedged `full` TwoLegStandard exists. Never
+  close one leg of a hedge outside the (removed) roll path.
+
 ## Adaptive symbols (broker suffix vs base symbol)
 
 - Config `symbols` holds the **base symbol** (`EURUSD`, `XAUUSD`), never a

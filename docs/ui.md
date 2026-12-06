@@ -560,14 +560,44 @@ never has to carry a trading mode.
   The account-profile dropdowns stay locked while live.
 - **STRATEGY BASELINE** shows the effective per-symbol `min_gap_points`,
   `max_spread_points`, `lot`, `exit_mode`, `combined_target_points`,
-  `leg_tp_points` and `leg_sl_points` loaded from the selected config and its
-  sibling `risk_limits.json`. The fields are editable; `Reload from config`
-  discards edits. With `Apply baseline at START` checked, **START TRADING**
-  writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini` (outside the repo)
-  and appends `--strategy-override=<path>`. The engine validates that allow-list
-  and the lot against `max_position_per_symbol`, then prepends it to its
-  in-memory config. Repo config files are never modified and the override
-  contains no ports or passwords.
+  `leg_tp_points`, `leg_sl_points`, `tp_points`/`sl_points`, the P2/P3 knobs
+  (`commission_points`, `signal_mode`, `min_hold_sec`, `random_close_*`,
+  `pair_confirm_ms`, `pair_tp_money`/`pair_sl_money`, `exit_dev_points`,
+  `window`, `pair_slots`, `entry_order_type`, `entry_limit_offset_points`) and
+  the E1 exit knobs (`use_close_gap`, `close_gap_points`,
+  `close_gap_start_delay_ms`, `tp_sl_anchor`), loaded from the selected config
+  and its sibling `risk_limits.json`. The fields are editable; `Reload from
+  config` discards edits. With `Apply baseline at START` checked, **START
+  TRADING** writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini` (outside
+  the repo) and appends `--strategy-override=<path>`. The engine validates that
+  allow-list (`hft::kOverrideFields`) and the lot against
+  `max_position_per_symbol`, then prepends it to its in-memory config. Repo
+  config files are never modified and the override contains no ports or
+  passwords.
+  - The editor is one column per symbol with a selector; a restart banner warns
+    that edits apply at the next START, and the per-field source badge shows
+    `cfg` / `risk` / `override`. (The per-symbol "overview matrix" was removed:
+    it duplicated system state and risked being misread.)
+  - The exit knobs are **per symbol** (`<SYM>.*` with global `cfg.*` fallback):
+    `use_close_gap` (0/1), `close_gap_points`, `close_gap_start_delay_ms`, and
+    `tp_sl_anchor` (`entry|signal`). `tp_sl_anchor=signal` requires
+    `order_venue=ea` (the position journal) and is refused (exit 2) otherwise.
+  - **Exit behavior (A1–A4).**
+    - A1: a stop-loss is **never** held by `min_hold_sec` / randomized closure;
+      `protect_sl_from_hold` (default on) lets an SL exit immediately inside the
+      hold window while TP/gap closes still wait.
+    - A2: a spread-for-close gate holds a TP/gap close while a leg's book is
+      abnormally wide (momentum always; TwoLeg/MultiLeg when
+      `use_exit_spread_gate` is on). An SL is never gated.
+    - A3: `tp_sl_anchor=entry` measures the bracket from the fill; `signal`
+      measures from the strategy reference (slippage does not shift the target).
+      The signal price is journaled (`O|` 8th field) and restored on restart.
+    - A4: `use_close_gap` exits when the open position's favourable move reaches
+      `close_gap_points` (after `close_gap_start_delay_ms`); it follows the hold
+      policy and never blocks an SL. On a multi-slot TwoLeg (`pair_slots>1`)
+      `use_close_gap` is refused (no per-slot ticket map) with exit 2.
+    - The lock models (TwoLegLock / TwoLegSimpleHedge, `lock_type=buy|sell`) are
+      **not implemented**; only the always-hedged `full` TwoLegStandard exists.
 - **START TRADING** requires saved selection(s), a cTrade password for OneLeg,
   two TwoLeg profiles with different login/server (a different display name
   alone is not enough), a config symbol present in the config, a valid venue
