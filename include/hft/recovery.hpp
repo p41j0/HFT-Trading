@@ -111,6 +111,9 @@ struct JournalRecord {
     Lots          lots   = 0;
     Px            price  = 0;
     Nanos         ts_ns  = 0;
+    // A3: signal reference price at entry, for the TP/SL anchor = signal.
+    // 0 on older journal lines (they simply anchor on the entry fill).
+    Px            signal_px = 0;
 };
 
 // R-01: one TwoLeg hedge pair, journaled as a unit so a restart can restore
@@ -133,7 +136,7 @@ public:
     const std::string& path() const noexcept { return path_; }
 
     bool append_open(const std::string& symbol, std::uint64_t ticket, Side side,
-                     Lots lots, Px price, Nanos ts);
+                     Lots lots, Px price, Nanos ts, Px signal_px = 0);
     bool append_close(const std::string& symbol, std::uint64_t ticket, Nanos ts);
     // Pair lifecycle (P| / PC| records, same append-only file).
     bool append_pair(const PairRecord& pair);

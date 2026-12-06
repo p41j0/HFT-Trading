@@ -287,6 +287,12 @@ struct AppConfig {
     // its existing exit-spread behaviour independent of this flag.
     bool          use_exit_spread_gate     = false;
 
+    // A3: TP/SL anchor. "entry" (default) measures the bracket from the actual
+    // fill; "signal" measures from the strategy's reference price so slippage
+    // does not shift the target. "signal" requires the position journal so it
+    // can be restored after a restart (validated at startup).
+    std::string   tp_sl_anchor             = "entry";
+
     // S8: broker-side Real TP/SL for single-leg entries (TwoLeg pairs keep
     // their combined market exit so one leg can never close alone). The
     // initial bracket is fill +/- (tp_points|sl_points + pad). Breakeven moves

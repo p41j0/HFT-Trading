@@ -119,7 +119,7 @@ std::vector<std::uint64_t> OrderJournal::pending_order_ids() const {
 
 bool PositionJournal::append_open(const std::string& symbol,
                                   std::uint64_t ticket, Side side, Lots lots,
-                                  Px price, Nanos ts) {
+                                  Px price, Nanos ts, Px signal_px) {
     std::string line = "O|";
     line += symbol;
     line += '|';
@@ -130,6 +130,10 @@ bool PositionJournal::append_open(const std::string& symbol,
     line += std::to_string(price);
     line += '|';
     line += std::to_string(ts);
+    // A3: append-only 8th field. Older readers ignore it; older lines (7
+    // fields) parse with signal_px = 0.
+    line += '|';
+    line += std::to_string(signal_px);
     return append_line(path_, line);
 }
 
@@ -236,6 +240,8 @@ std::vector<JournalRecord> PositionJournal::load() const {
             r.lots = std::strtoll(fld[4].c_str(), nullptr, 10);
             r.price = std::strtoll(fld[5].c_str(), nullptr, 10);
             r.ts_ns = std::strtoll(fld[6].c_str(), nullptr, 10);
+            if (fld.size() >= 8)
+                r.signal_px = std::strtoll(fld[7].c_str(), nullptr, 10);
             out.push_back(std::move(r));
         } else if (fld[0] == "C" && fld.size() >= 4) {
             r.kind = JournalKind::Close;

@@ -167,6 +167,8 @@ struct SymbolEngine {
     std::int64_t  entry_slip_pts  = 0;
     std::int64_t  entry_edge_pts  = 0;
     std::int64_t  exit_slip_pts   = 0;
+    // A3: signal reference price for the newest entry (TP/SL anchor = signal).
+    Px            signal_px       = 0;
     bool          smart_close_fired = false;
     std::uint64_t closes          = 0;
     std::uint64_t orders_sent     = 0;
@@ -1125,6 +1127,18 @@ int main(int argc, char** argv) {
     }
     if (cfg.ntrades < 1 || cfg.ntrades > 20) {
         std::printf("FATAL config: ntrades must be 1..20\n");
+        return 2;
+    }
+    if (cfg.tp_sl_anchor != "entry" && cfg.tp_sl_anchor != "signal") {
+        std::printf("FATAL config: tp_sl_anchor must be entry or signal\n");
+        return 2;
+    }
+    // A3: a signal anchor is only restorable when the position journal is
+    // active, which requires the EA order route. Without it a restart would
+    // silently fall back to the entry fill; refuse instead of mis-behaving.
+    if (cfg.tp_sl_anchor == "signal" && cfg.order_venue != "ea") {
+        std::printf("FATAL config: tp_sl_anchor=signal requires order_venue=ea "
+                    "(position journal)\n");
         return 2;
     }
     if (cfg.trace_enabled &&
@@ -7046,6 +7060,7 @@ int main(int argc, char** argv) {
                         // back to the venue best quote in send_tracked).
                         eng->entry_slip_pts = 0;
                         eng->entry_edge_pts = 0;
+                        eng->signal_px = report_ref_px; // A3 anchor (0 if none)
                         if (report_ref_px > 0 && rep->avg_price > 0) {
                             const double adverse =
                                 osd == Side::Buy
@@ -7069,7 +7084,8 @@ int main(int argc, char** argv) {
                         }
                         journal.append_open(eng->symbol, rep->position_id,
                                             eng->keeper.side(), rep->filled_qty,
-                                            rep->avg_price, now_ns());
+                                            rep->avg_price, now_ns(),
+                                            eng->signal_px);
                         if (cfg.smart_close_adjust_tpsl &&
                             eng->stg_type != "twoleg" &&
                             eng->stg_type != "hidden")
@@ -7700,6 +7716,10 @@ int main(int argc, char** argv) {
                     fl.position_id = tt.ticket;
                     rx->keeper.on_report(fl);
                     rx->open_pos.emplace_back(tt.ticket, tt.lots);
+                    // A3: restore the signal anchor from the journal so a
+                    // TP/SL anchored on the signal survives a restart.
+                    const auto jt = jstart.find(tt.ticket);
+                    if (jt != jstart.end()) rx->signal_px = jt->second.signal_px;
                     metrics_snap.sym_net_lots[rx->slot].store(
                         rx->keeper.net_lots(), std::memory_order_relaxed);
                     std::printf("RECOVERY adopt %s t=%llu venue=%u\n",
@@ -7917,7 +7937,11 @@ int main(int argc, char** argv) {
                 ((twin == nullptr && !eng->multi_leg) ||
                     eng->pair_locked)) {
                 const Side        pside = eng->keeper.side();
-                const Px          pent  = eng->keeper.avg_entry();
+                // A3: anchor the TP/SL bracket on the signal reference when
+                // configured (and available), otherwise on the actual fill.
+                Px pent = hft::tp_sl_anchor_px(
+                    eng->keeper.avg_entry(), eng->signal_px,
+                    cfg.tp_sl_anchor == "signal");
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
                 eng->last_trade_px = px;
                 // S8: move the broker-side SL to breakeven / trailing. The

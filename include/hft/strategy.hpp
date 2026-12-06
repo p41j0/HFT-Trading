@@ -29,6 +29,9 @@ struct Signal {
     // S14 MultiLegSpread: venue that must take the opposite leg. 0 = derive
     // the hedge venue from the strategy/engine pairing (classic TwoLeg).
     std::uint32_t hedge_venue_id  = 0;
+    // A3: the reference (signal) price the TP/SL anchor can use instead of the
+    // actual entry fill. 0 = not reported; the engine then anchors on entry.
+    Px            signal_px       = 0;
 };
 
 class IStrategy {

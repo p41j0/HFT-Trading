@@ -150,12 +150,14 @@ void MomentumArbitrageStrategy::evaluate(Nanos now) {
     if (g.buy_ok) {
         sig.side            = Side::Buy;  // fast leading up: slow should catch up
         sig.reference_price = slow_.ask;
+        sig.signal_px       = slow_.ask;  // A3 anchor
         sig.confidence      = conf_for(g.buy_gap_px);
         sig.edge_points     = g.buy_gap_points;
         pending_ = sig;
     } else {
         sig.side            = Side::Sell; // fast leading down
         sig.reference_price = slow_.bid;
+        sig.signal_px       = slow_.bid;  // A3 anchor
         sig.confidence      = conf_for(-g.sell_gap_px);
         sig.edge_points     = -g.sell_gap_points;
         pending_ = sig;

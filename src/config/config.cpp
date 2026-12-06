@@ -352,6 +352,7 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
         get_bool(s, "protect_sl_from_hold", true);
     cfg.use_exit_spread_gate =
         get_bool(s, "use_exit_spread_gate", cfg.use_exit_spread_gate);
+    cfg.tp_sl_anchor = get_str(s, "tp_sl_anchor", cfg.tp_sl_anchor);
     // S8 broker-side protective bracket.
     cfg.broker_tp_sl_enabled =
         get_bool(s, "broker_tp_sl_enabled", false);

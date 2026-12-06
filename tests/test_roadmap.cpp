@@ -148,6 +148,31 @@ int main() {
         std::filesystem::remove_all(dir);
     }
 
+    // A3: signal_px is carried on the open record and restored from the
+    // journal; older 7-field lines parse with signal_px = 0.
+    {
+        const std::string dir = "test_tmp_journal_sig";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const std::string p = dir + "/pos.journal";
+        PositionJournal j(p);
+        // 8-field (signal anchor provided).
+        CHECK(j.append_open("EURUSD", 501, Side::Buy, 1, 108450000,
+                            1000, 108460000));
+        // 7-field legacy line written by hand (no signal_px).
+        std::FILE* f = std::fopen(p.c_str(), "ab");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs("O|EURUSD|502|S|1|108450000|2000\n", f);
+            std::fclose(f);
+        }
+        const auto open = j.open_tickets();
+        CHECK(open.size() == 2);
+        CHECK(open.count(501) == 1 && open.at(501).signal_px == 108460000);
+        CHECK(open.count(502) == 1 && open.at(502).signal_px == 0);
+        std::filesystem::remove_all(dir);
+    }
+
     // EA wire: POS / AUDITEND lines.
     {
         TerminalTicket t{};

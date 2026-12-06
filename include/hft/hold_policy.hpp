@@ -50,4 +50,13 @@ inline bool exit_gate_open(std::int64_t now_ns, std::int64_t hold_until_ns,
     return hold_until_ns == 0 || now_ns >= hold_until_ns;
 }
 
+// A3: pick the TP/SL anchor price. When anchor == signal and a signal price is
+// known, measure from the signal reference so slippage does not shift the
+// target; otherwise measure from the actual entry fill.
+inline std::int64_t tp_sl_anchor_px(std::int64_t entry_px,
+                                    std::int64_t signal_px,
+                                    bool anchor_signal) noexcept {
+    return (anchor_signal && signal_px > 0) ? signal_px : entry_px;
+}
+
 } // namespace hft

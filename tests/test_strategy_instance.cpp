@@ -750,6 +750,17 @@ int main() {
         CHECK(exit_gate_open(/*now=*/6000, hold, /*is_sl=*/false, true));
     }
 
+    // A3: TP/SL anchor selection.
+    {
+        using hft::tp_sl_anchor_px;
+        // entry anchor (default) uses the fill.
+        CHECK(tp_sl_anchor_px(240005000, 239980000, false) == 240005000);
+        // signal anchor uses the reference when present.
+        CHECK(tp_sl_anchor_px(240005000, 239980000, true) == 239980000);
+        // signal anchor without a reference falls back to the fill.
+        CHECK(tp_sl_anchor_px(240005000, 0, true) == 240005000);
+    }
+
     std::printf("s3 tests failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }
