@@ -182,6 +182,12 @@ struct SymbolEngine {
     // gives each symbol its own TP/SL instead of one global scalar.
     std::int64_t  tp_points       = 0;
     std::int64_t  sl_points       = 0;
+    // E1: A3/A4 exit knobs resolved per symbol ("<SYM>.*" with global cfg
+    // fallback), so a mixed-asset config gives each symbol its own exit band.
+    bool          use_close_gap    = false;
+    std::int64_t  close_gap_points = 0;
+    std::int64_t  close_gap_start_delay_ms = 0;
+    bool          tp_sl_anchor_signal = false;
     // S13 PairSpec basket money exit: aggregate unrealized P&L of BOTH hedge
     // legs on the live mark, in account currency. 0 = disabled. TP closes at
     // >= pair_tp_money, SL at <= -pair_sl_money; the SL is the hard floor.
@@ -2948,6 +2954,42 @@ int main(int argc, char** argv) {
             }
             e->tp_points = static_cast<std::int64_t>(std::llround(sym_tp_d));
             e->sl_points = static_cast<std::int64_t>(std::llround(sym_sl_d));
+
+            // E1: per-symbol A3/A4 exit knobs (fallback to global cfg.*).
+            const double sym_cgap_d =
+                lookup_num(cfg.raw, pf + "close_gap_points",
+                           cfg.close_gap_points);
+            const double sym_cgap_delay_d =
+                lookup_num(cfg.raw, pf + "close_gap_start_delay_ms",
+                           cfg.close_gap_start_delay_ms);
+            const bool sym_use_cgap =
+                lookup_str(cfg.raw, pf + "use_close_gap",
+                           cfg.use_close_gap ? "1" : "0") == "1";
+            const std::string sym_anchor = lookup_str(
+                cfg.raw, pf + "tp_sl_anchor", cfg.tp_sl_anchor);
+            if (!std::isfinite(sym_cgap_d) || sym_cgap_d < 0.0 ||
+                sym_cgap_d > 1e6 || !std::isfinite(sym_cgap_delay_d) ||
+                sym_cgap_delay_d < 0.0 || sym_cgap_delay_d > 600000.0) {
+                std::printf("FATAL config: %s close_gap_points 0..1e6 and "
+                            "close_gap_start_delay_ms 0..600000\n", nm.c_str());
+                return 2;
+            }
+            if (sym_anchor != "entry" && sym_anchor != "signal") {
+                std::printf("FATAL config: %s.tp_sl_anchor must be entry or "
+                            "signal\n", nm.c_str());
+                return 2;
+            }
+            if (sym_anchor == "signal" && cfg.order_venue != "ea") {
+                std::printf("FATAL config: %s.tp_sl_anchor=signal requires "
+                            "order_venue=ea (position journal)\n", nm.c_str());
+                return 2;
+            }
+            e->use_close_gap   = sym_use_cgap;
+            e->close_gap_points = static_cast<std::int64_t>(
+                std::llround(sym_cgap_d));
+            e->close_gap_start_delay_ms = static_cast<std::int64_t>(
+                std::llround(sym_cgap_delay_d));
+            e->tp_sl_anchor_signal = sym_anchor == "signal";
 
 
             if (stype == "ml_alpha") {
@@ -7963,7 +8005,7 @@ int main(int argc, char** argv) {
                 // configured (and available), otherwise on the actual fill.
                 Px pent = hft::tp_sl_anchor_px(
                     eng->keeper.avg_entry(), eng->signal_px,
-                    cfg.tp_sl_anchor == "signal");
+                    eng->tp_sl_anchor_signal);
                 const Px          px    = pside == Side::Buy ? tick.bid : tick.ask;
                 eng->last_trade_px = px;
                 // S8: move the broker-side SL to breakeven / trailing. The
@@ -8142,21 +8184,24 @@ int main(int argc, char** argv) {
                 }
                 // A4: gap-convergence exit (TP-style; follows hold, never
                 // blocks SL). Requires the configured start delay to elapse.
-                if (!exit_now && cfg.use_close_gap &&
-                    cfg.close_gap_points > 0.0 &&
+                if (!exit_now && eng->use_close_gap &&
+                    eng->close_gap_points > 0 &&
                     eng->entry_filled_ns != 0 &&
-                    (cfg.close_gap_start_delay_ms == 0 ||
+                    (eng->close_gap_start_delay_ms == 0 ||
                      now_ns() - eng->entry_filled_ns >=
-                         static_cast<Nanos>(cfg.close_gap_start_delay_ms) *
+                         static_cast<Nanos>(eng->close_gap_start_delay_ms) *
                              1000000LL) &&
-                    eng->strat->close_gap_hit(cfg.close_gap_points)) {
+                    eng->strat->close_gap_hit(
+                        static_cast<double>(eng->close_gap_points))) {
                     exit_now = true;
                     static Nanos last_cgap_log = 0;
                     const Nanos cg_now = now_ns();
                     if (cg_now - last_cgap_log > 2000000000LL) {
                         last_cgap_log = cg_now;
-                        std::printf("CLOSEGAP [%s] hit >= %.1f pt\n",
-                                    eng->name.c_str(), cfg.close_gap_points);
+                        std::printf("CLOSEGAP [%s] hit >= %lld pt\n",
+                                    eng->name.c_str(),
+                                    static_cast<long long>(
+                                        eng->close_gap_points));
                     }
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {

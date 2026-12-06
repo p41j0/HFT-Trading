@@ -31,6 +31,7 @@ inline constexpr const char* kExitModeValues[] = {
     "combined_gap", "at_mean", "tpsl"};
 inline constexpr const char* kEntryOrderTypeValues[] = {
     "market", "limit", "stop", "postonly"};
+inline constexpr const char* kTpSlAnchorValues[] = {"entry", "signal"};
 
 // The complete allow-list. Order is irrelevant; membership and bounds are the
 // contract.
@@ -62,6 +63,12 @@ inline constexpr OverrideField kOverrideFields[] = {
     {"exit_mode", OverrideKind::Enum, 0.0, 0.0, false, kExitModeValues, 3},
     {"entry_order_type", OverrideKind::Enum, 0.0, 0.0, false,
      kEntryOrderTypeValues, 4},
+    // E1: A3/A4 exit knobs, now per symbol (fallback to global cfg.*).
+    {"use_close_gap", OverrideKind::Number, 0.0, 1.0, true, nullptr, 0},
+    {"close_gap_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"close_gap_start_delay_ms", OverrideKind::Number, 0.0, 600000.0, false,
+     nullptr, 0},
+    {"tp_sl_anchor", OverrideKind::Enum, 0.0, 0.0, false, kTpSlAnchorValues, 2},
 };
 
 inline constexpr std::size_t kOverrideFieldCount =

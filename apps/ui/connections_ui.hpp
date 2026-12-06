@@ -42,6 +42,11 @@ struct SymbolBaseline {
     int         pair_slots = 1;                // grid pairs (1..8)
     std::string entry_order_type = "market";   // market|limit|stop|postonly
     double      entry_limit_offset_points = 0.0;
+    // E1: A3/A4 exit knobs (engine reads <SYM>.*, fallback to global cfg.*).
+    bool        use_close_gap = false;
+    double      close_gap_points = 0.0;
+    double      close_gap_start_delay_ms = 0.0;
+    std::string tp_sl_anchor = "entry";        // entry|signal
 };
 
 struct StrategyBaseline {

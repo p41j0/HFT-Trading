@@ -248,6 +248,9 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "exit_dev_points") return &s.exit_dev_points;
         if (n == "entry_limit_offset_points")
             return &s.entry_limit_offset_points;
+        if (n == "close_gap_points") return &s.close_gap_points;
+        if (n == "close_gap_start_delay_ms")
+            return &s.close_gap_start_delay_ms;
         return nullptr;
     };
     const auto integer = [&](const char* name) -> const int* {
@@ -261,6 +264,7 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         const std::string n(name);
         if (n == "exit_mode") return &s.exit_mode;
         if (n == "entry_order_type") return &s.entry_order_type;
+        if (n == "tp_sl_anchor") return &s.tp_sl_anchor;
         return nullptr;
     };
 
@@ -274,7 +278,9 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
             continue;
         }
         double value = 0.0;
-        if (const double* d = num(f.name)) {
+        if (fname == "use_close_gap") {
+            value = s.use_close_gap ? 1.0 : 0.0;
+        } else if (const double* d = num(f.name)) {
             if (!std::isfinite(*d))
                 return fail(fname + " must be finite");
             value = *d;
@@ -347,14 +353,16 @@ std::string baseline_fingerprint(const StrategyBaseline& b) {
         std::snprintf(
             buf, sizeof(buf),
             "%s|%.6f,%.6f,%.6f,%s,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.6f,%.6f,"
-            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d,%s,%.6f;",
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d,%s,%.6f,%d,%.6f,%.6f,%s;",
             sym.c_str(), s.min_gap_points, s.max_spread_points, s.lot,
             s.exit_mode.c_str(), s.combined_target_points, s.leg_tp_points,
             s.leg_sl_points, s.tp_points, s.sl_points, s.signal_mode,
             s.commission_points, s.min_hold_sec, s.random_close_from_sec,
             s.random_close_to_sec, s.pair_confirm_ms, s.pair_tp_money,
             s.pair_sl_money, s.exit_dev_points, s.window, s.pair_slots,
-            s.entry_order_type.c_str(), s.entry_limit_offset_points);
+            s.entry_order_type.c_str(), s.entry_limit_offset_points,
+            s.use_close_gap ? 1 : 0, s.close_gap_points,
+            s.close_gap_start_delay_ms, s.tp_sl_anchor.c_str());
         out += buf;
     }
     return out;
@@ -451,6 +459,16 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         sb.entry_limit_offset_points =
             lookup_num(cfg.raw, prefix + "entry_limit_offset_points",
                        cfg.entry_limit_offset_points);
+        sb.use_close_gap =
+            lookup_str(cfg.raw, prefix + "use_close_gap",
+                       cfg.use_close_gap ? "1" : "0") == "1";
+        sb.close_gap_points = lookup_num(cfg.raw, prefix + "close_gap_points",
+                                         cfg.close_gap_points);
+        sb.close_gap_start_delay_ms =
+            lookup_num(cfg.raw, prefix + "close_gap_start_delay_ms",
+                       cfg.close_gap_start_delay_ms);
+        sb.tp_sl_anchor = lookup_str(cfg.raw, prefix + "tp_sl_anchor",
+                                     cfg.tp_sl_anchor);
     }
     b.loaded_values = b.symbols;
     b.loaded = true;
@@ -545,7 +563,13 @@ bool write_strategy_override(const std::string& cfg_path,
              << sym << ".pair_slots=" << sb.pair_slots << "\n"
              << sym << ".entry_order_type=" << sb.entry_order_type << "\n"
              << sym << ".entry_limit_offset_points="
-             << format_number(sb.entry_limit_offset_points) << "\n";
+             << format_number(sb.entry_limit_offset_points) << "\n"
+             << sym << ".use_close_gap=" << (sb.use_close_gap ? 1 : 0) << "\n"
+             << sym << ".close_gap_points="
+             << format_number(sb.close_gap_points) << "\n"
+             << sym << ".close_gap_start_delay_ms="
+             << format_number(sb.close_gap_start_delay_ms) << "\n"
+             << sym << ".tp_sl_anchor=" << sb.tp_sl_anchor << "\n";
         ++written;
     }
     if (written == 0)
@@ -4590,6 +4614,48 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         const bool active = cur.entry_order_type == types[i];
                         if (ImGui::Selectable(types[i], active)) {
                             cur.entry_order_type = types[i];
+                            prefs.dirty = true;
+                        }
+                        if (active) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Close gap");
+                ImGui::TableSetColumnIndex(1);
+                if (ImGui::Checkbox("##bl_use_cgap", &cur.use_close_gap))
+                    prefs.dirty = true;
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Close gap (pt)");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_cgap_pts", &cur.close_gap_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Close gap delay (ms)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_cgap_delay",
+                                   &cur.close_gap_start_delay_ms,
+                                   0.0, 0.0, "%.0f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Exit anchor");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##bl_anchor", cur.tp_sl_anchor.c_str())) {
+                    const char* anchors[] = {"entry", "signal"};
+                    for (int i = 0; i < 2; ++i) {
+                        const bool active = cur.tp_sl_anchor == anchors[i];
+                        if (ImGui::Selectable(anchors[i], active)) {
+                            cur.tp_sl_anchor = anchors[i];
                             prefs.dirty = true;
                         }
                         if (active) ImGui::SetItemDefaultFocus();
