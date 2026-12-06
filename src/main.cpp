@@ -2480,6 +2480,48 @@ int main(int argc, char** argv) {
                                 nm.c_str(), otype.c_str());
                     point_invalid = true;
                 }
+                // E1: per-symbol A3/A4 exit knobs (must match the engine-init
+                // gate so --check-config enforces the same contract).
+                const double cgap = lookup_num(
+                    cfg.raw, nm + ".close_gap_points", cfg.close_gap_points);
+                const double cgap_delay = lookup_num(
+                    cfg.raw, nm + ".close_gap_start_delay_ms",
+                    cfg.close_gap_start_delay_ms);
+                const bool use_cgap = lookup_num(
+                    cfg.raw, nm + ".use_close_gap",
+                    cfg.use_close_gap ? 1.0 : 0.0) != 0.0;
+                const std::string anchor = lookup_str(
+                    cfg.raw, nm + ".tp_sl_anchor", cfg.tp_sl_anchor);
+                std::printf("  symbol exit: %-8s cgap=%s pts=%.1f delay=%.0f "
+                            "anchor=%s\n", nm.c_str(),
+                            use_cgap ? "on" : "off", cgap, cgap_delay,
+                            anchor.c_str());
+                if (!std::isfinite(cgap) || cgap < 0.0 || cgap > 1e6 ||
+                    !std::isfinite(cgap_delay) || cgap_delay < 0.0 ||
+                    cgap_delay > 600000.0) {
+                    std::printf("  FATAL config: %s close_gap_points/"
+                                "close_gap_start_delay_ms out of range\n",
+                                nm.c_str());
+                    point_invalid = true;
+                }
+                if (anchor != "entry" && anchor != "signal") {
+                    std::printf("  FATAL config: %s.tp_sl_anchor must be entry "
+                                "or signal (got '%s')\n", nm.c_str(),
+                                anchor.c_str());
+                    point_invalid = true;
+                } else if (anchor == "signal" && cfg.order_venue != "ea") {
+                    std::printf("  FATAL config: %s.tp_sl_anchor=signal requires "
+                                "order_venue=ea (position journal)\n",
+                                nm.c_str());
+                    point_invalid = true;
+                }
+                if (use_cgap && cfg.mode == "twoleg" &&
+                    std::round(slots) > 1.0) {
+                    std::printf("  FATAL config: %s.use_close_gap with "
+                                "pair_slots>1 is not supported; set "
+                                "pair_slots=1\n", nm.c_str());
+                    point_invalid = true;
+                }
                 if (!has_override) {
                     if (!inherited.empty()) inherited += ",";
                     inherited += nm;
@@ -2963,8 +3005,8 @@ int main(int argc, char** argv) {
                 lookup_num(cfg.raw, pf + "close_gap_start_delay_ms",
                            cfg.close_gap_start_delay_ms);
             const bool sym_use_cgap =
-                lookup_str(cfg.raw, pf + "use_close_gap",
-                           cfg.use_close_gap ? "1" : "0") == "1";
+                lookup_num(cfg.raw, pf + "use_close_gap",
+                           cfg.use_close_gap ? 1.0 : 0.0) != 0.0;
             const std::string sym_anchor = lookup_str(
                 cfg.raw, pf + "tp_sl_anchor", cfg.tp_sl_anchor);
             if (!std::isfinite(sym_cgap_d) || sym_cgap_d < 0.0 ||
@@ -2990,6 +3032,18 @@ int main(int argc, char** argv) {
             e->close_gap_start_delay_ms = static_cast<std::int64_t>(
                 std::llround(sym_cgap_delay_d));
             e->tp_sl_anchor_signal = sym_anchor == "signal";
+            // A4 safety, per symbol: a multi-slot TwoLeg close-gap would need a
+            // per-slot ticket map; refuse it rather than close the wrong legs.
+            if (e->use_close_gap && cfg.mode == "twoleg") {
+                const int slots = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "pair_slots", 1.0)));
+                if (slots > 1) {
+                    std::printf("FATAL config: %s.use_close_gap with "
+                                "pair_slots>1 is not supported; set "
+                                "pair_slots=1\n", nm.c_str());
+                    return 2;
+                }
+            }
 
 
             if (stype == "ml_alpha") {

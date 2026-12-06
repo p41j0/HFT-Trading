@@ -460,8 +460,8 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             lookup_num(cfg.raw, prefix + "entry_limit_offset_points",
                        cfg.entry_limit_offset_points);
         sb.use_close_gap =
-            lookup_str(cfg.raw, prefix + "use_close_gap",
-                       cfg.use_close_gap ? "1" : "0") == "1";
+            lookup_num(cfg.raw, prefix + "use_close_gap",
+                       cfg.use_close_gap ? 1.0 : 0.0) != 0.0;
         sb.close_gap_points = lookup_num(cfg.raw, prefix + "close_gap_points",
                                          cfg.close_gap_points);
         sb.close_gap_start_delay_ms =
