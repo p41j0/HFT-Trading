@@ -2392,7 +2392,69 @@ void draw_connector_detail(const ConnectorDescriptor& desc, bool observer) {
     }
 }
 
-void draw_connectors_tab(bool observer) {
+// Batch B1: compact, read-only registry panel shown inside each connector
+// sub-tab. It reuses connector_catalogue() and connector_view(); no new data.
+void draw_connector_registry_panel(ConnectorFamily family,
+                                   ConnectorProtocol protocol_filter,
+                                   ConnectorProtocol protocol_filter2,
+                                   bool use_protocol_filter,
+                                   const char* table_id, bool observer) {
+    if (!ImGui::CollapsingHeader("Connector registry (read-only)")) return;
+    std::vector<const ConnectorDescriptor*> rows;
+    for (const auto& desc : connector_catalogue()) {
+        if (desc.family != family) continue;
+        if (use_protocol_filter && desc.protocol != protocol_filter &&
+            desc.protocol != protocol_filter2)
+            continue;
+        if (desc.maturity == ConnectorMaturity::Deferred) continue;
+        rows.push_back(&desc);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const ConnectorDescriptor* a, const ConnectorDescriptor* b) {
+                  return a->display < b->display;
+              });
+    if (rows.empty()) {
+        ImGui::TextDisabled("No registry rows for this family.");
+        return;
+    }
+    const ImGuiTableFlags flags = ImGuiTableFlags_Borders |
+                                  ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_SizingFixedFit |
+                                  ImGuiTableFlags_ScrollY;
+    const float height = ImGui::GetTextLineHeightWithSpacing() * 6.0f;
+    if (ImGui::BeginTable(table_id, 5, flags, ImVec2(0.0f, height))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        for (const char* c :
+             {"venue", "id", "protocol", "maturity", "template"})
+            ImGui::TableSetupColumn(c);
+        ImGui::TableHeadersRow();
+        for (const ConnectorDescriptor* desc : rows) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(desc->display.c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextDisabled("%s", desc->id.c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(connector_protocol_name(desc->protocol));
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(
+                    connector_maturity_color(desc->maturity)),
+                "%s", connector_maturity_name(desc->maturity));
+            ImGui::TableSetColumnIndex(4);
+            ImGui::TextUnformatted(
+                desc->session != ConnectorSessionKind::None ? "ships"
+                                                            : "none");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled(
+        "Offline templates only; registry rows never open a socket or store a "
+        "credential.");
+    (void)observer;
+}
+
+[[maybe_unused]] void draw_connectors_tab(bool observer) {
     section_label("CONNECTOR SDK (S25) - OFFLINE CATALOGUE");
     ImGui::TextDisabled(
         "Every WP7 connector page plus the native adapters. A template fixes "
@@ -3383,6 +3445,13 @@ void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
                       ImGuiChildFlags_Borders);
     draw_saved_list();
     ImGui::EndChild();
+    ImGui::Spacing();
+    ImGui::Separator();
+    // Registry rows for MT5 (EA protocol). Read-only reference.
+    draw_connector_registry_panel(ConnectorFamily::Ea,
+                                  ConnectorProtocol::Mt5Ea,
+                                  ConnectorProtocol::Unknown, true,
+                                  "mt5_registry", observer);
 }
 
 void draw_mt4_section(ConnectionsPrefs& prefs, bool observer) {
@@ -3397,6 +3466,12 @@ void draw_mt4_section(ConnectionsPrefs& prefs, bool observer) {
                       ImGuiChildFlags_Borders);
     draw_saved_list();
     ImGui::EndChild();
+    ImGui::Spacing();
+    ImGui::Separator();
+    draw_connector_registry_panel(ConnectorFamily::Ea,
+                                  ConnectorProtocol::Mt4Ea,
+                                  ConnectorProtocol::Unknown, true,
+                                  "mt4_registry", observer);
 }
 
 void draw_ctrade_section(ConnectionsPrefs& prefs, bool observer) {
@@ -3411,6 +3486,17 @@ void draw_ctrade_section(ConnectionsPrefs& prefs, bool observer) {
                       ImGuiChildFlags_Borders);
     draw_saved_list();
     ImGui::EndChild();
+    ImGui::Spacing();
+    ImGui::Separator();
+    // cTrader registry: Open API (CTrader family) and cTrader FIX (Fix family).
+    draw_connector_registry_panel(ConnectorFamily::CTrader,
+                                  ConnectorProtocol::Unknown,
+                                  ConnectorProtocol::Unknown, false,
+                                  "ct_registry_api", observer);
+    draw_connector_registry_panel(ConnectorFamily::Fix,
+                                  ConnectorProtocol::CFix,
+                                  ConnectorProtocol::CTraderFix, true,
+                                  "ct_registry_fix", observer);
 }
 
 bool mt5_combo(const char* label, const char* id, std::string& selected) {
@@ -4589,10 +4675,6 @@ void draw_connections_impl(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         }
         if (ImGui::BeginTabItem("Catalogue (S1)")) {
             draw_catalogue_tab(observer);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Connectors (S25)")) {
-            draw_connectors_tab(observer);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("FIX 4.4 - postponed")) {
