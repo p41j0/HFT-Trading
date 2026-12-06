@@ -2596,6 +2596,8 @@ int main(int argc, char** argv) {
                     cfg.smart_close_enabled ? "on" : "off",
                     cfg.smart_close_slippage_pct,
                     cfg.smart_close_adjust_tpsl ? "on" : "off");
+        std::printf("  protect sl  : %s (SL bypasses min-hold)\n",
+                    cfg.protect_sl_from_hold ? "on" : "off");
         std::printf("  broker tpsl : %s tp_pad=%.1f sl_pad=%.1f "
                     "breakeven=%.1f trail=%.1f step=%.1f throttle=%dms\n",
                     cfg.broker_tp_sl_enabled ? "on" : "off",
@@ -7977,6 +7979,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 bool              exit_now = false;
+                bool              is_sl_exit = false; // A1: SL bypasses hold
                 std::int64_t      pts = 0;
                 // S13 PairSpec basket money TP/SL: aggregate BOTH hedge legs
                 // on their live marks in account currency. This is evaluated
@@ -8085,9 +8088,14 @@ int main(int argc, char** argv) {
                     const std::int64_t eff_sl =
                         hft::smart_close_sl_pts(eng->sl_points, exit_slip_pts);
                     exit_now = pts >= eff_tp || pts <= -eff_sl;
+                    // A1: record an SL-triggered exit so the hold gate can be
+                    // bypassed for it (TP still waits for MinOrderTime).
+                    if (pts <= -eff_sl) is_sl_exit = true;
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {
                     exit_now = true;
+                    if (pair_money_hit == hft::PairMoneyExit::StopLoss)
+                        is_sl_exit = true;  // A1: money SL bypasses hold
                     static Nanos last_pair_money_log = 0;
                     const Nanos money_now = now_ns();
                     if (money_now - last_pair_money_log > 2000000000LL) {
@@ -8150,7 +8158,12 @@ int main(int argc, char** argv) {
                     if (twin != nullptr &&
                         twin->close_allowed_ns > hold_until)
                         hold_until = twin->close_allowed_ns;
-                    if (hold_until != 0 && now_exit < hold_until) {
+                    // A1: a stop-loss must not be held by MinOrderTime /
+                    // randomized closure. TP/gap closes keep the hold policy.
+                    const bool gate_open = hft::exit_gate_open(
+                        now_exit, hold_until, is_sl_exit,
+                        cfg.protect_sl_from_hold);
+                    if (!gate_open) {
                         static Nanos last_hold_log = 0;
                         if (now_exit - last_hold_log > 2000000000LL) {
                             last_hold_log = now_exit;

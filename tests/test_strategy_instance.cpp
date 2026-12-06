@@ -1,5 +1,6 @@
 // S3 strategy instance / tab runtime: offline tests for lifecycle, presets,
 // cloning, file safety and per-instance accounting.
+#include "hft/hold_policy.hpp"
 #include "hft/strategy_instance.hpp"
 #include "hft/ui_bridge_v3.hpp"
 
@@ -731,6 +732,23 @@ int main() {
         CHECK(!rd.read_latest(back));
     }
 #endif
+
+    // A1: stop-loss bypasses MinOrderTime / randomized closure; TP does not.
+    {
+        using hft::exit_gate_open;
+        const std::int64_t now = 1000;      // ns
+        const std::int64_t hold = 5000;     // deadline 4us later
+        // SL inside the hold window exits when protection is on (default).
+        CHECK(exit_gate_open(now, hold, /*is_sl=*/true, /*protect=*/true));
+        // TP inside the hold window still waits.
+        CHECK(!exit_gate_open(now, hold, /*is_sl=*/false, /*protect=*/true));
+        // Legacy: SL also waits when protection is disabled.
+        CHECK(!exit_gate_open(now, hold, /*is_sl=*/true, /*protect=*/false));
+        // No active hold -> any exit is allowed.
+        CHECK(exit_gate_open(now, /*hold=*/0, /*is_sl=*/false, true));
+        // Deadline already passed -> TP allowed.
+        CHECK(exit_gate_open(/*now=*/6000, hold, /*is_sl=*/false, true));
+    }
 
     std::printf("s3 tests failures=%d\n", failures);
     return failures == 0 ? 0 : 1;

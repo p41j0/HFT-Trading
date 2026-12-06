@@ -275,6 +275,12 @@ struct AppConfig {
     double        smart_close_slippage_pct = 80.0;
     bool          smart_close_adjust_tpsl  = true;
 
+    // A1: a stop-loss must never be held by MinOrderTime / randomized-closure
+    // (that gate is a hold-time policy for take-profits and gap closes). When
+    // true (default) an SL hit exits immediately even inside min_hold_sec;
+    // when false the legacy behaviour (SL also waits) is restored.
+    bool          protect_sl_from_hold     = true;
+
     // S8: broker-side Real TP/SL for single-leg entries (TwoLeg pairs keep
     // their combined market exit so one leg can never close alone). The
     // initial bracket is fill +/- (tp_points|sl_points + pad). Breakeven moves

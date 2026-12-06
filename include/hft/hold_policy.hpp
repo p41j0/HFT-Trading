@@ -40,4 +40,14 @@ inline std::int64_t sample_hold_delay_ms(const HoldPolicy& p,
     return delay;
 }
 
+// A1: decide whether an exit may be sent now given the position deadline.
+// A stop-loss bypasses MinOrderTime / randomized closure when protect_sl is on;
+// take-profit / gap closes still wait for the deadline. `is_sl_exit` marks the
+// decision as stop-loss-driven. The deadline 0 means "no active hold".
+inline bool exit_gate_open(std::int64_t now_ns, std::int64_t hold_until_ns,
+                           bool is_sl_exit, bool protect_sl_from_hold) noexcept {
+    if (protect_sl_from_hold && is_sl_exit) return true;
+    return hold_until_ns == 0 || now_ns >= hold_until_ns;
+}
+
 } // namespace hft
