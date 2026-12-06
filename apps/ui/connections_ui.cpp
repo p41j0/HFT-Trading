@@ -104,9 +104,18 @@ bool                        g_cat_mt5 = true;
 bool                        g_cat_ctrade = true;
 bool                        g_cat_fix44 = true;
 bool                        g_cat_mt4 = true;
+bool                        g_cat_ctrader = true;
+bool                        g_cat_feed = true;
 bool                        g_cat_trade_only = false;
 bool                        g_cat_reachable_only = false;
 int                         g_cat_sort = 0;
+// "Find endpoints" panel state (Batch A2): one source selector + its inputs.
+int                         g_find_kind = 0;      // 0 MT5,1 MT4,2 cTrader,3 FIX44,4 Feed
+int                         g_find_feed_method = 0; // 0 UDP,1 DPDK,2 Replay
+std::string                 g_find_status;
+std::string                 g_find_ct_status;    // cTrader registry status
+std::string                 g_find_fix_status;   // FIX 4.4 registry status
+std::string                 g_find_replay_path;
 std::string                 g_cat_selected_key;
 std::string                 g_cat_probe;
 char                        g_cat_server[128] = {};
@@ -1000,6 +1009,8 @@ ConnectionKind kind_from_index(int index) {
     if (index == 1) return ConnectionKind::CTrade;
     if (index == 2) return ConnectionKind::Fix44;
     if (index == 3) return ConnectionKind::Mt4;
+    if (index == 4) return ConnectionKind::CTrader;
+    if (index == 5) return ConnectionKind::Feed;
     return ConnectionKind::Mt5;
 }
 
@@ -1007,6 +1018,8 @@ int kind_index(ConnectionKind kind) {
     if (kind == ConnectionKind::CTrade) return 1;
     if (kind == ConnectionKind::Fix44) return 2;
     if (kind == ConnectionKind::Mt4) return 3;
+    if (kind == ConnectionKind::CTrader) return 4;
+    if (kind == ConnectionKind::Feed) return 5;
     return 0;
 }
 
@@ -1014,6 +1027,8 @@ const char* kind_ui_name(ConnectionKind kind) {
     if (kind == ConnectionKind::CTrade) return "cTrade";
     if (kind == ConnectionKind::Fix44) return "FIX 4.4";
     if (kind == ConnectionKind::Mt4) return "MT4";
+    if (kind == ConnectionKind::CTrader) return "cTrader";
+    if (kind == ConnectionKind::Feed) return "Feed";
     return "MT5";
 }
 
@@ -1566,7 +1581,8 @@ void draw_catalogue_form(bool observer) {
     ImGui::TextDisabled("Port (0 = unknown)");
     ImGui::Spacing();
     ImGui::SetNextItemWidth(170.0f);
-    ImGui::Combo("##cat_kind", &g_cat_kind, "MT5\0cTrade\0FIX 4.4\0MT4\0");
+    ImGui::Combo("##cat_kind", &g_cat_kind,
+                 "MT5\0cTrade\0FIX 4.4\0MT4\0cTrader\0Feed\0");
     ImGui::SameLine();
     ImGui::Checkbox("Trades Discovery hint", &g_cat_trade);
     ImGui::SameLine();
@@ -1790,12 +1806,195 @@ void draw_catalogue_table(const std::vector<const DiscoveredServer*>& view,
         g_catalogue_path.c_str());
 }
 
-void draw_catalogue_tab(bool observer) {
-    // Scanning lives with each terminal (MT5/MT4 sub-tabs) so an operator
-    // configures and imports in one place. This tab is the merged inventory.
+// Batch A2: upsert discovered rows into the catalogue, returning a summary.
+std::string upsert_discovered(const std::vector<DiscoveredServer>& rows) {
+    std::size_t added = 0;
+    std::size_t updated = 0;
+    for (const auto& found : rows) {
+        bool is_new = false;
+        std::string add_error;
+        if (!catalogue_upsert(g_catalogue, found, &is_new, &add_error))
+            return "stopped: " + add_error;
+        if (is_new) ++added;
+        else ++updated;
+    }
+    return std::to_string(rows.size()) + " candidate(s), " +
+           std::to_string(added) + " new, " + std::to_string(updated) +
+           " updated";
+}
+
+// Batch A2: the "Find endpoints" panel. MT5/MT4 reuse scan_server_file; cTrader
+// and FIX 4.4 read the Connectors registry; Feed offers local UDP/TCP listener
+// scan and replay-directory scan. DPDK is intentionally not enumerable here.
+void draw_find_endpoints(bool observer) {
+    if (!ImGui::CollapsingHeader("Find endpoints",
+                                 ImGuiTreeNodeFlags_DefaultOpen))
+        return;
     ImGui::TextDisabled(
-        "Import a terminal server list from the MT5 or MT4 sub-tab; this view "
-        "is the merged, credential-free inventory.");
+        "Discovery only fills catalogue rows; it never writes config or opens "
+        "a broker session.");
+    const char* sources[] = {"MT5", "MT4", "cTrader", "FIX 4.4", "Feed"};
+    ImGui::SetNextItemWidth(200.0f);
+    ImGui::Combo("##find_kind", &g_find_kind, sources, IM_ARRAYSIZE(sources));
+    ImGui::Separator();
+
+    if (g_find_kind == 0 || g_find_kind == 1) {
+        // MT5 / MT4: file-backed server list scan (same parser as before).
+        const ConnectionKind kind = g_find_kind == 0 ? ConnectionKind::Mt5
+                                                     : ConnectionKind::Mt4;
+        ImGui::TextDisabled(g_find_kind == 0
+                                ? "MT5: path to servers.dat / servers.ini"
+                                : "MT4: path to servers.ini / *.srv");
+        ImGui::SetNextItemWidth(-190.0f);
+        ImGui::InputTextWithHint("##find_path",
+                                 "terminal server export path", g_scan_path,
+                                 sizeof(g_scan_path));
+        ImGui::SameLine();
+        ImGui::BeginDisabled(observer || g_scan_path[0] == '\0');
+        if (ImGui::Button("Analyze##find_scan", ImVec2(90.0f, 0.0f))) {
+            ServerScan scan;
+            std::string error;
+            if (!scan_server_file(std::string(g_scan_path), kind, scan,
+                                  &error)) {
+                g_find_status = "Analyze failed: " + error;
+                notice(g_find_status);
+            } else {
+                g_find_status = "Analyzed " +
+                                upsert_discovered(scan.servers) +
+                                (scan.truncated ? " (entry cap hit)" : "");
+                persist_catalogue(g_find_status);
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Clear##find_clear")) {
+            g_scan_path[0] = '\0';
+            g_find_status.clear();
+        }
+    } else if (g_find_kind == 2 || g_find_kind == 3) {
+        // cTrader / FIX 4.4: candidate endpoints from the connector registry.
+        const bool ctrader = g_find_kind == 2;
+        ImGui::TextDisabled(
+            ctrader
+                ? "cTrader: list cFIX / cTrader FIX endpoints from the "
+                  "connector registry (no host is invented)."
+                : "FIX 4.4: list generic FIX 4.4 / hftfeed endpoints from the "
+                  "connector registry.");
+        ImGui::BeginDisabled(observer);
+        if (ImGui::Button(ctrader ? "Read cTrader registry"
+                                  : "Read FIX 4.4 registry")) {
+            RegistryDiscovery disc;
+            std::string error;
+            const bool ok =
+                ctrader ? discover_from_registry(ConnectorFamily::Fix,
+                                                 ConnectionKind::CTrader, disc,
+                                                 &error)
+                        : discover_from_registry(ConnectorFamily::Fix,
+                                                 ConnectionKind::Fix44, disc,
+                                                 &error);
+            if (!ok) {
+                (ctrader ? g_find_ct_status : g_find_fix_status) =
+                    "registry failed: " + error;
+                notice(error);
+            } else {
+                std::string summary = upsert_discovered(disc.servers);
+                (ctrader ? g_find_ct_status : g_find_fix_status) =
+                    summary + " (" + disc.note + ")";
+                persist_catalogue(summary);
+            }
+        }
+        ImGui::EndDisabled();
+    } else {
+        // Feed: UDP/DPDK/Replay segmented choice.
+        const char* methods[] = {"UDP", "DPDK", "Replay"};
+        ImGui::SetNextItemWidth(160.0f);
+        ImGui::Combo("##find_feed", &g_find_feed_method, methods,
+                     IM_ARRAYSIZE(methods));
+        if (g_find_feed_method == 0) {
+            ImGui::TextDisabled(
+                "UDP: scan local loopback listeners and add each TCP/UDP port "
+                "as a Feed row (source-only; no host).");
+            ImGui::BeginDisabled(observer);
+            if (ImGui::Button("Scan local listeners")) {
+                const auto listeners = list_local_listeners();
+                std::vector<DiscoveredServer> rows;
+                for (const auto& l : listeners) {
+                    DiscoveredServer row;
+                    row.kind = ConnectionKind::Feed;
+                    row.source = "listener";
+                    row.server = std::string(l.udp ? "udp:" : "tcp:") +
+                                 std::to_string(l.port);
+                    row.port = l.port;
+                    row.note = l.udp && l.tcp
+                                   ? "loopback udp+tcp"
+                                   : (l.udp ? "loopback udp" : "loopback tcp");
+                    rows.push_back(std::move(row));
+                }
+                g_find_status = "Listeners: " + upsert_discovered(rows);
+                persist_catalogue(g_find_status);
+            }
+            ImGui::EndDisabled();
+        } else if (g_find_feed_method == 1) {
+            ImGui::TextDisabled(
+                "DPDK: configure dpdk_port / dpdk_eal_args in the engine "
+                "config. NIC enumeration needs the DPDK EAL and is not "
+                "available from the UI.");
+        } else {
+            ImGui::TextDisabled("Replay: path to a ticks directory (.tfx/.ticks)");
+            ImGui::SetNextItemWidth(-190.0f);
+            ImGui::InputTextWithHint("##find_replay", "ticks directory",
+                                     &g_find_replay_path);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(observer || g_find_replay_path.empty());
+            if (ImGui::Button("Scan##find_replay_scan", ImVec2(90.0f, 0.0f))) {
+                std::vector<ReplayFileInfo> files;
+                std::string error;
+                if (!scan_replay_dir(g_find_replay_path, files, &error)) {
+                    g_find_status = "Replay scan failed: " + error;
+                    notice(g_find_status);
+                } else {
+                    std::vector<DiscoveredServer> rows;
+                    std::size_t tick_files = 0;
+                    for (const auto& f : files) {
+                        if (f.kind != "tfx" && f.kind != "ticks") continue;
+                        ++tick_files;
+                    }
+                    if (tick_files > 0) {
+                        DiscoveredServer row;
+                        row.kind = ConnectionKind::Feed;
+                        row.source = "replay";
+                        row.server = "replay:" + g_find_replay_path;
+                        row.note = std::to_string(tick_files) +
+                                   " tick file(s)";
+                        rows.push_back(std::move(row));
+                    }
+                    g_find_status = "Replay dir: " + std::to_string(files.size()) +
+                                    " file(s), " + std::to_string(tick_files) +
+                                    " tick file(s)";
+                    if (!rows.empty()) {
+                        g_find_status += "; " + upsert_discovered(rows);
+                        persist_catalogue(g_find_status);
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+        }
+    }
+    if (!g_find_status.empty()) ImGui::TextWrapped("%s", g_find_status.c_str());
+    if (!g_find_ct_status.empty())
+        ImGui::TextDisabled("cTrader: %s", g_find_ct_status.c_str());
+    if (!g_find_fix_status.empty())
+        ImGui::TextDisabled("FIX 4.4: %s", g_find_fix_status.c_str());
+}
+
+void draw_catalogue_tab(bool observer) {
+    // Discovery moved back here: one "Find endpoints" panel for every source.
+    draw_find_endpoints(observer);
+    ImGui::Separator();
+    ImGui::TextDisabled(
+        "Merged, credential-free inventory. Terminal lists (MT5/MT4) are read "
+        "from a file; cTrader/FIX 4.4 come from the registry; Feed from local "
+        "listeners or a replay directory.");
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -1812,6 +2011,10 @@ void draw_catalogue_tab(bool observer) {
     ImGui::Checkbox("FIX 4.4", &g_cat_fix44);
     ImGui::SameLine();
     ImGui::Checkbox("MT4", &g_cat_mt4);
+    ImGui::SameLine();
+    ImGui::Checkbox("cTrader", &g_cat_ctrader);
+    ImGui::SameLine();
+    ImGui::Checkbox("Feed", &g_cat_feed);
     ImGui::Checkbox("Trade hint only", &g_cat_trade_only);
     ImGui::SameLine();
     ImGui::Checkbox("Reachable only", &g_cat_reachable_only);
@@ -1825,6 +2028,8 @@ void draw_catalogue_tab(bool observer) {
         g_cat_ctrade = true;
         g_cat_fix44 = true;
         g_cat_mt4 = true;
+        g_cat_ctrader = true;
+        g_cat_feed = true;
         g_cat_trade_only = false;
         g_cat_reachable_only = false;
         g_cat_sort = 0;
@@ -1836,6 +2041,8 @@ void draw_catalogue_tab(bool observer) {
     filter.ctrade = g_cat_ctrade;
     filter.fix44 = g_cat_fix44;
     filter.mt4 = g_cat_mt4;
+    filter.ctrader = g_cat_ctrader;
+    filter.feed = g_cat_feed;
     filter.trade_only = g_cat_trade_only;
     filter.reachable_only = g_cat_reachable_only;
     const auto view = catalogue_view(
@@ -3164,18 +3371,7 @@ void draw_fix44_placeholder() {
     ImGui::EndDisabled();
 }
 
-// Per-terminal analyser state. Two buffers so scanning an MT4 list does not
-// overwrite the MT5 path the operator was about to run.
-char        g_mt4_scan_path[512] = {};
-std::string g_mt4_scan_status;
-
 void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
-    if (ImGui::CollapsingHeader("Server list analyser (.dat / .ini)")) {
-        draw_server_analyzer("MT5 SERVER ANALYSER", ConnectionKind::Mt5,
-                             g_scan_path, sizeof(g_scan_path), g_scan_status,
-                             "mt5", observer);
-        ImGui::Spacing();
-    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
     ImGui::BeginChild("mt5_editor_pane", ImVec2(editor_w, 0),
@@ -3190,12 +3386,6 @@ void draw_mt5_section(ConnectionsPrefs& prefs, bool observer) {
 }
 
 void draw_mt4_section(ConnectionsPrefs& prefs, bool observer) {
-    if (ImGui::CollapsingHeader("Server list analyser (.ini / .srv)")) {
-        draw_server_analyzer("MT4 SERVER ANALYSER", ConnectionKind::Mt4,
-                             g_mt4_scan_path, sizeof(g_mt4_scan_path),
-                             g_mt4_scan_status, "mt4", observer);
-        ImGui::Spacing();
-    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float editor_w = avail > 760.0f ? 480.0f : avail * 0.58f;
     ImGui::BeginChild("mt4_editor_pane", ImVec2(editor_w, 0),
