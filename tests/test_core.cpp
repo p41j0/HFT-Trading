@@ -305,6 +305,35 @@ int main() {
         CHECK(!tl.exit_spread_ok());
     }
 
+    // 3c-ter.0b A4: close_gap_hit triggers when the open pair's favourable
+    // combined move reaches close_gap_points.
+    {
+        // MultiLeg: lock a pair at 45 pt entry gap, then narrow it to +20.
+        auto book = std::make_shared<MultiLegPairBook>();
+        MultiLegSpreadStrategy ml(
+            {{2, 1.0}, {4, 1.0}}, book, "EURUSD", 1000, 10, 100, 1);
+        ml.on_tick(make_tick(2, 108450000, 108455000));
+        ml.on_tick(make_tick(4, 108500000, 108505000));
+        (void)ml.poll_signal();
+        ml.begin_pair_venues(45000, 2, 4);
+        // long bid 108470000, short ask 108485000 -> unwind 15 pt, +30 profit.
+        ml.on_tick(make_tick(2, 108470000, 108475000));
+        ml.on_tick(make_tick(4, 108480000, 108485000));
+        CHECK(ml.dev_metric() == 30.0);
+        CHECK(ml.close_gap_hit(20.0));
+        CHECK(ml.close_gap_hit(30.0));
+        CHECK(!ml.close_gap_hit(31.0));
+        CHECK(!ml.close_gap_hit(0.0)); // 0 = off
+
+        // TwoLeg: single pair, combined profit via dev_metric.
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 10, 100, 1);
+        tl.begin_pair();
+        tl.on_tick(make_tick(2, 108450000, 108455000));
+        tl.on_tick(make_tick(3, 108470000, 108475000));
+        // entry gap frozen at signal (0 here) -> dev = entry(0) - unwind.
+        CHECK(!tl.close_gap_hit(5.0)); // no positive convergence yet
+    }
+
     // 3c-ter.1 S14 GapConfirmation is timed by the tick that evaluates the
     // spread, not by the (older) cheap quote that carries the price.
     {

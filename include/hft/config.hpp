@@ -293,6 +293,14 @@ struct AppConfig {
     // can be restored after a restart (validated at startup).
     std::string   tp_sl_anchor             = "entry";
 
+    // A4: active gap-convergence exit. When use_close_gap is on and the open
+    // position's favourable move reaches close_gap_points (after an optional
+    // start delay), the engine closes as a take-profit. It follows the hold
+    // policy and never blocks a stop-loss. close_gap_points 0 = off.
+    bool          use_close_gap            = false;
+    double        close_gap_points         = 0.0;
+    int           close_gap_start_delay_ms = 0;
+
     // S8: broker-side Real TP/SL for single-leg entries (TwoLeg pairs keep
     // their combined market exit so one leg can never close alone). The
     // initial bracket is fill +/- (tp_points|sl_points + pad). Breakeven moves

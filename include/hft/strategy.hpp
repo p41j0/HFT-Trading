@@ -62,6 +62,15 @@ public:
     // override it with their per-leg spread caps.
     virtual bool exit_spread_ok() const noexcept { return true; }
 
+    // A4: active close-gap exit. True when the position's favourable move since
+    // entry has reached `close_gap_points`. This is a TP-style active exit: it
+    // follows the MinOrderTime/random hold policy and never blocks a stop-loss.
+    // Default false (no gap-convergence exit).
+    virtual bool close_gap_hit(double close_gap_points) const noexcept {
+        (void)close_gap_points;
+        return false;
+    }
+
     // Symbol this strategy trades (TickData symbol).
     virtual const char* symbol_name() const = 0;
 };
@@ -164,6 +173,13 @@ public:
         return gap_.exit_allowed(fast_, slow_, point_px_);
     }
 
+    // A4: gap-convergence exit. dev_metric() is the open position's favourable
+    // move in points (gap narrowed toward entry), so a hit means it reached the
+    // configured close-gap target.
+    bool close_gap_hit(double close_gap_points) const noexcept override {
+        return close_gap_points > 0.0 && dev_metric() >= close_gap_points;
+    }
+
 private:
     void evaluate(Nanos now);
 
@@ -250,6 +266,12 @@ public:
                 return false;
         }
         return true;
+    }
+
+    // A4: combined-gap convergence exit for the live pair.
+    bool close_gap_hit(double close_gap_points) const noexcept override {
+        return close_gap_points > 0.0 && pair_open() &&
+               dev_metric() >= close_gap_points;
     }
     double last_gap_points() const noexcept { return last_gap_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
@@ -435,6 +457,14 @@ public:
                           max_spread_points_ * point_px_)
             return false;
         return true;
+    }
+
+    // A4: combined-gap convergence exit for the single live pair. Only valid
+    // while exactly one pair is open; the engine refuses use_close_gap with
+    // pair_slots > 1 (no per-slot ticket mapping).
+    bool close_gap_hit(double close_gap_points) const noexcept override {
+        return close_gap_points > 0.0 && slots_.size() == 1 &&
+               dev_metric() >= close_gap_points;
     }
 
     // Hedge-pair lifecycle (called by main once the pair is live / closed).

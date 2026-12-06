@@ -353,6 +353,12 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
     cfg.use_exit_spread_gate =
         get_bool(s, "use_exit_spread_gate", cfg.use_exit_spread_gate);
     cfg.tp_sl_anchor = get_str(s, "tp_sl_anchor", cfg.tp_sl_anchor);
+    cfg.use_close_gap = get_bool(s, "use_close_gap", cfg.use_close_gap);
+    cfg.close_gap_points =
+        get_num(s, "close_gap_points", cfg.close_gap_points);
+    cfg.close_gap_start_delay_ms =
+        get_int(s, "close_gap_start_delay_ms",
+                cfg.close_gap_start_delay_ms);
     // S8 broker-side protective bracket.
     cfg.broker_tp_sl_enabled =
         get_bool(s, "broker_tp_sl_enabled", false);

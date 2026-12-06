@@ -1141,6 +1141,25 @@ int main(int argc, char** argv) {
                     "(position journal)\n");
         return 2;
     }
+    if (!std::isfinite(cfg.close_gap_points) || cfg.close_gap_points < 0.0 ||
+        cfg.close_gap_points > 1e6 ||
+        cfg.close_gap_start_delay_ms < 0 ||
+        cfg.close_gap_start_delay_ms > 600000) {
+        std::printf("FATAL config: close_gap_points 0..1e6 and "
+                    "close_gap_start_delay_ms 0..600000\n");
+        return 2;
+    }
+    // A4: a per-slot close-gap is unsafe without per-slot ticket mapping, so
+    // refuse the combination rather than close the wrong legs.
+    if (cfg.use_close_gap && cfg.mode == "twoleg") {
+        const int slots = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, "pair_slots", 1.0)));
+        if (slots > 1) {
+            std::printf("FATAL config: use_close_gap with pair_slots>1 is not "
+                        "supported (no per-slot ticket map); set pair_slots=1\n");
+            return 2;
+        }
+    }
     if (cfg.trace_enabled &&
         (cfg.trace_dir.empty() || cfg.trace_feed_window_ms < 1.0 ||
          cfg.trace_feed_window_ms > 60000.0)) {
@@ -2614,6 +2633,9 @@ int main(int argc, char** argv) {
                     cfg.protect_sl_from_hold ? "on" : "off");
         std::printf("  exit spread : %s (hold TP/gap while spread wide)\n",
                     cfg.use_exit_spread_gate ? "on" : "off");
+        std::printf("  close gap   : %s points=%.1f delay=%dms anchor=%s\n",
+                    cfg.use_close_gap ? "on" : "off", cfg.close_gap_points,
+                    cfg.close_gap_start_delay_ms, cfg.tp_sl_anchor.c_str());
         std::printf("  broker tpsl : %s tp_pad=%.1f sl_pad=%.1f "
                     "breakeven=%.1f trail=%.1f step=%.1f throttle=%dms\n",
                     cfg.broker_tp_sl_enabled ? "on" : "off",
@@ -8117,6 +8139,25 @@ int main(int argc, char** argv) {
                     // A1: record an SL-triggered exit so the hold gate can be
                     // bypassed for it (TP still waits for MinOrderTime).
                     if (pts <= -eff_sl) is_sl_exit = true;
+                }
+                // A4: gap-convergence exit (TP-style; follows hold, never
+                // blocks SL). Requires the configured start delay to elapse.
+                if (!exit_now && cfg.use_close_gap &&
+                    cfg.close_gap_points > 0.0 &&
+                    eng->entry_filled_ns != 0 &&
+                    (cfg.close_gap_start_delay_ms == 0 ||
+                     now_ns() - eng->entry_filled_ns >=
+                         static_cast<Nanos>(cfg.close_gap_start_delay_ms) *
+                             1000000LL) &&
+                    eng->strat->close_gap_hit(cfg.close_gap_points)) {
+                    exit_now = true;
+                    static Nanos last_cgap_log = 0;
+                    const Nanos cg_now = now_ns();
+                    if (cg_now - last_cgap_log > 2000000000LL) {
+                        last_cgap_log = cg_now;
+                        std::printf("CLOSEGAP [%s] hit >= %.1f pt\n",
+                                    eng->name.c_str(), cfg.close_gap_points);
+                    }
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {
                     exit_now = true;
