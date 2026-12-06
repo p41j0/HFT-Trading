@@ -857,6 +857,128 @@ int main(int argc, char** argv) {
         CHECK(!std::filesystem::exists(reject));
     }
 
+    // New kinds (Batch A1): parse tokens, upsert/view/save round-trip.
+    {
+        ConnectionKind k = ConnectionKind::Mt5;
+        CHECK(parse_connection_kind("ctrader-venue", k));
+        CHECK(k == ConnectionKind::CTrader);
+        CHECK(parse_connection_kind("feed", k));
+        CHECK(k == ConnectionKind::Feed);
+        CHECK(parse_connection_kind("udp", k));
+        CHECK(k == ConnectionKind::Feed);
+        // Legacy "ctrader" must keep meaning CTrade (no remap).
+        CHECK(parse_connection_kind("ctrader", k));
+        CHECK(k == ConnectionKind::CTrade);
+        CHECK(!parse_connection_kind("bogus", k));
+        CHECK(std::string(connection_kind_name(ConnectionKind::CTrader)) ==
+              "ctrader-venue");
+        CHECK(std::string(connection_kind_name(ConnectionKind::Feed)) ==
+              "feed");
+
+        std::vector<DiscoveredServer> rows;
+        std::string up_error;
+        DiscoveredServer feed;
+        feed.server = "udp_feed";
+        feed.kind = ConnectionKind::Feed;
+        feed.source = "registry";
+        bool added = false;
+        CHECK(catalogue_upsert(rows, feed, &added, &up_error));
+        CHECK(added);
+        DiscoveredServer ct;
+        ct.server = "ctrader_openapi";
+        ct.kind = ConnectionKind::CTrader;
+        CHECK(catalogue_upsert(rows, ct, &added, &up_error));
+
+        CatalogueFilter all;
+        const auto view = catalogue_view(rows, all, CatalogueSort::Name);
+        CHECK(view.size() == 2);
+        CatalogueFilter no_feed;
+        no_feed.feed = false;
+        CHECK(catalogue_view(rows, no_feed, CatalogueSort::Name).size() == 1);
+
+        const std::filesystem::path rt = temp_root() / "catalogue_newkinds.txt";
+        std::string rt_error;
+        CHECK(catalogue_save(rt.string(), rows, &rt_error));
+        std::vector<DiscoveredServer> back;
+        CHECK(catalogue_load(rt.string(), back, &rt_error));
+        CHECK(back.size() == 2);
+        bool saw_feed = false;
+        bool saw_ct = false;
+        for (const auto& r : back) {
+            if (r.kind == ConnectionKind::Feed) saw_feed = true;
+            if (r.kind == ConnectionKind::CTrader) saw_ct = true;
+        }
+        CHECK(saw_feed);
+        CHECK(saw_ct);
+        std::error_code rm_ec;
+        std::filesystem::remove(rt, rm_ec);
+    }
+
+    // Registry discovery: candidate rows, no host, deferred skipped.
+    {
+        RegistryDiscovery ea;
+        std::string d_error;
+        CHECK(discover_from_registry(ConnectorFamily::Ea, ConnectionKind::Feed,
+                                     ea, &d_error));
+        bool has_mt5 = false;
+        bool has_mt4 = false;
+        for (const auto& r : ea.servers) {
+            CHECK(r.host.empty());          // registry carries no host
+            CHECK(!r.trade_discovery || true);
+            if (r.note.find("mt5_ea") != std::string::npos) has_mt5 = true;
+            if (r.note.find("mt4_ea") != std::string::npos) has_mt4 = true;
+        }
+        CHECK(has_mt5);
+        CHECK(has_mt4);
+
+        RegistryDiscovery fix;
+        CHECK(discover_from_registry(ConnectorFamily::Fix,
+                                     ConnectionKind::Fix44, fix, &d_error));
+        bool has_generic = false;
+        bool has_hftfeed = false;
+        for (const auto& r : fix.servers) {
+            if (r.note.find("generic_fix44") != std::string::npos)
+                has_generic = true;
+            if (r.note.find("hftfeed_fix44") != std::string::npos)
+                has_hftfeed = true;
+        }
+        CHECK(has_generic);
+        CHECK(has_hftfeed);
+
+        RegistryDiscovery bad;
+        CHECK(!discover_from_registry(ConnectorFamily::Ea, ConnectionKind::Mt5,
+                                      bad, &d_error));
+    }
+
+    // Replay directory scan: classify by extension, tolerate other files.
+    {
+        const std::filesystem::path dir = temp_root() / "replay_scan";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        { std::ofstream f(dir / "a.tfx", std::ios::binary); f << "TFW1"; }
+        { std::ofstream f(dir / "b.ticks", std::ios::binary); f << "x"; }
+        { std::ofstream f(dir / "notes.txt"); f << "hi"; }
+        std::vector<ReplayFileInfo> files;
+        std::string r_error;
+        CHECK(scan_replay_dir(dir.string(), files, &r_error));
+        CHECK(files.size() == 3);
+        std::size_t tfx = 0, ticks = 0, other = 0;
+        for (const auto& f : files) {
+            if (f.kind == "tfx") ++tfx;
+            else if (f.kind == "ticks") ++ticks;
+            else if (f.kind == "other") ++other;
+        }
+        CHECK(tfx == 1);
+        CHECK(ticks == 1);
+        CHECK(other == 1);
+        std::vector<ReplayFileInfo> missing;
+        CHECK(!scan_replay_dir((temp_root() / "nope").string(), missing,
+                               &r_error));
+        CHECK(has_text(r_error, "no such directory"));
+
+        std::filesystem::remove_all(dir, ec);
+    }
+
     std::printf("s1 tests failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

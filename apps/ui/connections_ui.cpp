@@ -603,6 +603,72 @@ bool tcp_v4_listener(std::uint16_t port) {
     return false;
 }
 
+// Batch A1 UI-only discovery: enumerate local loopback listeners (UDP and TCP)
+// so the Catalogue "Find endpoints" panel can offer real feed ports. Read-only;
+// no socket is opened and no packet is sent. iphlpapi is linked into hft_ui.
+struct ListenerInfo {
+    std::uint16_t port = 0;
+    bool udp = false;
+    bool tcp = false;
+};
+
+std::vector<ListenerInfo> list_local_listeners() {
+    std::vector<ListenerInfo> out;
+    const auto is_loopback_or_any = [](DWORD addr) {
+        // 0.0.0.0 or 127.x.x.x; 127.0.0.1 in network byte order is 0x0100007F.
+        return addr == 0 || (addr & 0xFFu) == 127u;
+    };
+    const auto host_port = [](DWORD raw) {
+        return static_cast<std::uint16_t>(((raw & 0x000000FFu) << 8) |
+                                          ((raw & 0x0000FF00u) >> 8));
+    };
+    // UDP endpoints
+    DWORD size = 0;
+    if (GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET,
+                            UDP_TABLE_OWNER_PID, 0) ==
+            ERROR_INSUFFICIENT_BUFFER &&
+        size > 0) {
+        std::vector<unsigned char> buf(size);
+        if (GetExtendedUdpTable(buf.data(), &size, FALSE, AF_INET,
+                                UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
+            const auto* t =
+                reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
+            for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+                if (!is_loopback_or_any(t->table[i].dwLocalAddr)) continue;
+                const std::uint16_t p = host_port(t->table[i].dwLocalPort);
+                if (p == 0) continue;
+                bool merged = false;
+                for (auto& e : out)
+                    if (e.port == p) { e.udp = true; merged = true; break; }
+                if (!merged) out.push_back({p, true, false});
+            }
+        }
+    }
+    // TCP listeners
+    size = 0;
+    if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                            TCP_TABLE_OWNER_PID_LISTENER, 0) ==
+            ERROR_INSUFFICIENT_BUFFER &&
+        size > 0) {
+        std::vector<unsigned char> buf(size);
+        if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
+                                TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
+            const auto* t =
+                reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+            for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+                if (!is_loopback_or_any(t->table[i].dwLocalAddr)) continue;
+                const std::uint16_t p = host_port(t->table[i].dwLocalPort);
+                if (p == 0) continue;
+                bool merged = false;
+                for (auto& e : out)
+                    if (e.port == p) { e.tcp = true; merged = true; break; }
+                if (!merged) out.push_back({p, false, true});
+            }
+        }
+    }
+    return out;
+}
+
 bool tcp_v4_reachable(const std::string& host, std::uint16_t port,
                       std::string* detail) {
     if (host.empty() || port == 0) {

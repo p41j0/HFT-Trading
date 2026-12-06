@@ -682,6 +682,8 @@ const char* connection_kind_name(ConnectionKind kind) noexcept {
         case ConnectionKind::CTrade: return "ctrade";
         case ConnectionKind::Fix44: return "fix44";
         case ConnectionKind::Mt4: return "mt4";
+        case ConnectionKind::CTrader: return "ctrader-venue";
+        case ConnectionKind::Feed: return "feed";
     }
     return "mt5";
 }
@@ -704,6 +706,17 @@ bool parse_connection_kind(std::string_view text, ConnectionKind& out) noexcept 
     }
     if (key == "mt4" || key == "mt-4" || key == "metatrader4") {
         out = ConnectionKind::Mt4;
+        return true;
+    }
+    // Newer kinds use distinct tokens. Plain "ctrader" stays mapped to CTrade
+    // above so legacy catalogue files keep their meaning.
+    if (key == "ctrader-venue" || key == "ctrader_venue") {
+        out = ConnectionKind::CTrader;
+        return true;
+    }
+    if (key == "feed" || key == "udp" || key == "dpdk" ||
+        key == "replay") {
+        out = ConnectionKind::Feed;
         return true;
     }
     return false;
@@ -766,6 +779,8 @@ bool catalogue_upsert(std::vector<DiscoveredServer>& entries,
         case ConnectionKind::CTrade:
         case ConnectionKind::Fix44:
         case ConnectionKind::Mt4:
+        case ConnectionKind::CTrader:
+        case ConnectionKind::Feed:
             break;
         default:
             set_error(error, "entry kind is unknown");
@@ -842,6 +857,12 @@ std::vector<const DiscoveredServer*> catalogue_view(
                 break;
             case ConnectionKind::Mt4:
                 if (!filter.mt4) continue;
+                break;
+            case ConnectionKind::CTrader:
+                if (!filter.ctrader) continue;
+                break;
+            case ConnectionKind::Feed:
+                if (!filter.feed) continue;
                 break;
             default:
                 continue;
@@ -1664,6 +1685,110 @@ bool prefill_ctrade_from_server(CTradeProfile& out,
         out.name = base;
     }
     out.host = host;
+    return true;
+}
+
+// --- Discovery (Batch A1) ---------------------------------------------------
+
+bool discover_from_registry(ConnectorFamily family, ConnectionKind kind,
+                            RegistryDiscovery& out, std::string* error) {
+    out = RegistryDiscovery{};
+    if (error != nullptr) error->clear();
+    if (kind != ConnectionKind::CTrader && kind != ConnectionKind::Feed &&
+        kind != ConnectionKind::Fix44) {
+        set_error(error, "registry discovery produces ctrader/fix44/feed rows");
+        return false;
+    }
+    const auto& catalogue = connector_catalogue();
+    for (const auto& desc : catalogue) {
+        const bool family_match = desc.family == family;
+        const bool protocol_match =
+            (family == ConnectorFamily::Fix &&
+             (desc.protocol == ConnectorProtocol::CFix ||
+              desc.protocol == ConnectorProtocol::CTraderFix));
+        if (!family_match && !protocol_match) {
+            ++out.skipped;
+            continue;
+        }
+        // Deferred connectors are intentionally out of scope; never list them.
+        if (desc.maturity == ConnectorMaturity::Deferred) {
+            ++out.skipped;
+            continue;
+        }
+        DiscoveredServer row;
+        row.server = sanitize_field(desc.display, kServerMax);
+        if (row.server.empty()) row.server = desc.id;
+        row.host.clear(); // registry carries no host; source-only row
+        row.port = desc.default_port;
+        row.kind = kind;
+        row.trade_discovery = desc.direction == ConnectorDirection::Orders ||
+                              desc.direction == ConnectorDirection::Both;
+        row.source = "registry";
+        row.note = (desc.maturity == ConnectorMaturity::Catalogued)
+                       ? ("catalogued: " + desc.id)
+                       : desc.id;
+        if (row.note.size() > kNoteMax) row.note.resize(kNoteMax);
+        out.servers.push_back(std::move(row));
+        if (out.servers.size() >= kCatalogueMaxEntries) break;
+    }
+    out.note = "registry family=" + std::string(connector_family_name(family)) +
+               " rows=" + std::to_string(out.servers.size()) +
+               " skipped=" + std::to_string(out.skipped);
+    return true;
+}
+
+bool scan_replay_dir(const std::string& dir,
+                     std::vector<ReplayFileInfo>& out, std::string* error) {
+    out.clear();
+    if (error != nullptr) error->clear();
+    std::error_code ec;
+    const std::filesystem::path p(dir);
+    if (!std::filesystem::is_directory(p, ec)) {
+        // "does not exist" and "not a directory" both mean we cannot scan it;
+        // report the directory-missing case uniformly.
+        if (ec || !std::filesystem::exists(p))
+            set_error(error, "no such directory: " + dir);
+        else
+            set_error(error, "not a directory: " + dir);
+        return false;
+    }
+    std::error_code scan_ec;
+    std::filesystem::directory_iterator it(
+        p, std::filesystem::directory_options::skip_permission_denied,
+        scan_ec);
+    if (scan_ec) {
+        set_error(error, "cannot scan " + dir + ": " + scan_ec.message());
+        return false;
+    }
+    std::size_t count = 0;
+    for (; it != std::filesystem::directory_iterator(); it.increment(scan_ec)) {
+        if (scan_ec) break;
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        std::string ext = it->path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) {
+                           return static_cast<char>(std::tolower(c));
+                       });
+        ReplayFileInfo info;
+        info.leaf = it->path().filename().string();
+        std::error_code sec;
+        info.bytes = static_cast<std::uint64_t>(
+            std::filesystem::file_size(it->path(), sec));
+        if (sec) info.bytes = 0;
+        if (ext == ".tfx")
+            info.kind = "tfx";
+        else if (ext == ".ticks")
+            info.kind = "ticks";
+        else
+            info.kind = "other";
+        out.push_back(std::move(info));
+        if (++count >= 4096) break; // bounded; never unbounded enumeration
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ReplayFileInfo& a, const ReplayFileInfo& b) {
+                  return a.leaf < b.leaf;
+              });
     return true;
 }
 

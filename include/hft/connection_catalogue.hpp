@@ -21,6 +21,7 @@
 
 #include "connection_profiles.hpp"
 #include "connections.hpp"
+#include "connector_catalogue.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,10 +32,12 @@
 namespace hft {
 
 enum class ConnectionKind : std::int32_t {
-    Mt5    = 0,
-    CTrade = 1,
-    Fix44  = 2,
-    Mt4    = 3,   // MT4 terminal server list (servers.ini / *.srv)
+    Mt5     = 0,
+    CTrade  = 1,
+    Fix44   = 2,
+    Mt4     = 3,   // MT4 terminal server list (servers.ini / *.srv)
+    CTrader = 4,   // cTrader venue (FIX or Open API) discovered from registry
+    Feed    = 5,   // local market-data source: UDP / DPDK / Replay
 };
 
 const char* connection_kind_name(ConnectionKind kind) noexcept;
@@ -107,6 +110,8 @@ struct CatalogueFilter {
     bool        ctrade = true;
     bool        fix44 = true;
     bool        mt4 = true;
+    bool        ctrader = true;  // ConnectionKind::CTrader
+    bool        feed = true;     // ConnectionKind::Feed
     bool        trade_only = false;
     bool        reachable_only = false; // latency_ms >= 0
 };
@@ -133,6 +138,32 @@ bool catalogue_save(const std::string& path,
 
 // Host characters only (letters/digits/dot/hyphen); no scheme, path or port.
 bool valid_network_host(std::string_view host) noexcept;
+
+// --- Discovery (Batch A1) ---------------------------------------------------
+// These functions only fill DiscoveredServer rows; they never write config,
+// open a socket, or carry credentials.
+
+// Candidat dari registry Connectors (bukan scan file). Hanya baris yang
+// familinya cocok dengan `family` yang dikembalikan; baris Deferred dilewati.
+struct RegistryDiscovery {
+    std::vector<DiscoveredServer> servers;
+    std::size_t skipped = 0; // registry rows filtered out (deferred/other family)
+    std::string note;        // bounded ASCII summary
+};
+bool discover_from_registry(ConnectorFamily family,
+                            ConnectionKind kind,
+                            RegistryDiscovery& out,
+                            std::string* error = nullptr);
+
+// Isi direktori replay (.tfx / .ticks), satu level, tanpa membaca isi file.
+struct ReplayFileInfo {
+    std::string   leaf;   // nama file saja, bukan path
+    std::uint64_t bytes = 0;
+    std::string   kind;   // "tfx" | "ticks" | "other"
+};
+bool scan_replay_dir(const std::string& dir,
+                     std::vector<ReplayFileInfo>& out,
+                     std::string* error = nullptr);
 
 struct PingResult {
     bool        ok = false;
