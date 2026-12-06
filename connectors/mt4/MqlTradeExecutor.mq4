@@ -512,11 +512,15 @@ void SendReport(const long cmd_id, const string status, const double lots,
   {
    if(g_socket < 0)
       return;
+   // L1: append EA-relative timing deltas. MT4 OrderSend is synchronous, so
+   // the "accepted -> deal" split does not exist (acc_dt is always 0); the two
+   // trailing fields keep the frame shape identical to MT5 and read as 0 to an
+   // older engine. The engine treats 0 as "not reported (sync)".
    const string frame = "REPORT|" + IntegerToString(cmd_id) + "|" +
                         status + "|" + DoubleToString(lots, 2) + "|" +
                         DoubleToString(price, 8) + "|" +
                         IntegerToString(position_ticket) + "|" +
-                        DoubleToString(position_lots, 2) + "\n";
+                        DoubleToString(position_lots, 2) + "|0|0\n";
    SendFrame(frame);
   }
 

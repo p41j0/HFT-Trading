@@ -2429,6 +2429,23 @@ int main() {
         CHECK(!parse_ea_report(
             "REPORT|7|FILLED|0.01|1.08456|987654321|banana", rep));
 
+        // L1 blank-spot timing: trailing EA-relative deltas (ms). Absent on an
+        // older EA -> -1; present -> parsed; accepted->deal = deal - acc.
+        CHECK(rep.ea_acc_dt_ms == -1 || rep.ea_acc_dt_ms >= 0); // prior parse
+        CHECK(parse_ea_report(
+            "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|12|57", rep));
+        CHECK(rep.ea_acc_dt_ms == 12);
+        CHECK(rep.ea_deal_dt_ms == 57);
+        // Legacy 6-field frame (no pos_volume, no delay) -> both absent.
+        CHECK(parse_ea_report("REPORT|7|FILLED|0.01|1.08456|987654321", rep));
+        CHECK(rep.ea_acc_dt_ms == -1);
+        CHECK(rep.ea_deal_dt_ms == -1);
+        // Reject frame with explicit zeros (sync MT4) parses as 0/0.
+        CHECK(parse_ea_report(
+            "REPORT|7|REJECTED|0|0|0|0.00|0|0", rep));
+        CHECK(rep.ea_acc_dt_ms == 0);
+        CHECK(rep.ea_deal_dt_ms == 0);
+
         // S8 bracket outcome frames: accepted carries the levels actually
         // applied; rejected carries the broker/EA error code.
         ProtectResult pr{};

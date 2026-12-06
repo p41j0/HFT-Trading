@@ -60,6 +60,8 @@ uchar             g_rx[];
 ulong  g_cmdId[TRACK_CAP];
  ulong  g_ticket[TRACK_CAP];
  ulong  g_tSent[TRACK_CAP];
+ ulong  g_tRecv[TRACK_CAP];      // ORDER line received by the EA (us)
+ ulong  g_tAccept[TRACK_CAP];    // OrderSendAsync accepted / order in market
  int    g_side[TRACK_CAP];       // 1 = in use, 0 = free
 
 ulong  g_nextUnknownWarn = 0;
@@ -406,6 +408,7 @@ void HandleProtect(ulong ticket, double sl, double tp)
 
 void HandleCommand(string line)
   {
+   const ulong tRecv0 = GetMicrosecondCount(); // EA-received timestamp (L1)
    string parts[];
    int n = StringSplit(line, '|', parts);
    if(n >= 2 && parts[0] == "AUDIT") { SendAudit(parts[1]); return; }
@@ -624,7 +627,7 @@ void HandleCommand(string line)
       return;
      }
 
-   TrackPushPending(cmdId, GetMicrosecondCount());
+   TrackPushPending(cmdId, GetMicrosecondCount(), tRecv0);
    PrintFormat("⚡ ORDER %I64u %s %.2f sent (async)",
                cmdId, sideS, lotsNorm);
   }
@@ -637,29 +640,32 @@ void HandleCommand(string line)
 //-------------------------------------------------------------------
 ulong g_fifoCmd[TRACK_CAP];  // commands awaiting their ticket
 ulong g_fifoTS[TRACK_CAP];
+ulong g_fifoRecv[TRACK_CAP]; // EA receive time for each pending command
 int   g_fifoHead = 0, g_fifoTail = 0, g_fifoCount = 0;
 
-void TrackPushPending(ulong cmdId, ulong tSent)
+void TrackPushPending(ulong cmdId, ulong tSent, ulong tRecv)
   {
    if(g_fifoCount >= TRACK_CAP)   // overwrite oldest
      { g_fifoHead = (g_fifoHead + 1) % TRACK_CAP; g_fifoCount--; }
    g_fifoCmd[g_fifoTail]  = cmdId;
    g_fifoTS[g_fifoTail]   = tSent;
+   g_fifoRecv[g_fifoTail] = tRecv;
    g_fifoTail = (g_fifoTail + 1) % TRACK_CAP;
    g_fifoCount++;
   }
 
-bool TrackPopPending(ulong &cmdId, ulong &tSent)
+bool TrackPopPending(ulong &cmdId, ulong &tSent, ulong &tRecv)
   {
    if(g_fifoCount <= 0) return false;
    cmdId  = g_fifoCmd[g_fifoHead];
    tSent  = g_fifoTS[g_fifoHead];
+   tRecv  = g_fifoRecv[g_fifoHead];
    g_fifoHead = (g_fifoHead + 1) % TRACK_CAP;
    g_fifoCount--;
    return true;
   }
 
-void TrackBind(ulong cmdId, ulong ticket, ulong tSent)
+void TrackBind(ulong cmdId, ulong ticket, ulong tSent, ulong tRecv)
   {
    int slot = -1;
    for(int i = 0; i < TRACK_CAP; i++)
@@ -668,6 +674,8 @@ void TrackBind(ulong cmdId, ulong ticket, ulong tSent)
    g_cmdId[slot]  = cmdId;
    g_ticket[slot] = ticket;
    g_tSent[slot]  = tSent;
+   g_tRecv[slot]  = tRecv;
+   g_tAccept[slot]= 0;      // set when the order lands in the market
    g_side[slot]   = 1;
   }
 
@@ -688,7 +696,8 @@ void TrackFree(int idx)
 // REPORT|id|status|lots|price|pos
 //-------------------------------------------------------------------
 void SendReport(ulong cmdId, string status, double lots, double price,
-                ulong posTicket)
+                ulong posTicket, ulong tRecv = 0, ulong tAccept = 0,
+                ulong tDeal = 0)
   {
    if(g_socket == INVALID_HANDLE) return;
    // Base REPORT format: REPORT|id|status|lots|price|pos|pos_volume
@@ -698,9 +707,23 @@ void SendReport(ulong cmdId, string status, double lots, double price,
    double posQty = 0.0;
    if(posTicket > 0 && PositionSelectByTicket(posTicket))
       posQty = PositionGetDouble(POSITION_VOLUME);
-   string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u|%.2f\n",
+   // L1 blank-spot timing: append EA-relative DELTAS (ms) so the engine needs
+   // no clock sync with the terminal:
+   //   acc_dt = accept - recv  (EA receive -> order accepted in market)
+   //   deal_dt = deal - recv   (EA receive -> deal/fill confirmed)
+   // accepted->deal = deal_dt - acc_dt. Absent (0/0) when unknown (e.g. rejects,
+   // or an older engine that ignores the trailing fields).
+   long acc_dt  = 0;
+   long deal_dt = 0;
+   if(tRecv > 0)
+     {
+      // GetMicrosecondCount() is microseconds; REPORT fields are ms.
+      if(tAccept > 0) acc_dt  = (long)((tAccept - tRecv) / 1000);
+      if(tDeal   > 0) deal_dt = (long)((tDeal   - tRecv) / 1000);
+     }
+   string frame = StringFormat("REPORT|%I64u|%s|%.2f|%.8f|%I64u|%.2f|%I64d|%I64d\n",
                                cmdId, status, lots, price, posTicket,
-                               posQty);
+                               posQty, acc_dt, deal_dt);
    uchar bytes[];
    int len = StringToCharArray(frame, bytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(len > 0 && bytes[len - 1] == 0) len--; // drop the NUL terminator
@@ -749,10 +772,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
      {
       // bind the async command to its real ticket (FIFO order — one
       // order in flight at a time: engine paces via risk spacing)
-      ulong cmdId = 0, tSent = 0;
-      if(TrackPopPending(cmdId, tSent))
+      ulong cmdId = 0, tSent = 0, tRecv = 0;
+      if(TrackPopPending(cmdId, tSent, tRecv))
         {
-         TrackBind(cmdId, trans.order, tSent);
+         TrackBind(cmdId, trans.order, tSent, tRecv);
+         // L1: order is now accepted into the market — record accept time.
+         int bslot = TrackFindByTicket(trans.order);
+         if(bslot >= 0) g_tAccept[bslot] = GetMicrosecondCount();
          PrintFormat("⚡ ORDER %I64u accepted as order %I64u", cmdId, trans.order);
          if(OrderSelect(trans.order))
            {
@@ -762,7 +788,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
               {
                // resting order acknowledged: engine keeps its watchdog armed
                SendReport(cmdId, "NEW", OrderGetDouble(ORDER_VOLUME_CURRENT),
-                          OrderGetDouble(ORDER_PRICE_OPEN), trans.order);
+                          OrderGetDouble(ORDER_PRICE_OPEN), trans.order,
+                          tRecv, g_tAccept[bslot]);
               }
            }
         }
@@ -783,7 +810,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
             PrintFormat("❌ ORDER %I64u (ticket %I64u) REJECTED",
                         g_cmdId[idx], trans.order);
             SendReport(g_cmdId[idx], "REJECTED", 0.0,
-                       SymbolInfoDouble(g_trade_symbol, SYMBOL_BID), 0);
+                       SymbolInfoDouble(g_trade_symbol, SYMBOL_BID), 0,
+                       g_tRecv[idx], g_tAccept[idx], GetMicrosecondCount());
             TrackFree(idx);
            }
         }
@@ -808,7 +836,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                cmdId, dealLots, dealPrice, posTicket,
                (GetMicrosecondCount() - g_tSent[idx]) / 1000.0);
 
-   SendReport(cmdId, "FILLED", dealLots, dealPrice, posTicket);
+   SendReport(cmdId, "FILLED", dealLots, dealPrice, posTicket,
+              g_tRecv[idx], g_tAccept[idx], GetMicrosecondCount());
    TrackFree(idx);
   }
 

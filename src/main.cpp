@@ -6792,6 +6792,29 @@ int main(int argc, char** argv) {
                             lots_to_string(eng->keeper.net_lots()).c_str(),
                             eng->keeper.realized_pnl());
 
+                // L1/L2 blank-spot timing: split engine->EA acceptance from the
+                // broker's accepted->deal. Uses EA-relative deltas (no clock
+                // sync); logged after the fill is booked, never on the send
+                // path. 0/absent = sync (MT4) or older EA.
+                if (std::strcmp(rep->status, "FILLED") == 0 &&
+                    (rep->ea_acc_dt_ms >= 0 || rep->ea_deal_dt_ms >= 0)) {
+                    const double rtt_ms =
+                        rep->latency_ns > 0
+                            ? static_cast<double>(rep->latency_ns) / 1e6
+                            : -1.0;
+                    const long acc_ms = rep->ea_acc_dt_ms;
+                    const long deal_ms = rep->ea_deal_dt_ms;
+                    const long blank_ms =
+                        (acc_ms >= 0 && deal_ms >= 0) ? (deal_ms - acc_ms) : -1;
+                    std::printf(
+                        "BLANK [%s] id=%llu rtt=%.1fms ea_accept=%ldms "
+                        "accept_deal=%ldms ea_deal=%ldms @ %s\n",
+                        eng->name.c_str(),
+                        static_cast<unsigned long long>(rep->client_order_id),
+                        rtt_ms, acc_ms, blank_ms, deal_ms,
+                        px_to_string(rep->avg_price).c_str());
+                }
+
                 // --- Online Learning Feedback Integration ---
                 // Capture predicted score when order fills (position opens)
                 if (std::strcmp(rep->status, "FILLED") == 0 ||

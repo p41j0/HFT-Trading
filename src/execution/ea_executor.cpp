@@ -165,6 +165,11 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     const std::string pos_f = next_field(pos);
     std::string pos_qty_f;
     if (pos != std::string::npos) pos_qty_f = next_field(pos);
+    // L1 blank-spot deltas (optional trailing fields; absent on older EA).
+    std::string acc_dt_f;
+    std::string deal_dt_f;
+    if (pos != std::string::npos) acc_dt_f = next_field(pos);
+    if (pos != std::string::npos) deal_dt_f = next_field(pos);
     if (id_f.empty() ||
         std::any_of(id_f.begin(), id_f.end(),
                     [](unsigned char c) { return c < '0' || c > '9'; }))
@@ -186,6 +191,17 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     if (!pos_qty_f.empty() &&
         !parse_lots(pos_qty_f, rep.position_qty))
         return false;
+    // L1: parse the EA-relative deltas when present (non-empty). 0 = not
+    // reported (sync MT4 / older EA); leave -1 when absent entirely.
+    const auto parse_ms = [](const std::string& s) -> std::int32_t {
+        if (s.empty()) return -1;
+        char* end = nullptr;
+        const long v = std::strtol(s.c_str(), &end, 10);
+        if (end == s.c_str()) return -1;
+        return static_cast<std::int32_t>(v);
+    };
+    if (!acc_dt_f.empty())  rep.ea_acc_dt_ms  = parse_ms(acc_dt_f);
+    if (!deal_dt_f.empty()) rep.ea_deal_dt_ms = parse_ms(deal_dt_f);
 
     out = rep;
     return true;

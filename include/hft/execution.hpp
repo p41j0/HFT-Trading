@@ -106,6 +106,13 @@ struct ExecutionReport {
     // after this deal, in micro-lots. -1 means the field was absent (older EA
     // or a non-EA venue), so the book falls back to incremental accounting.
     Lots          position_qty    = -1;
+    // L1 blank-spot timing (EA-relative DELTAS in ms, appended to REPORT).
+    //   ea_acc_dt_ms  = accept_time - ea_recv_time
+    //   ea_deal_dt_ms = deal_time   - ea_recv_time
+    // accepted->deal = ea_deal_dt_ms - ea_acc_dt_ms. Both 0 when not reported
+    // (older EA, sync MT4, or reject). No engine<->terminal clock sync needed.
+    std::int32_t  ea_acc_dt_ms    = -1;
+    std::int32_t  ea_deal_dt_ms   = -1;
 };
 
 // S8 broker bracket outcome reported by the EA. protect_position() only proves
