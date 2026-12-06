@@ -406,8 +406,9 @@ Keyboard controls live in the shortcut block, not in Options:
 Profile manager for account connections. The engine launcher lives in the
 separate **Strategy Trading** tab.
 
-- Sub-tabs: `MT5`, `cTrade`, `MT4`, `Catalogue (S1)`, `Connectors (S25)`,
-  `FIX 4.4 - postponed`.
+- Sub-tabs: `MT5`, `cTrade`, `MT4`, `Catalogue (S1)`, `FIX 4.4 - postponed`,
+  `Feed`. (There is no separate `Connectors` tab; each sub-tab shows its own
+  read-only connector registry.)
 - `+` creates a draft. **Save** writes it, **Delete** removes it after
   confirmation. Delete is disabled for a draft that was never saved.
 - MT5: Profile name, Feeder port (MqlPriceFeeder), Executor port
@@ -424,20 +425,26 @@ separate **Strategy Trading** tab.
   Password, SenderCompID, TargetCompID, SenderSubID. Username (553) stays
   in `cfix_username` in the engine config; the port is the plain-TCP quote
   port (demo cFIX 5201).
-- **Catalogue (S1)** is a credential-free inventory of endpoints discovered
-  from an MT5 `servers.dat` / INI export, an MT4 `servers.ini` / `.srv`
-  export, or entered by hand. The scan form lives inside the MT5 and MT4
-  sub-tabs so a row lands in the matching kind's list directly
-  (`ConnectionKind::Mt4` added; the Catalogue tab keeps filters/readiness
-  only). **Analyze** reads one bounded source (8 MiB) and the leaf-name gate
-  refuses account/login/password/secret/token/credential stores. The INI path
-  understands sections plus `server`/`servers` (CSV), `host`, `port`, the
-  MT4 `Server<i>=/Address<i>=/Trade<i>=` triple and `trade`/`trade_discovery`;
-  the binary path extracts host-shaped ASCII and UTF-16LE runs and server
-  labels. It is a discovery helper, not an MT5/MT4 protocol parser: a source
-  with no recognizable strings yields 0 rows. The MT4 terminal stores its own
-  `servers.ini` encoded (non-INI binary), so the parser fails closed and asks
-  for an exported text file.
+- **Catalogue (S1)** is a credential-free inventory of endpoints. A
+  **Find endpoints** panel at the top of the tab drives every discovery source:
+  - `MT5` / `MT4`: scan a `servers.dat` / `servers.ini` / `.srv` export with the
+    bounded (8 MiB) fail-closed parser; the leaf-name gate refuses
+    account/login/password/secret/token/credential stores.
+  - `cTrader`: `discover_from_registry(Fix)` lists cFIX / cTrader FIX endpoints
+    (`icmarkets_cfix`, `ctrader_fix`). `FIX 4.4`: lists `generic_fix44`,
+    `hftfeed_fix44` and the FIX venue templates. Registry rows carry no host
+    (they are source-only candidates) and deferred rows are skipped.
+  - `Feed`: `UDP` scans local loopback UDP/TCP listeners; `Replay` scans a
+    ticks directory (`.tfx`/`.ticks`); `DPDK` only explains its config keys (no
+    NIC enumeration in the UI).
+  - Discovery **only upserts catalogue rows** (`ConnectionKind::CTrader` /
+    `Feed` for the non-terminal sources) and persists the catalogue; it never
+    writes engine config and opens no broker session.
+  - The INI path understands sections plus `server`/`servers` (CSV), `host`,
+    `port`, the MT4 `Server<i>=/Address<i>=/Trade<i>=` triple and
+    `trade`/`trade_discovery`; the binary path extracts host-shaped ASCII and
+    UTF-16LE runs and server labels. A source with no recognizable strings
+    yields 0 rows; the MT4 terminal's encoded `servers.ini` fails closed.
   - Rows show a route/readiness state, kind, server label, `host:port`, source,
     explicit Trades Discovery hint, session latency and a bounded note.
     **Check** validates a matching saved profile offline (ports, host, comp
@@ -459,33 +466,35 @@ separate **Strategy Trading** tab.
     `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt`; it contains no
     account, login, password, token or DPAPI value.
   - The saved MT5/MT4/cTrade lists share a case-insensitive name filter.
-- **Connectors (S25)** is an offline connector-SDK catalogue, not a second
-  launcher. It covers all 41 WP7 connector pages plus the native adapters and
-  labels each row `native` (adapter exists in this repository), `template`
-  (validated routing text exists, venue not certified), `catalogued` (WP7 page
-  has no settings body here or this phase ships no template) or `deferred`
-  (remote relay, out of scope). Filters: free text, family (FIX, cTrader, API,
-  ITCH, EA, server, feed, replay, remote, universal) and maturity; sort by name,
-  maturity or protocol.
-  - Selecting a row shows the protocol/flow/source/notes and a routing form
-    for its family. **Validate** checks required fields and prints
-    `READY`/`BLOCKED`; **READY** means only that the offline template is
-    complete. **Render template** produces bounded ASCII key=value text
-    (FIX 4.4 session, crypto REST+WebSocket endpoints, ITCH transport, MT4/MT5
-    EA bridge or cTrader Open API); **Copy** moves that text to the clipboard.
-    Nothing is written to disk, no profile is created and no socket is opened.
-  - Credential inputs are environment-variable NAMES only (password, API key,
-    API secret, EA token, client secret, access token). Lowercase, punctuation,
-    spaces and `=` are rejected; the tab renders the NAME and never asks for the
-    value. EA rows must bind a loopback host and distinct feeder/executor ports.
-  - The `template` label is honest breadth, not live parity: no venue logon,
-    quote subscription, order, Trades Discovery check or certification is
-    performed here. The native labels map to the existing engine connectors
-    (`cfix`, `ctrader`, `fix`, `ea`, `udp`, `dpdk`, `replay`).
+- **Connector registry (per sub-tab)** is an offline, read-only reference, not a
+  separate launcher tab. Each connector sub-tab shows a "Connector registry"
+  panel for its family: MT5 (`Ea`/`Mt5Ea`), MT4 (`Ea`/`Mt4Ea`), cTrade
+  (`CTrader` Open API + `Fix`/`CFix`+`CTraderFix`), FIX 4.4 (`Fix`/`Fix44`+
+  `Fix`), Feed (`NativeFeed` + `Replay`). It covers all 41 WP7 connector pages
+  plus the native adapters and labels each row `native` / `template` /
+  `catalogued`; `deferred` (remote relay) rows are hidden. The panel lists
+  venue, id, protocol, maturity and whether a session template ships.
+  - The offline routing-template editor (protocol/flow/source form, **Validate**
+    `READY`/`BLOCKED`, **Render template**, **Copy**) still exists in the code
+    base but is not exposed as a top-level tab in this build; the per-sub-tab
+    panels are informational (read-only). Nothing is written to disk, no profile
+    is created and no socket is opened.
+  - Credential inputs (where the editor is reachable) are environment-variable
+    NAMES only; values are never requested. The `template` label is honest
+    breadth, not live parity: no venue logon, quote subscription, order, Trades
+    Discovery check or certification is performed here. The native labels map to
+    the existing engine connectors (`cfix`, `ctrader`, `fix`, `ea`, `udp`,
+    `dpdk`, `replay`).
 - FIX 4.4: the requested form is visible read-only (Profile name, Host,
   Port, Transport, Protocol, SenderCompID, TargetCompID, SenderSubID,
   TargetSubID, Username, Password, HeartBtInt); Save/Delete are disabled.
-  The section is **postponed**: nothing is stored or launched.
+  The section is **postponed**: nothing is stored or launched. The FIX 4.4
+  registry panel (Fix family) appears beneath the form.
+- **Feed**: a read-only viewer of market-data sources. It never edits config.
+  `UDP listeners` lists local loopback UDP/TCP listeners
+  (`list_local_listeners`); `Replay directory` scans a ticks directory for
+  `.tfx`/`.ticks` (`scan_replay_dir`); `DPDK` explains its config keys and does
+  no NIC enumeration. NativeFeed and Replay registry rows are shown read-only.
 - Passwords are masked. A field shows `stored (DPAPI, masked)` or
   `empty - not stored on this PC`; **Clear** removes the in-memory value and
   the next Save removes it from disk.
@@ -999,8 +1008,8 @@ and similar ASCII are expected (the name is appended verbatim).
   consequence but never bypasses the visible press-and-hold confirmation.
   The command palette intentionally has no trading command and never becomes
   a second control path.
-- Connectors (S25) is an offline descriptor/template surface: it opens no
-  socket, reads no credential and persists nothing. `native` rows point at
+- The per-sub-tab connector registry is an offline descriptor surface: it opens
+  no socket, reads no credential and persists nothing. `native` rows point at
   adapters already in this repository (IC Markets cFIX, cTrader, generic
   FIX/hftfeed, MT5 EA, MT4 EA, UDP/DPDK, replay); every other row is `template`
   (validated routing text only), `catalogued` (no settings body or wire codec)

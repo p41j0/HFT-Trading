@@ -47,12 +47,12 @@ Live-verified on demo accounts (2026-11-21..23):
   latency-sort credential-free routing rows, prefill MT5/cTrade forms with an
   unsaved-edit guard, and run explicit offline readiness checks. Live Trades
   Discovery and terminal/broker checks stay deferred until market open.
-  Connections also carries **Connector SDK (S25)**: a catalogue of all 41 WP7
+  Connections also carries a **connector registry** shown inside each
+  connector sub-tab (MT5, MT4, cTrade, FIX 4.4, Feed): a catalogue of all 41 WP7
   connector pages plus the native adapters, each labelled native / template /
-  catalogued / deferred, with validated offline routing templates for FIX 4.4,
-  crypto REST+WebSocket, ITCH and cTrader Open API, plus the native MT5/MT4 EA
-  bridges. A template opens no socket, stores no credential and is not venue
-  certification.
+  catalogued. The offline routing-template editor still exists in the code base
+  but is not a top-level tab. A template opens no socket, stores no credential
+  and is not venue certification.
 - **P0 recovery**: order watchdog (REPORT deadline -> AUDIT probe ->
   assume-no-fill), position journal, startup reconciliation gate (adopt /
   close-unknown / drop-stale). See `docs/runbook.md`.
@@ -102,18 +102,18 @@ inside the MT5 and MT4 sub-tabs, not the Catalogue tab. Rows live in
 `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` outside the repo and
 never contain logins, passwords or latency values.
 
-**Connector SDK (S25)** in Connections is an offline breadth catalogue, not a
-live adapter switch. It lists all 41 WP7 connector pages plus the native
-adapters, labels each row `native` / `template` / `catalogued` / `deferred`, and
-validates a routing spec before rendering bounded ASCII starter text for
-FIX 4.4, crypto REST+WebSocket, ITCH and cTrader Open API, plus the native
-MT5/MT4 EA bridges. `native` means the adapter exists in this repository (cFIX,
-cTrader, generic FIX, MT5/MT4 EA, UDP/DPDK, replay); `template` means only the
-offline text exists and the venue has not been certified. A `READY` result means
-the template fields are complete, never that a logon, quote or Trades Discovery
-check passed. Password, API-key and token inputs accept environment-variable
-NAMES only; only the NAME is rendered and nothing is persisted. Live venue work
-stays deferred until market opens with the real accounts.
+**Connector registry (per sub-tab)** in Connections is an offline breadth
+catalogue, not a live adapter switch. Each connector sub-tab (MT5, MT4, cTrade,
+FIX 4.4, Feed) shows a read-only registry panel for its family, listing the WP7
+connector pages plus the native adapters, labelled `native` / `template` /
+`catalogued` (`deferred` remote-relay rows are hidden). The offline
+routing-template editor (Validate/Render/Copy, env-var NAMES only) still exists
+in the code base but is not a top-level tab. `native` means the adapter exists in
+this repository (cFIX, cTrader, generic FIX, MT5/MT4 EA, UDP/DPDK, replay);
+`template` means only the offline text exists and the venue has not been
+certified. Password, API-key and token inputs accept environment-variable NAMES
+only; only the NAME is rendered and nothing is persisted. Live venue work stays
+deferred until market opens with the real accounts.
 
 The native MT4 feeder/executor sources are in `connectors/mt4/`. Both compile
 clean under MetaEditor 4 (Allow DLL imports); attach/quote/fill/PROTECT/STOP

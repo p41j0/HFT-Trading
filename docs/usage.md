@@ -609,7 +609,7 @@ diadopsi; setiap tahap punya gate exit-code yang jelas):
 5. **Sertifikasi order + Trades Discovery**: satu siklus entry→close pada
    akun demo dengan jurnal order ber-hash + `summary_trades.csv` 13 kolom
    terisi; parity Orders-vs-journal 1:1 seperti prosedur 2026-12-02.
-6. **Promosi label**: pindahkan baris Connectors (S25) dari `template` ke
+6. **Promosi label**: pindahkan baris registry connector dari `template` ke
    `native` hanya setelah tahap 1-5 lulus. Hasil tiap tahap dicatat pada satu
    file bukti per venue: salin `docs/venue-cert/TEMPLATE.md` menjadi
    `docs/venue-cert/<venue>.md` dan isi gate exit-code, akun demo, tanggal,
@@ -679,7 +679,7 @@ Kebijakan repo: **tidak ada secret di file config**.
 | UI **Strategy Trading** → START TRADING | menjalankan `hft_mvp.exe` dengan nama profil; password tidak pernah masuk argv |
 | UI **Strategy Trading** → STOP TRADING | hold 0,8 dtk: blokir entry baru lalu command shutdown graceful; tidak pernah flatten |
 | UI **Connections** → **Catalogue (S1)** | routing metadata dari `servers.dat`/INI atau input manual di `%LOCALAPPDATA%\hft-platform\connection_catalogue.txt` (di luar repo; tanpa login/password/token/latency) |
-| UI **Connections** → **Connectors (S25)** | template routing di memori/clipboard saja; hanya **nama env** password/API key/token; tanpa file, socket, login, latency atau secret value |
+| UI **Connections** → panel **Connector registry** (per sub-tab) | info read-only: venue/id/protocol/maturity; template editor offline tetap ada di kode tetapi bukan tab tersendiri; tanpa file, socket, login, latency atau secret value |
 
 Engine membaca store DPAPI **hanya bila file benar-benar ada** (default built-in
 tidak pernah menimpa config repo). Password store tidak pernah ditulis ke repo.
@@ -811,11 +811,13 @@ Di jendela UI:
    mem-prefill form MT5/cTrade dan ditolak bila editor masih punya input
    belum disimpan. **Check** hanya readiness offline; Trades Discovery dan
    logon tetap deferred. **Ping** adalah TCP connect eksplisit tanpa payload.
-4. Opsional **Connections -> Connectors (S25)**. Pilih venue, lalu
-   **Validate route** dan **Render template** untuk teks routing offline
-   (FIX 4.4 / crypto API / ITCH / MT4/MT5 EA / cTrader Open API). Kolom
-   kredensial hanya menerima **nama env**; tab ini tidak membuka socket,
-   tidak menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
+4. Opsional. Di **Connections**, tiap sub-tab menampilkan panel **Connector
+   registry** read-only (venue/id/protocol/maturity) untuk familinya
+   (MT5/MT4/cTrade/FIX 4.4/Feed). Editor template routing offline (Validate
+   route / Render template, FIX 4.4 / crypto API / ITCH / MT4/MT5 EA / cTrader
+   Open API) tetap ada di kode tetapi tidak lagi menjadi tab tersendiri; kolom
+   kredensial hanya menerima **nama env**; tidak membuka socket, tidak
+   menyimpan file/profil, dan `READY` bukan sertifikasi venue. Sumber
    MQL4 native ada di `connectors/mt4/`; attach/quote/fill/PROTECT/STOP,
    partial close, pending expiry dan PROTECT accept/reject sudah demo-accepted.
 5. **Strategy Trading**. Sub-tab **OneLeg** (cTrade + satu EA) atau
@@ -900,7 +902,7 @@ mencetak `RECOVERY ...` sampai AUDIT terminal diterima — lihat §8.
 |---|---|
 | Dashboard | metric strip (ticks/orders/fills/latency/ready), **Datafeed Analyse** per leg (source, bid, ask, spread pt, last-tick age, TPS, FRESH/STALE/NEVER), buku posisi per simbol (lot bertanda, P&L berwarna), grafik latency 60 s (pause/resume, wheel zoom, reset) |
 | Processors | tabel engine (nama, strategy, state, net, realized, signals, orders, fills/closes, gap) — klik baris untuk memilih; Datafeed Analyse engine terpilih; panel Protection (Execution Control + Slippage Control: SAFE / PAUSED-RESTART-REQUIRED, counter above/total, consecutive/limit, sisa spacing, open positions); tombol Pause/Resume entries, START/STOP processor, lalu grup **EMERGENCY CLOSE** terpisah: FLATTEN PAIR / FLATTEN engine / FLATTEN ALL dengan press-and-hold 0,8 dtk |
-| Connections | profil bernama MT5, MT4 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, **Test ports** (listener IPv4 lokal; tidak membuka koneksi ke port EA) / **Test TCP** (TCP polos ke host quote, tanpa logon/kredensial), daftar profil di kanan; password di-mask, indikator stored/empty; banner **RESTART REQUIRED** bila profil disimpan/dihapus saat engine hidup (UI-child: stop lalu START lagi; engine-first: restart `hft_mvp` manual); FIX 4.4 read-only **postponed**; form **Server list analyser** pindah ke dalam sub-tab MT5 (`.dat`/`.ini`) dan MT4 (`.ini`/`.srv`), sehingga baris langsung masuk daftar kind-nya (kind `MT4` baru; `servers.ini` terminal MT4 tersimpan ter-encode — parser gagal tertutup dan minta file ekspor teks); sub-tab **Catalogue (S1)** hanya menyimpan filter/sort/readiness/prefill; sub-tab **Connectors (S25)** untuk katalog 41 halaman connector WP7 + adapter native (label native/template/catalogued/deferred) dan template routing offline FIX 4.4, crypto REST+WebSocket, ITCH, MT4/MT5 EA, cTrader Open API tanpa socket atau kredensial |
+| Connections | profil bernama MT5, MT4 dan cTrade/cFIX: tombol `+`, **Save**, **Delete**, **Test ports** (listener IPv4 lokal; tidak membuka koneksi ke port EA) / **Test TCP** (TCP polos ke host quote, tanpa logon/kredensial), daftar profil di kanan; password di-mask, indikator stored/empty; banner **RESTART REQUIRED** bila profil disimpan/dihapus saat engine hidup (UI-child: stop lalu START lagi; engine-first: restart `hft_mvp` manual); FIX 4.4 read-only **postponed**; sub-tab **Catalogue (S1)** berisi panel **Find endpoints** (MT5/MT4 scan file; cTrader/FIX 4.4 dari registry; Feed: listener UDP lokal, scan direktori replay, DPDK hanya info) plus filter/sort/readiness/prefill; tiap sub-tab konektor menampilkan panel **Connector registry** read-only (katalog 41 halaman WP7 + adapter native, label native/template/catalogued; deferred disembunyikan; template routing offline tetap ada di kode, tanpa socket atau kredensial); sub-tab **Feed** read-only (listener/replay/DPDK info) |
 | Strategy Trading | sub-tab **OneLeg** (cTrade quote + satu executor EA) dan **TwoLeg** (dua executor EA A/B; cTrade tidak dipakai); dropdown executor gabungan `MT5 / <nama>` atau `MT4 / <nama>`; **config symbol** read-only (blok ekonomi `engines`/venue/contract config) + **Symbol** per leg di kolom kanan account profile: dropdown dari Market Watch terminal (`LIST|SYMBOLS` EA: `XAUUSDs`, `AUDUSD.ecn`) atau id wire sesi cFIX (`TERMINAL (n)`); daftar config **tidak pernah** ditawarkan sebagai simbol venue (ejaan broker berbeda-beda); tanpa jawaban terminal dropdown menampilkan `TERMINAL LIST UNAVAILABLE` + field manual; jawaban terakhir di-cache `symbol_cache.txt` sebagai `LAST SEEN (n) - engine offline`; nama yang dipilih harus ada di daftar terminal (merah + START diblok bila tidak); picker tetap bisa dipakai saat engine hidup (hanya menyimpan pref START berikutnya); TwoLeg menolak dua profil dengan login/server sama meski namanya berbeda; **START TRADING** meluncurkan `hft_mvp.exe` proses terpisah; **STOP TRADING** hold 0,8 dtk = blokir entry baru lalu shutdown graceful tanpa flatten |
 | Orders / Audit | audit trail engine, **newest first**: timestamp, engine, kind berwarna, teks stretch; filter engine/kind/substring; baris `REJECT` juga memuat `RISK <gate>: <alasan>` untuk risk manager, session/drawdown, execution/slippage guard, margin/notional, daily loss, twin/pair, stale feed, dan risk-manager (satu baris per engine+gate per 30 dtk); tooltip baris berisi timestamp/engine/kind/teks penuh dan hover menjeda daftar; **Hold updates**, **Copy latest 200**, **Export CSV** (`audit_export_<unix>.csv` di CWD UI), **Clear view** (UI saja); hitungan event drop bila UI tertinggal |
 | Backtester | runner **isolated**: jalankan `hft_backtest.exe` sebagai proses terpisah (hidden), stdout/stderr ditangkap ke `%LOCALAPPDATA%\hft-platform\backtest_last.log`, tampil read-only di tab; ada PID/elapsed/exit code dan tombol STOP. Tidak pernah menjalankan `hft_mvp` kedua atau menyentuh bridge live |

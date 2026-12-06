@@ -133,6 +133,20 @@ the MetaTrader EA, which cannot be tested in CI.
 - `--symbol`, `--strategy-override`, `--wire-a/b` use `=` syntax only
   (`--symbol=EURUSD`); a space-separated value is ignored by the CLI parser.
 
+## Connections discovery (Catalogue / Connectors)
+
+- Discovery (Catalogue "Find endpoints", connector registry panels) **only**
+  fills `DiscoveredServer` rows / reads `connector_catalogue()`. It never writes
+  engine config, opens a broker session, or carries credentials.
+- `discover_from_registry` accepts `ConnectionKind::CTrader`/`Feed`/`Fix44` and
+  skips `Deferred` connectors. New kinds use distinct tokens
+  (`ctrader-venue`, `feed`); the legacy `ctrader` token still parses to
+  `CTrade`, so old catalogue files keep their meaning.
+- Listener scan (`list_local_listeners`) is UI-only because it needs
+  `iphlpapi`, which `hft_core` does not link. Do not move it into `src/config/`.
+- There is no separate Connectors tab; the registry is shown read-only inside
+  each connector sub-tab.
+
 ## Working style
 
 - One batch = one purpose = one commit. Do not mix a wire/shm/config-key change
