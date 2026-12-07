@@ -3536,14 +3536,14 @@ void draw_ws_latency() {
             "blank large -> broker matching is the cost (consider another broker).");
     }
     ImGui::Separator();
-    if (ImGui::BeginTable("##lat_tbl", 10,
+    if (ImGui::BeginTable("##lat_tbl", 11,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_SizingFixedFit |
                               ImGuiTableFlags_ScrollY,
                           ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 18))) {
         const char* hdr[] = {"send(UTC)", "sym", "net ms", "blank ms",
-                             "deal ms", "total ms", "send px", "acc px",
-                             "deal px", "slip pt"};
+                             "deal ms", "total ms", "type", "send px",
+                             "acc px", "deal px", "slip pt"};
         for (const char* c : hdr) ImGui::TableSetupColumn(c);
         ImGui::TableHeadersRow();
         // newest last: show in reverse so the latest fill is on top
@@ -3564,13 +3564,15 @@ void draw_ws_latency() {
             ImGui::TableSetColumnIndex(5);
             ImGui::Text("%s", r[5].c_str()); // total rtt ms
             ImGui::TableSetColumnIndex(6);
-            ImGui::Text("%s", r[10].c_str());
+            ImGui::TextUnformatted(r.size() > 16 ? r[16].c_str() : "-");
             ImGui::TableSetColumnIndex(7);
-            ImGui::Text("%s", r[11].c_str());
+            ImGui::Text("%s", r[10].c_str());
             ImGui::TableSetColumnIndex(8);
-            ImGui::Text("%s", r[12].c_str());
+            ImGui::Text("%s", r[11].c_str());
             ImGui::TableSetColumnIndex(9);
-            ImGui::Text("%s", r[15].c_str());
+            ImGui::Text("%s", r[12].c_str());
+            ImGui::TableSetColumnIndex(10);
+            ImGui::TextUnformatted(r[15].empty() ? "-" : r[15].c_str());
         }
         ImGui::EndTable();
     }

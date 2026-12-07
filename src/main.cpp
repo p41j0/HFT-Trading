@@ -4305,6 +4305,7 @@ int main(int argc, char** argv) {
     std::unordered_map<std::uint64_t, Px>   order_ref;      // signal ref px per id
     std::unordered_map<std::uint64_t, double> order_edge;   // S10: signal edge pts per id
     std::unordered_map<std::uint64_t, Side> order_side;     // signal side per id
+    std::unordered_map<std::uint64_t, bool> order_is_exit;  // true = close leg
     std::map<std::pair<std::uint32_t, std::uint64_t>, ProtectState>
         protections; // S8: (executor venue, position ticket) -> bracket
     hft::DrawdownGuard dd_guard;
@@ -5035,6 +5036,7 @@ int main(int argc, char** argv) {
             }
             order_ref[id] = expected;
             order_side[id] = o.side;
+            order_is_exit[id] = o.position_id != 0; // close leg vs entry
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
             if (trace) trace->on_order(id, e->name, o, now_ns());
@@ -6904,21 +6906,44 @@ int main(int argc, char** argv) {
                     const Px send_px = report_ref_px;
                     const Px acc_px = rep->ea_acc_px;
                     const Px deal_px = rep->avg_price;
+                    // Order type label: buy/sell x open/close (which side the
+                    // fill was and whether it opened or closed exposure).
+                    const auto oexit = order_is_exit.find(rep->client_order_id);
+                    const bool is_close_leg =
+                        oexit != order_is_exit.end() ? oexit->second : false;
+                    const char* otype = osd == Side::Buy
+                                            ? (is_close_leg ? "buy-close"
+                                                            : "buy-open")
+                                            : (is_close_leg ? "sell-close"
+                                                            : "sell-open");
+                    // Side-aware slip: positive = adverse (paid more on a buy /
+                    // received less on a sell). Without this, buy and sell rows
+                    // mix signs and look random. Skipped when a price is 0 (no
+                    // reference / no accept price) instead of fabricating a
+                    // huge slip against zero.
+                    const auto slip_sign = [&](double dpx) -> double {
+                        return osd == Side::Buy ? dpx : -dpx;
+                    };
                     const double slip_net_pts =
                         (acc_px > 0 && send_px > 0 && eng->point_px > 0)
-                            ? static_cast<double>(acc_px - send_px) /
+                            ? slip_sign(static_cast<double>(acc_px - send_px)) /
                                   static_cast<double>(eng->point_px)
                             : 0.0;
                     const double slip_blank_pts =
                         (deal_px > 0 && acc_px > 0 && eng->point_px > 0)
-                            ? static_cast<double>(deal_px - acc_px) /
+                            ? slip_sign(static_cast<double>(deal_px - acc_px)) /
                                   static_cast<double>(eng->point_px)
                             : 0.0;
                     const double slip_total_pts =
                         (deal_px > 0 && send_px > 0 && eng->point_px > 0)
-                            ? static_cast<double>(deal_px - send_px) /
+                            ? slip_sign(
+                                  static_cast<double>(deal_px - send_px)) /
                                   static_cast<double>(eng->point_px)
                             : 0.0;
+                    // Flag rows where a price is missing so the UI/CSV shows
+                    // "-" rather than a misleading 0 slip.
+                    const bool slip_valid =
+                        send_px > 0 && acc_px > 0 && deal_px > 0;
                     // net (engine->EA/accept) = round trip minus the time the
                     // EA spent from ORDER-receipt to the report (deal_ms).
                     // This holds for sync MT4 too: there acc==deal and blank is
@@ -6968,7 +6993,8 @@ int main(int argc, char** argv) {
                                 f << "done_ns,send_utc,engine,symbol,id,"
                                      "rtt_ms,net_ms,accept_ms,blank_ms,deal_ms,"
                                      "send_px,acc_px,deal_px,"
-                                     "slip_net_pt,slip_blank_pt,slip_total_pt\n";
+                                     "slip_net_pt,slip_blank_pt,slip_total_pt,"
+                                     "otype\n";
                             f << static_cast<unsigned long long>(rep->done_ns)
                               << ',' << send_utc << ',' << eng->name << ','
                               << eng->symbol << ',' << rep->client_order_id
@@ -6977,9 +7003,19 @@ int main(int argc, char** argv) {
                               << blank_ms << ',' << deal_ms << ','
                               << px_to_string(send_px) << ','
                               << px_to_string(acc_px) << ','
-                              << px_to_string(deal_px) << ','
-                              << std::setprecision(2) << slip_net_pts << ','
-                              << slip_blank_pts << ',' << slip_total_pts << '\n';
+                              << px_to_string(deal_px) << ',';
+                            // Blank slip fields (not 0) when a price is
+                            // missing, so the UI shows "-" and no bogus value.
+                            // Keep the column count fixed (3 fields).
+                            const auto emit_slip = [&](double v) {
+                                if (slip_valid) f << std::setprecision(2) << v;
+                            };
+                            emit_slip(slip_net_pts);
+                            f << ',';
+                            emit_slip(slip_blank_pts);
+                            f << ',';
+                            emit_slip(slip_total_pts);
+                            f << ',' << otype << '\n';
                         }
                     }
                     // Live UI (audit ring -> Workspace Log / Audit tab) + ring.
