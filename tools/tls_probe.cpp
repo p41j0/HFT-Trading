@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <thread>
 #include <vector>
@@ -83,15 +84,22 @@ int main(int argc, char** argv) {
                 host.c_str(), port);
     if (!logon) return 0;
 
-    // Logon: heartbeat 30, no reset flag beyond 141=Y (cFIX wants it).
-    std::vector<std::string> f = {"8=FIX.4.4",
-                                  "35=A",
-                                  "49=" + sender,
-                                  "56=" + target,
-                                  "98=0",
-                                  "108=30",
-                                  "141=Y"};
-    if (!sub.empty()) f.push_back("50=" + sub);
+    // Logon: encode_frame() adds 8=/9=/10=; field order must match cServer
+    // (35,34,49,50,52,56,57 then 98,108,141,553,554) or it rejects with
+    // "Tag specified out of required order".
+    char ts[32];
+    {
+        const std::time_t t = std::time(nullptr);
+        std::tm g{};
+        gmtime_s(&g, &t);
+        std::snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d:%02d:%02d",
+                      g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour,
+                      g.tm_min, g.tm_sec);
+    }
+    std::vector<std::string> f = {
+        "35=A", "34=1", "49=" + sender, "50=" + sub,
+        std::string("52=") + ts, "56=" + target, "57=" + sub,
+        "98=0", "108=30", "141=Y"};
     if (!username.empty()) f.push_back("553=" + username);
     if (env_pw_var != nullptr) {
         const char* pw = std::getenv(env_pw_var);

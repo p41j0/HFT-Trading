@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cmath>
 #include <atomic>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <thread>
@@ -827,11 +828,23 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
         return false;
     }
     note("TLS OK; logon sent");
-    std::vector<std::string> f = {"8=FIX.4.4", "35=A",
-                                  "49=" + p.sender_comp_id,
-                                  "56=" + p.target_comp_id,
-                                  "98=0", "108=30", "141=Y"};
-    if (!p.sender_sub_id.empty()) f.push_back("50=" + p.sender_sub_id);
+    // FIX Logon field order must match what cServer expects (same as the
+    // engine's FixMarketDataSession::header): 35,34,49,50,52,56,57 then
+    // 98,108,141,553,554. Wrong order -> "Tag specified out of required order".
+    char ts[32];
+    {
+        const std::time_t t = std::time(nullptr);
+        std::tm g{};
+        gmtime_s(&g, &t);
+        std::snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d:%02d:%02d",
+                      g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour,
+                      g.tm_min, g.tm_sec);
+    }
+    std::vector<std::string> f = {
+        "35=A", "34=1", "49=" + p.sender_comp_id,
+        "50=" + p.sender_sub_id, std::string("52=") + ts,
+        "56=" + p.target_comp_id, "57=" + p.sender_sub_id,
+        "98=0", "108=30", "141=Y"};
     if (!p.username.empty()) f.push_back("553=" + p.username);
     if (!p.password.empty()) f.push_back("554=" + p.password);
     const std::string frame = hft::FixCodec::encode_frame("FIX.4.4", f);
