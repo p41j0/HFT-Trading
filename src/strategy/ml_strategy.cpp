@@ -156,18 +156,27 @@ void MlAlphaStrategy::update_from_feedback(double realized_pnl, double predicted
     model_.update(last_features_, error, 1e-5, 1e-4);
 }
 
-void MlAlphaStrategy::update_with_label(const std::vector<double>& x,
+bool MlAlphaStrategy::update_with_label(const std::vector<double>& x,
                                         double label) {
-    if (x.empty() || model_.w.empty()) return;
+    if (x.empty() || model_.w.empty()) return false;
     // Score the SAME feature vector, then take one SGD step toward the label.
-    // error = label - prediction (both in score space; label is +/-1 or a
-    // gap-convergence target in [-1, +1]). Small lr keeps it stable in tick
-    // time; regularization damps weight drift.
-    double pred = model_.b;
-    for (std::size_t i = 0; i < model_.w.size(); ++i)
-        pred += model_.w[i] * (i < x.size() ? x[i] : 0.0);
-    const double error = label - pred;
+    // The raw score is in price-point units (features are Δ/point_px, so
+    // magnitudes reach tens), while `label` is +/-1 or a gap-convergence target
+    // in [-1, +1]. Squash the score with tanh so label and prediction share
+    // units; without this a correct large score is punished (score 20, label
+    // +1 -> error -19) and drives every weight toward zero. A small lr keeps it
+    // stable in tick time; regularization damps weight drift.
+    const double pred = model_.compute(x); // w·x + b, raw score
+    const double p    = std::tanh(pred);   // bounded prediction in [-1, +1]
+    // MlModel::update() applies w -= lr*(2*error*x), i.e. descent on
+    // (error)^2. So `error` must be (prediction - label): a prediction below
+    // the label then pushes weights UP toward it. (The previous
+    // `label - pred` was gradient ASCENT and moved weights the wrong way.)
+    double error      = p - label;
+    if (error >  2.0) error =  2.0;        // clamp: |label|<=1, |p|<1
+    if (error < -2.0) error = -2.0;
     model_.update(x, error, 1e-5, 1e-4);
+    return true;
 }
 
 } // namespace hft

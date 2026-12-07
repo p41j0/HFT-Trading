@@ -7266,10 +7266,15 @@ int main(int argc, char** argv) {
                                 // Label: +1 win / -1 loss (M1 -> gap convergence).
                                 const double label =
                                     pnl_delta > 0.0 ? 1.0 : -1.0;
-                                ml_stg->update_with_label(mit->second.features,
-                                                          label);
-                                metrics_snap.ml_online_updates_total.fetch_add(
-                                    1, std::memory_order_relaxed);
+                                // Count only updates that actually applied a
+                                // step (no-op on empty model/features), so the
+                                // learning gauge never inflates.
+                                if (ml_stg->update_with_label(
+                                        mit->second.features, label)) {
+                                    metrics_snap.ml_online_updates_total
+                                        .fetch_add(1,
+                                                   std::memory_order_relaxed);
+                                }
                             }
                             ml_entries.erase(mit);
                         }

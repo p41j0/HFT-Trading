@@ -2079,6 +2079,57 @@ int main() {
         CHECK(!ml.poll_signal().has_value());
     }
 
+    // 25b. update_with_label: bounded (tanh) step, no-op on empty inputs.
+    // Regression for S-D batch 2 (ML-02/09): label +/-1 and a point-scale score
+    // must share units, so a correct prediction is a near-no-op and a wrong one
+    // moves weights in the right direction; the bool result gates the metric.
+    {
+        // (a) no-op on empty model: returns false, model untouched.
+        {
+            MlAlphaStrategy ml(2, "EURUSD", 1000, MlModel{}, 1, 32);
+            CHECK(!ml.update_with_label({1.0, 2.0}, 1.0));
+        }
+        // (b) no-op on empty feature vector: returns false.
+        {
+            MlModel m;
+            m.w = {1.0, 1.0};
+            m.b = 0.0;
+            m.threshold = 1.0;
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);
+            CHECK(!ml.update_with_label({}, 1.0));
+        }
+        // (c) correct prediction (large raw score already saturates tanh to +1)
+        //    yields a near-zero step; weights barely move.
+        {
+            MlModel m;
+            m.w = {10.0, 10.0};
+            m.b = 0.0;
+            m.threshold = 1.0;
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);
+            const std::vector<double> x = {1.0, 1.0}; // score = 20 -> p ~ 1
+            const double before = ml.model().w[0];
+            CHECK(ml.update_with_label(x, 1.0));
+            const double moved = std::fabs(ml.model().w[0] - before);
+            CHECK(moved < 0.05); // lr 1e-5 * error(~0) * x -> tiny
+        }
+        // (d) wrong prediction (score ~0 -> p~0) with label +1: error = p-label
+        //    = -1, grad = 2*error*x < 0, so w <- w - lr*grad INCREASES w toward
+        //    +x (the direction that would raise the score). This is the sign
+        //    fix: the old `label - pred` moved weights the opposite way.
+        {
+            MlModel m;
+            m.w = {0.0};
+            m.b = 0.0;
+            m.threshold = 1.0;
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);
+            const double before = ml.model().w[0];
+            CHECK(ml.update_with_label({2.0}, 1.0));
+            const double after = ml.model().w[0];
+            CHECK(after > before);              // stepped TOWARD the label
+            CHECK(std::fabs(after - before) > 1e-7); // a real step happened
+        }
+    }
+
     // 26. EngineMetrics: atomic counter updates (realized_pnl, entries, fills, rejects, closes)
     {
         EngineMetrics metrics;
