@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cmath>
 #include <atomic>
 #include <ctime>
@@ -3446,6 +3447,7 @@ struct ConfigSymbolInfo {
     std::vector<std::string> symbols;
     std::vector<std::string> cfix_ids;
     std::string symbol_suffixes;  // curated broker suffixes ("m,ecn,pro")
+    std::uint32_t slow_venue_id = 2;  // venue id of the EA/exec terminal (leg A)
 };
 
 const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
@@ -3474,9 +3476,13 @@ const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
         cached.symbols = split_list(cfg.symbols);
         cached.cfix_ids = split_list(cfg.cfix_symbol);
         cached.symbol_suffixes = lookup_str(cfg.raw, "symbol_suffixes", "");
+    cached.slow_venue_id = cfg.slow_venue_id;
     }
     return cached;
 }
+
+std::string wire_from_cache(std::string canonical, unsigned venue,
+                            std::string extra_suffixes);
 
 bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     poll_child();
@@ -3620,10 +3626,21 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
             *error = "config cfix_symbol has no id for " + canonical;
         return false;
     }
+    // Poin 3c: if no wire was chosen, resolve it from the cached Market Watch
+    // list at START (not only on panel redraw), so the EA always gets the
+    // terminal's real symbol. Falls back to the canonical name if no match.
+    std::string resolved_wire_a = prefs.wire_a;
+    if (resolved_wire_a.empty())
+        resolved_wire_a = wire_from_cache(canonical, sym_info.slow_venue_id,
+                                          sym_info.symbol_suffixes);
+    std::string resolved_wire_b = prefs.wire_b;
+    if (prefs.strategy == 1 && resolved_wire_b.empty())
+        resolved_wire_b = wire_from_cache(canonical, /*venue B*/ 3,
+                                          sym_info.symbol_suffixes);
     const std::string wire_a =
-        prefs.wire_a.empty() ? canonical : prefs.wire_a;
+        resolved_wire_a.empty() ? canonical : resolved_wire_a;
     const std::string wire_b =
-        prefs.wire_b.empty() ? canonical : prefs.wire_b;
+        resolved_wire_b.empty() ? canonical : resolved_wire_b;
     if (!valid_wire_symbol(wire_a)) {
         if (error != nullptr) *error = "invalid venue symbol A: " + wire_a;
         return false;
@@ -4346,6 +4363,64 @@ bool auto_match_wire(const hft::UiSymbolVenue* live, bool live_fresh,
     if (wire == only) return false;
     wire = only;
     return true;
+}
+
+// Poin 3c: at START, resolve the wire symbol from the cached Market Watch list
+// (%LOCALAPPDATA%\hft-platform\symbol_cache.txt, USM1 lines) so a launch never
+// sends a stale/empty wire just because the panel was not redrawn. Uses the same
+// conservative auto_match_wire (exact base wins; a single suffix variant only if
+// ambiguous-free). Returns the matched wire (empty if none).
+std::string wire_from_cache(std::string canonical, unsigned venue,
+                            std::string extra_suffixes) {
+    std::ifstream in((std::filesystem::path(state_dir()) / "symbol_cache.txt")
+                         .string());
+    if (!in) return {};
+    // Rebuild a UiSymbolVenue from the matching USM1 line for this venue.
+    static hft::UiSymbolVenue row; // reused scratch
+    row = hft::UiSymbolVenue{};
+    std::string line;
+    bool found = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("USM1|", 0) != 0) continue;
+        const auto f1 = line.find('|', 5);
+        if (f1 == std::string::npos) continue;
+        const auto f2 = line.find('|', f1 + 1);
+        if (f2 == std::string::npos) continue;
+        const auto f3 = line.find('|', f2 + 1);
+        if (f3 == std::string::npos) continue;
+        const std::uint32_t row_venue =
+            static_cast<std::uint32_t>(std::strtoul(
+                line.substr(5, f1 - 5).c_str(), nullptr, 10));
+        if (row_venue != venue) continue;
+        row.venue_id = row_venue;
+        row.complete = line.substr(f1 + 1, f2 - f1 - 1) == "0" ? 0 : 1;
+        row.count = 0;
+        const std::string names = f3 + 1 < line.size() ? line.substr(f3 + 1)
+                                                       : std::string();
+        std::size_t s = 0;
+        while (s <= names.size() &&
+               row.count < static_cast<std::int32_t>(hft::kUiSymbolsPerVenue)) {
+            const std::size_t c = names.find(',', s);
+            const std::string nm = names.substr(
+                s, c == std::string::npos ? std::string::npos : c - s);
+            if (!nm.empty()) {
+                std::snprintf(row.names[row.count], hft::kUiSymbolNameLen, "%s",
+                              nm.c_str());
+                ++row.count;
+            }
+            if (c == std::string::npos) break;
+            s = c + 1;
+        }
+        found = true;
+        break;
+    }
+    if (!found || row.count <= 0) return {};
+    std::string wire;
+    if (auto_match_wire(&row, /*live_fresh=*/true, canonical, extra_suffixes,
+                        wire))
+        return wire;
+    return {};
 }
 
 void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
