@@ -3,6 +3,8 @@
 #include "hft/config.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/fix_username.hpp"
+#include "hft/fix_session.hpp"
+#include "hft/tls_socket.hpp"
 #include "hft/strategy_override_schema.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
@@ -789,11 +791,11 @@ bool tcp_v4_reachable(const std::string& host, std::uint16_t port,
     return ok;
 }
 
-// Run hft_tls_probe.exe (next to hft_ui.exe) for a real TLS + FIX Logon check
-// against the profile, WITHOUT opening a trading session. The password is
-// passed via a child-only environment variable (never on the command line, so
-// it does not show in the process list). Returns the probe's output text and
-// sets `ok` true only when the server answered Logon (35=A).
+// Real TLS + FIX Logon against the profile, IN-PROCESS (same TlsSocket +
+// FixCodec the engine uses). No trading session is opened; the frame is sent
+// once and the server's reply (35=A ok / 35=5 … 58=<reason>) is returned.
+// This avoids the child-process/probe-exe fragility that made every account
+// "fail" regardless of validity.
 bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
                          bool* ok) {
     out->clear();
@@ -802,93 +804,70 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
         *out = "host/port not set";
         return false;
     }
-    // Locate hft_tls_probe.exe next to this executable.
-    char self[MAX_PATH] = {};
-    if (GetModuleFileNameA(nullptr, self, MAX_PATH) == 0) {
-        *out = "cannot locate own path";
+    hft::TlsSocket tls;
+    std::string terr;
+    if (!tls.connect(p.host, static_cast<std::uint16_t>(p.port),
+                     hft::TlsVersion::Tls12, &terr)) {
+        *out = "TLS FAIL " + p.host + ":" + std::to_string(p.port) +
+               " (" + terr + ")";
         return false;
     }
-    std::filesystem::path dir = std::filesystem::path(self).parent_path();
-    const std::filesystem::path probe = dir / "hft_tls_probe.exe";
-    if (!std::filesystem::exists(probe)) {
-        *out = "hft_tls_probe.exe not found next to hft_ui.exe";
+    std::vector<std::string> f = {"8=FIX.4.4", "35=A",
+                                  "49=" + p.sender_comp_id,
+                                  "56=" + p.target_comp_id,
+                                  "98=0", "108=30", "141=Y"};
+    if (!p.sender_sub_id.empty()) f.push_back("50=" + p.sender_sub_id);
+    if (!p.username.empty()) f.push_back("553=" + p.username);
+    if (!p.password.empty()) f.push_back("554=" + p.password);
+    const std::string frame = hft::FixCodec::encode_frame("FIX.4.4", f);
+    if (!tls.send_all(frame.data(), frame.size())) {
+        *out = "TLS OK, but LOGON send failed";
         return false;
     }
-    // Child-only password env var (unique name; removed after the run).
-    const std::string env_name =
-        "HFT_PROBE_PW_" + std::to_string(GetCurrentProcessId());
-    const bool had_pw = !p.password.empty();
-    if (had_pw)
-        SetEnvironmentVariableA(env_name.c_str(), p.password.c_str());
-
-    std::string cmd = "\"" + probe.string() + "\" \"" + p.host + "\" " +
-                      std::to_string(p.port) + " --logon" +
-                      " --sender=" + p.sender_comp_id +
-                      " --target=" + p.target_comp_id +
-                      " --sub=" + p.sender_sub_id;
-    if (!p.username.empty()) cmd += " --username=" + p.username;
-    if (had_pw) cmd += " --env-password=" + env_name;
-    if (!p.use_ssl)
-        *out = "(profile is plain TCP; this probe uses TLS — use port 5211)\n";
-
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE rpipe = nullptr, wpipe = nullptr;
-    if (!CreatePipe(&rpipe, &wpipe, &sa, 0)) {
-        if (had_pw) SetEnvironmentVariableA(env_name.c_str(), nullptr);
-        *out = "CreatePipe failed";
-        return false;
-    }
-    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wpipe;
-    si.hStdError = wpipe;
-    si.hStdInput = nullptr;
-    PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back('\0');
-    const BOOL created = CreateProcessA(
-        probe.string().c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE, 0,
-        nullptr, nullptr, &si, &pi);
-    CloseHandle(wpipe);
-    if (had_pw) SetEnvironmentVariableA(env_name.c_str(), nullptr);
-    if (!created) {
-        CloseHandle(rpipe);
-        *out = "CreateProcess failed (error " +
-               std::to_string(GetLastError()) + ")";
-        return false;
-    }
-    // Read output (bounded, ~5 s).
+    hft::FixCodec codec;
     char buf[4096];
-    DWORD avail = 0;
-    const DWORD deadline = GetTickCount() + 5000;
+    const DWORD deadline = GetTickCount() + 4000;
     for (;;) {
-        if (GetTickCount() > deadline) break;
-        if (PeekNamedPipe(rpipe, nullptr, 0, nullptr, &avail, nullptr) &&
-            avail > 0) {
-            DWORD nread = 0;
-            if (!ReadFile(rpipe, buf, sizeof(buf) - 1, &nread, nullptr) ||
-                nread == 0)
-                break;
-            buf[nread] = '\0';
-            out->append(buf, nread);
-        } else {
-            if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {
-                // process ended: drain remaining
-                if (PeekNamedPipe(rpipe, nullptr, 0, nullptr, &avail, nullptr) &&
-                    avail > 0)
-                    continue;
-                break;
+        if (GetTickCount() > deadline) {
+            *out = "TLS OK; LOGON TIMEOUT (no reply in 4 s)";
+            tls.close();
+            return true;
+        }
+        const int n = tls.recv(buf, sizeof(buf));
+        if (n < 0) { // closed
+            *out = "TLS OK; connection closed before a FIX reply";
+            tls.close();
+            return true;
+        }
+        if (n == 0) {
+            Sleep(50);
+            continue;
+        }
+        std::vector<std::string> frames;
+        codec.extract_frames(buf, static_cast<std::size_t>(n), frames);
+        for (const auto& fr : frames) {
+            // Redact 554 value before showing.
+            std::string shown = fr;
+            std::size_t q = shown.find("554=");
+            if (q != std::string::npos) {
+                std::size_t e = shown.find('\x01', q);
+                if (e == std::string::npos) e = shown.size();
+                shown.replace(q, e - q, "554=***");
+            }
+            if (fr.find("35=A") != std::string::npos) {
+                *ok = true;
+                *out = "LOGON OK (server 35=A).\n" + shown;
+                tls.close();
+                return true;
+            }
+            if (fr.find("35=5") != std::string::npos ||
+                fr.find("35=3") != std::string::npos) {
+                *out = "LOGON REJECTED.\n" + shown;
+                tls.close();
+                return true;
             }
         }
     }
-    WaitForSingleObject(pi.hProcess, 2000);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(rpipe);
-    *ok = out->find("LOGON OK") != std::string::npos;
-    return true;
 }
 
 void section_label(const char* text) {
