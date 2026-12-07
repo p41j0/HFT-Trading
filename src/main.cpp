@@ -1713,6 +1713,10 @@ int main(int argc, char** argv) {
                     src_syms);
         std::printf("  wire A        : %s  (%s)\n",
                     wire_a.empty() ? "-" : wire_a.c_str(), src_wire_a);
+        const char* src_wire_b = wire_b_arg ? "--wire-b"
+                                 : (wire_b.empty() ? "-" : "symbol_map");
+        std::printf("  wire B        : %s  (%s)\n",
+                    wire_b.empty() ? "-" : wire_b.c_str(), src_wire_b);
         std::printf("  strategy ovr  : %s\n",
                     strategy_override_arg ? "applied" : "-");
         std::printf("  presets       : %s\n",
@@ -4069,9 +4073,29 @@ int main(int argc, char** argv) {
             ea_venue_b->set_recovery_venue(cfg.legb_venue_id);
             // The B terminal may trade a broker-native wire symbol while the
             // strategy uses the canonical one. AUDIT, SPEC and ORDER translate
-            // per venue and answers normalize back to canonical.
+            // per venue and answers normalize back to canonical. CLI --wire-b
+            // wins for the canonical symbol; otherwise this venue's symbol_map
+            // (P2.3: mirror venue A so A and B behave identically).
             if (!wire_b.empty())
                 ea_venue_b->set_audit_alias(canonical_symbol, wire_b);
+            {
+                std::string smap = lookup_str(
+                    cfg.raw, "provider." + std::to_string(cfg.legb_venue_id) +
+                                 ".symbol_map",
+                    "");
+                if (smap.empty()) smap = lookup_str(cfg.raw, "symbol_map", "");
+                for (const auto& kv : split_list(smap)) {
+                    const auto eq = kv.find('=');
+                    if (eq == std::string::npos || eq == 0 ||
+                        eq + 1 >= kv.size())
+                        continue;
+                    const std::string wire = kv.substr(0, eq);
+                    const std::string canon = kv.substr(eq + 1);
+                    if (canon == canonical_symbol && !wire_b.empty())
+                        continue; // explicit --wire-b wins
+                    ea_venue_b->set_audit_alias(canon, wire);
+                }
+            }
             std::printf("ea executor B: listening :%u (venue %u)\n",
                         static_cast<unsigned>(cfg.ea_port_b),
                         cfg.legb_venue_id);
