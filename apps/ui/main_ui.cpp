@@ -3492,7 +3492,7 @@ void draw_ws_latency() {
         // Aggregate (skip header row 0). Columns:
         // done_ns[0],send_utc[1],engine[2],symbol[3],id[4],rtt_ms[5],net_ms[6],
         // accept_ms[7],blank_ms[8],deal_ms[9],send_px[10],acc_px[11],
-        // deal_px[12],slip_net[13],slip_blank[14],slip_total[15]
+        // deal_px[12],slip_net[13],slip_blank[14],slip_total[15],otype[16]
         double sn = 0, sb = 0, st = 0, ss_n = 0, ss_b = 0, ss_t = 0;
         int n = 0, slow = 0;
         for (std::size_t i = 1; i < rows.size(); ++i) {
@@ -3519,6 +3519,29 @@ void draw_ws_latency() {
         avg_slip_blank = n ? ss_b / n : 0;
         avg_slip_total = (rows.size() > 1) ? ss_t / (rows.size() - 1) : 0;
         slow_blank = slow;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear / Reset log##lat_clear")) {
+        // Rotate the CSV to a timestamped .bak and clear the in-memory view.
+        // The engine appends with a fresh header on the next fill, so we do not
+        // truncate a file the engine still holds open.
+        std::error_code ec;
+        const std::string src = "state/exec_latency.csv";
+        if (std::filesystem::exists(src, ec)) {
+            const auto stamp = std::to_string(
+                static_cast<unsigned long long>(std::time(nullptr)));
+            const std::string bak = "state/exec_latency." + stamp + ".bak.csv";
+            std::filesystem::rename(src, bak, ec);
+            status = ec ? ("clear failed: " + ec.message())
+                        : ("log reset -> " + bak);
+        } else {
+            status = "nothing to clear";
+        }
+        rows.clear();
+        samples = 0;
+        avg_net = avg_blank = avg_total = 0;
+        avg_slip_net = avg_slip_blank = avg_slip_total = 0;
+        slow_blank = 0;
     }
     ImGui::SameLine();
     ImGui::TextDisabled("%s", status.c_str());
