@@ -2,6 +2,7 @@
 
 #include "hft/config.hpp"
 #include "hft/config_schema.hpp"
+#include "hft/config_export.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/fix_username.hpp"
 #include "hft/fix_session.hpp"
@@ -3122,6 +3123,52 @@ std::string cfix_sym_save() {
            cfix_sym_ini_path();
 }
 
+// Export an "effective" config: apply the current cFIX symbol rows (symbols /
+// cfix_symbol + <SYM>.* economics) onto the base config and write ONE valid
+// flat JSON to config/derived/. Never overwrites (fresh name if taken) and
+// never modifies the repo config. Validates before writing.
+std::string cfix_export_effective(const std::string& cfg_path) {
+    bool loaded = false;
+    const AppConfig cfg = load_app_config(cfg_path, &loaded);
+    if (!loaded) return "config not loaded: " + cfg_path;
+
+    std::map<std::string, std::string> ov;
+    std::string names, ids;
+    for (const auto& r : g_cfix_sym_rows) {
+        if (r.name.empty()) continue;
+        if (!names.empty()) { names += ','; ids += ','; }
+        names += r.name;
+        ids += r.security_id;
+        ov[r.name + ".point"] = r.point.empty() ? "0" : r.point;
+        if (!r.contract_size.empty())
+            ov[r.name + ".contract_size"] = r.contract_size;
+        if (!r.max_spread_points.empty() && r.max_spread_points != "0")
+            ov[r.name + ".max_spread_points"] = r.max_spread_points;
+    }
+    if (!names.empty()) ov["symbols"] = names;
+    if (!ids.empty()) ov["cfix_symbol"] = ids;
+
+    const std::string merged = hft::merge_config_json(cfg.raw, ov);
+    // Validate the merged document before writing.
+    for (const auto& v : hft::validate_cfg_scalars(merged))
+        return "invalid export: " + v.key + " " + v.message;
+
+    std::error_code ec;
+    std::filesystem::create_directories("config/derived", ec);
+    std::string stem = std::filesystem::path(cfg_path).stem().string();
+    std::filesystem::path out =
+        std::filesystem::path("config/derived") / (stem + "_effective.json");
+    int n = 1;
+    while (std::filesystem::exists(out, ec)) {
+        out = std::filesystem::path("config/derived") /
+              (stem + "_effective_" + std::to_string(n++) + ".json");
+    }
+    std::ofstream f(out, std::ios::trunc);
+    if (!f) return "cannot write " + out.string();
+    f << merged; // pure JSON (valid --config); source config unchanged
+    return "exported " + out.generic_string();
+}
+
 void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
     if (!ImGui::CollapsingHeader("cFIX symbols (runtime override)")) return;
     const std::string cfg = resolve_config(
@@ -3256,6 +3303,13 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
     }
     ImGui::SameLine();
     ImGui::Checkbox("Pass at START (--cfix-symbols)", &g_cfix_sym_override);
+    ImGui::SameLine();
+    // Poin export: write a portable effective config to config/derived/ (never
+    // overwrites, never edits the repo config). Validated before writing.
+    if (ImGui::Button("Export effective config…##cfs_export")) {
+        g_cfix_sym_status = cfix_export_effective(cfg);
+        notice(g_cfix_sym_status);
+    }
     ImGui::EndDisabled();
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();

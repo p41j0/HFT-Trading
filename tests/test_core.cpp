@@ -40,6 +40,7 @@
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/config_schema.hpp"
+#include "hft/config_export.hpp"
 #include "hft/fix_username.hpp"
 #include "hft/trading_schedule.hpp"
 #include "hft/connection_profiles.hpp"
@@ -4812,6 +4813,32 @@ int main() {
         CHECK(hft::parse_cfix_symbols(hft::render_cfix_symbols(rt), rows,
                                       &err));
         CHECK(rows.size() == 1 && rows[0].name == "GBPUSD");
+    }
+
+    // Poin "export effective config": merge overrides -> valid flat JSON.
+    {
+        using hft::merge_config_json;
+        const std::string base =
+            "{\n  \"mode\": \"cfix\",\n  \"lot\": 0.01,\n"
+            "  \"cfix_host\": \"demo\"\n}\n";
+        std::map<std::string, std::string> ov;
+        ov["lot"] = "0.05";              // numeric override replaces
+        ov["cfix_host"] = "live";        // string override, re-quoted
+        ov["XAUUSD.point"] = "0.01";     // new numeric key appended
+        const std::string out = merge_config_json(base, ov);
+        // Round-trip: parse back and verify values/keys.
+        const auto pairs = hft::cfg_flat_pairs(out);
+        std::map<std::string, std::string> got;
+        for (const auto& p : pairs) got[p.first] = p.second;
+        CHECK(got.count("mode") == 1 && got["mode"] == "\"cfix\""); // untouched
+        CHECK(got["lot"] == "0.05");
+        CHECK(got["cfix_host"] == "\"live\"");
+        CHECK(got["XAUUSD.point"] == "0.01");
+        // Every emitted value is a valid scalar: recompute untouched keys are
+        // still strings, numbers bare.
+        CHECK(hft::cfg_json_scalar("0.05") == "0.05");
+        CHECK(hft::cfg_json_scalar("live") == "\"live\"");
+        CHECK(hft::cfg_json_scalar("a\"b") == "\"a\\\"b\"");
     }
 
     // Poin 1 schema: classify + lint unknown keys.
