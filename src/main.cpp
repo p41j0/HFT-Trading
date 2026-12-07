@@ -6832,9 +6832,16 @@ int main(int argc, char** argv) {
                             ? static_cast<double>(deal_px - send_px) /
                                   static_cast<double>(eng->point_px)
                             : 0.0;
+                    // net (engine->accept) is only a distinct stage when the EA
+                    // reports a real accepted->deal window. MT4 (sync) has no
+                    // split: net is the whole rtt and blank is unknown, so we
+                    // do not fabricate a separate "net" figure that would be
+                    // mistaken for pure network latency.
+                    const bool have_blk = acc_ms > 0 && deal_ms > acc_ms;
                     const double net_ms =
-                        (rtt_ms >= 0 && deal_ms >= 0)
-                            ? rtt_ms - static_cast<double>(deal_ms)
+                        (rtt_ms >= 0)
+                            ? (have_blk ? rtt_ms - static_cast<double>(deal_ms)
+                                        : rtt_ms)
                             : -1.0;
                     const Nanos send_ns =
                         (rep->latency_ns > 0 && rep->done_ns > rep->latency_ns)
@@ -6895,7 +6902,7 @@ int main(int argc, char** argv) {
                     // MT4 (sync) reports 0/0: there is no split, so do NOT feed
                     // a 0 ms sample into the p95 ring (it would mask slow
                     // brokers). The MT4 latency of interest is rtt_ms.
-                    const bool have_blank = acc_ms > 0 && deal_ms > acc_ms;
+                    const bool have_blank = have_blk;
                     if (have_blank)
                         eng->blank_ring.push(
                             static_cast<std::int32_t>(blank_ms));
