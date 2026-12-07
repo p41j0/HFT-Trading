@@ -818,10 +818,11 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                 }
             } else if (type == "ml_alpha") {
                 // M0: ML alpha is backtestable. Load the same model the engine
-                // uses (<SYM>.ml_model, default models/eurusd_linear.json) so a
-                // trained artefact can be evaluated offline before live.
+                // uses (<SYM>.ml_model, default models/<SYM>_linear.json — never
+                // another symbol's model) so a trained artefact can be evaluated
+                // offline before live.
                 const std::string model_path = cfg_str(
-                    cfg, nm + ".ml_model", "models/eurusd_linear.json");
+                    cfg, nm + ".ml_model", "models/" + nm + "_linear.json");
                 OnnxStatus onnx{};
                 const MlModel model = load_model(model_path, &onnx);
                 if (!model.valid()) {

@@ -2183,6 +2183,39 @@ int main(int argc, char** argv) {
     for (const auto& nm : symbol_names) {
         const std::string pf = nm + ".";
 
+        // ml_alpha must name its model explicitly. A silent fallback to some
+        // other symbol's model (historically models/eurusd_linear.json) would
+        // run EURUSD weights on a symbol with a different point_px and score
+        // garbage without any error. Require <SYM>.ml_model; the only tolerated
+        // default is a per-symbol file models/<SYM>_linear.json, and it must
+        // exist. Fail closed (exit 2) before --check-config exits and before any
+        // engine runs.
+        {
+            const std::string engines_list =
+                lookup_str(cfg.raw, nm + ".engines", cfg.strategy);
+            bool wants_ml = false;
+            for (const auto& st : split_list(engines_list))
+                if (st == "ml_alpha") { wants_ml = true; break; }
+            if (wants_ml) {
+                const std::string model_key = pf + "ml_model";
+                const std::string own_default =
+                    "models/" + nm + "_linear.json";
+                const std::string model_path = lookup_str(
+                    cfg.raw, model_key, own_default);
+                std::error_code mec;
+                const bool exist = std::filesystem::exists(model_path, mec);
+                if (!exist) {
+                    std::printf(
+                        "FATAL config: %s uses ml_alpha but has no %s and the "
+                        "per-symbol default '%s' does not exist; set %s "
+                        "explicitly (no cross-symbol model fallback)\n",
+                        nm.c_str(), model_key.c_str(), model_path.c_str(),
+                        model_key.c_str());
+                    return 2;
+                }
+            }
+        }
+
         // M1 gap-convergence label params (per symbol; only meaningful for an
         // ml_alpha tab but validated whenever present, before --check-config
         // exits). horizon=0 disables M1; points=<1 would make every signal a
@@ -3250,7 +3283,7 @@ int main(int argc, char** argv) {
 
             if (stype == "ml_alpha") {
                 const std::string model_path = lookup_str(
-                    cfg.raw, pf + "ml_model", "models/eurusd_linear.json");
+                    cfg.raw, pf + "ml_model", "models/" + nm + "_linear.json");
                 OnnxStatus onnx{};
                 const MlModel model = load_model(model_path, &onnx);
                 if (onnx.fell_back)
@@ -3685,7 +3718,7 @@ int main(int argc, char** argv) {
                 cfg.raw, pf + "commission_points", cfg.commission_points);
             if (stype == "ml_alpha") {
                 ip.model_path = lookup_str(
-                    cfg.raw, pf + "ml_model", "models/eurusd_linear.json");
+                    cfg.raw, pf + "ml_model", "models/" + nm + "_linear.json");
                 ip.window = static_cast<std::size_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
             } else if (stype == "meanrev") {
