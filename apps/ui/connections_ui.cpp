@@ -8,6 +8,7 @@
 #include "hft/strategy_override_schema.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
+#include "hft/connections.hpp"
 #include "hft/connector_catalogue.hpp"
 #include "hft/types.hpp"
 
@@ -3216,6 +3217,27 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     if (ImGui::Button("+##ct_new", ImVec2(28.0f, 26.0f))) new_ctrade();
     ImGui::SameLine();
     ImGui::TextDisabled("new profile");
+    // P2.4 precedence badge: make the effective source visible. A named profile
+    // wins over the legacy single-profile store at START; the legacy store only
+    // applies when NO profile is chosen (or for hftfeed, which has no profile).
+    {
+        const bool legacy = hft::connections_store_exists();
+        if (g_ctrade_edit.is_new || p.name.empty()) {
+            text_colored(kWarn,
+                         "Source: unsaved profile (select + Save before START)");
+        } else {
+            text_colored(kPositive,
+                         "Source: THIS profile wins at START"
+                         " (over the legacy store)");
+        }
+        if (legacy)
+            text_colored(kMuted,
+                         "legacy connections.json present — used only when no "
+                         "profile is selected");
+        ImGui::TextDisabled(
+            "Engine-side: `hft_mvp --print-effective` lists the winning source "
+            "of every connection field.");
+    }
     ImGui::Spacing();
     input_text_field("Profile name", "##ct_name", p.name);
     input_text_field("Host name", "##ct_host", p.host);
