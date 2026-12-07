@@ -937,6 +937,7 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
       before_tickets[before_count++] = (long)OrderTicket();
      }
 
+   g_req_px = reqPrice; // L1: requested close price for the latency report
    if(!OrderClose((int)actual_ticket, lots, reqPrice, slip, clrWhite))
      {
       const int err = GetLastError();
