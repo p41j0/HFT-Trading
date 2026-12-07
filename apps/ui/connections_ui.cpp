@@ -3205,6 +3205,56 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
         notice(g_cfix_sym_status);
     }
     ImGui::SameLine();
+    // Poin 3d: one-click "set once" — build the override from the config rows
+    // plus discovery data (Security List ids by name, broker SPEC point by name)
+    // and enable pass-at-START + save. The repo JSON is never rewritten; the
+    // engine honours --cfix-symbols, so future STARTs need no manual import.
+    if (ImGui::Button("Build from discovery##cfs_build")) {
+        cfix_sym_load(cfg); // names+ids+economics from config
+        // Security List ids by name (fill blanks)
+        std::map<std::string, std::string> id_by_name, point_by_name;
+        std::ifstream sl("state/cfix_security_list.txt", std::ios::binary);         if (sl) {
+            std::string line;
+            while (std::getline(sl, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                const std::size_t b = line.find('|');
+                if (b != std::string::npos)
+                    id_by_name[line.substr(b + 1)] = line.substr(0, b);
+            }
+        }
+        std::ifstream sp("state/broker_spec.txt", std::ios::binary);         if (sp) {
+            std::string line;
+            while (std::getline(sp, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                const std::size_t b1 = line.find('|');
+                const std::size_t b2 =
+                    b1 == std::string::npos ? std::string::npos
+                                            : line.find('|', b1 + 1);
+                if (b1 != std::string::npos && b2 != std::string::npos)
+                    point_by_name[line.substr(0, b1)] =
+                        line.substr(b1 + 1, b2 - b1 - 1); // last row wins
+            }
+        }
+        int ids = 0, pts = 0;
+        for (auto& r : g_cfix_sym_rows) {
+            if (r.security_id.empty()) {
+                const auto it = id_by_name.find(r.name);
+                if (it != id_by_name.end()) { r.security_id = it->second; ++ids; }
+            }
+            const auto pt = point_by_name.find(r.name);
+            if (pt != point_by_name.end() && !pt->second.empty()) {
+                r.point = pt->second; ++pts;
+            }
+        }
+        g_cfix_sym_override = true;
+        g_cfix_sym_status = cfix_sym_save();
+        g_cfix_sym_status += " | discovery id=" + std::to_string(ids) +
+                             " point=" + std::to_string(pts);
+        notice(g_cfix_sym_status);
+    }
+    ImGui::SameLine();
     ImGui::Checkbox("Pass at START (--cfix-symbols)", &g_cfix_sym_override);
     ImGui::EndDisabled();
 
