@@ -5835,6 +5835,24 @@ int main(int argc, char** argv) {
                     ui_audit(hft::UiAudit_System, e->name,
                              "S12 broker fill mode unsupported - entries blocked");
                 }
+                // Poin 3b: persist the broker SPEC per symbol so the UI cFIX
+                // symbol editor can auto-fill point (and show digits/lot rules)
+                // from the real broker instead of the operator guessing.
+                // Append "symbol|point|digits|min|max|step"; the UI keeps the
+                // last row per symbol. Best-effort.
+                {
+                    std::error_code sp_ec;
+                    std::filesystem::create_directories("state", sp_ec);
+                    std::ofstream sp_out("state/broker_spec.txt",
+                                         std::ios::app);
+                    if (sp_out)
+                        sp_out << e->symbol << '|'
+                               << px_to_string(broker_spec.point) << '|'
+                               << broker_spec.digits << '|'
+                               << lots_to_string(broker_spec.min_lots) << '|'
+                               << lots_to_string(broker_spec.max_lots) << '|'
+                               << lots_to_string(broker_spec.lot_step) << '\n';
+                }
                 const Px cfg_point = static_cast<Px>(std::llround(
                     cfg.point * static_cast<double>(PX_SCALE)));
                 if (cfg_point != broker_spec.point) {

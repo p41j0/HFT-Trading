@@ -24,6 +24,7 @@
 #include <atomic>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <cfloat>
@@ -3163,6 +3164,42 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
             g_cfix_sym_status =
                 "imported " + std::to_string(added) +
                 " symbol(s) from Security List; set point/contract then Save";
+        }
+        notice(g_cfix_sym_status);
+    }
+    ImGui::SameLine();
+    // Poin 3b: fill each row's point from the broker SPEC the engine persisted
+    // (state/broker_spec.txt "symbol|point|digits|min|max|step"). Matches by
+    // row name; leaves contract_size for the operator.
+    if (ImGui::Button("Fill point from SPEC##cfs_spec")) {
+        std::ifstream in("state/broker_spec.txt", std::ios::binary);
+        if (!in) {
+            g_cfix_sym_status = "no state/broker_spec.txt — run a START with the "
+                                "EA attached first";
+        } else {
+            std::map<std::string, std::string> point_by_sym;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                const std::size_t b1 = line.find('|');
+                if (b1 == std::string::npos) continue;
+                const std::size_t b2 = line.find('|', b1 + 1);
+                if (b2 == std::string::npos) continue;
+                point_by_sym[line.substr(0, b1)] =
+                    line.substr(b1 + 1, b2 - b1 - 1); // last row wins
+            }
+            int filled = 0;
+            for (auto& r : g_cfix_sym_rows) {
+                const auto it = point_by_sym.find(r.name);
+                if (it != point_by_sym.end() && !it->second.empty()) {
+                    r.point = it->second;
+                    ++filled;
+                }
+            }
+            g_cfix_sym_status =
+                "filled point from broker SPEC for " + std::to_string(filled) +
+                " row(s)";
         }
         notice(g_cfix_sym_status);
     }
