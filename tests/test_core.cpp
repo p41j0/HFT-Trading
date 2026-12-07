@@ -38,6 +38,7 @@
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
 #include "hft/exec_latency.hpp"
+#include "hft/cfix_symbols.hpp"
 #include "hft/trading_schedule.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/ui_bridge.hpp"
@@ -4765,6 +4766,29 @@ int main() {
         CHECK(!symbol_variant_of("", "EURUSD"));            // empty base
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.123456789"));  // >8 tail
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.ec-n")); // '-' inside tail
+    }
+
+    // cFIX symbols override parser (UI editor -> engine --cfix-symbols).
+    {
+        std::vector<hft::CfixSymbolRow> rows;
+        std::string err;
+        CHECK(hft::parse_cfix_symbols(
+            "# comment\nXAUUSD|41|0.01|100|150\nEURUSD|1|0.00001|100000\n",
+            rows, &err));
+        CHECK(rows.size() == 2);
+        CHECK(rows[0].name == "XAUUSD" && rows[0].security_id == "41");
+        CHECK(rows[0].point == 0.01 && rows[0].contract_size == 100);
+        CHECK(rows[0].max_spread_points == 150);
+        CHECK(rows[1].max_spread_points == 0); // absent -> inherit
+        CHECK(!hft::parse_cfix_symbols("BAD|9|0|1|1\n", rows, &err));
+        CHECK(!hft::parse_cfix_symbols("AAA|xx|0.01|1|\n", rows, &err));
+        CHECK(!hft::parse_cfix_symbols("AAA|1|0.01\n", rows, &err));
+        CHECK(!hft::parse_cfix_symbols("# only\n\n", rows, &err));
+        std::vector<hft::CfixSymbolRow> rt;
+        rt.push_back(hft::CfixSymbolRow{"GBPUSD", "5", 0.00001, 100000, 120});
+        CHECK(hft::parse_cfix_symbols(hft::render_cfix_symbols(rt), rows,
+                                      &err));
+        CHECK(rows.size() == 1 && rows[0].name == "GBPUSD");
     }
 
     // L3: blank-spot ring p95 + "broker slow" verdict.

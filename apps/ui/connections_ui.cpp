@@ -1,6 +1,7 @@
 #include "connections_ui.hpp"
 
 #include "hft/config.hpp"
+#include "hft/cfix_symbols.hpp"
 #include "hft/strategy_override_schema.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
@@ -91,6 +92,21 @@ int                         g_mt4_probe_state = 0;
 std::string                 g_mt4_probe_text;
 int                         g_ct_probe_state = 0;
 std::string                 g_ct_probe_text;
+
+// cFIX symbols editor (runtime override -> state/cfix_symbols.ini -> engine
+// --cfix-symbols). Loaded from the selected strategy config on demand; never
+// edits the repo config.
+struct CfixSymRow {
+    std::string name;
+    std::string security_id;
+    std::string point;
+    std::string contract_size;
+    std::string max_spread_points;
+};
+std::vector<CfixSymRow> g_cfix_sym_rows;
+std::string             g_cfix_sym_src;      // config the rows came from
+std::string             g_cfix_sym_status;
+bool                    g_cfix_sym_override = false; // pass at START
 
 // S1 connections catalogue. Routing metadata only: no login, password or
 // secret ever enters these fields or the catalogue file on disk.
@@ -2869,6 +2885,150 @@ void draw_mt4_editor(ConnectionsPrefs& prefs, bool observer) {
     }
 }
 
+std::string cfix_sym_ini_path() {
+    return (std::filesystem::path(state_dir()) / "cfix_symbols.ini").string();
+}
+
+// Load the symbol set from the selected config into the editor rows. Keeps the
+// index-aligned symbols[i] <-> cfix_symbol[i] pairing; per-symbol economics are
+// read from "<SYM>.point/contract_size/max_spread_points".
+void cfix_sym_load(const std::string& cfg_path) {
+    g_cfix_sym_rows.clear();
+    g_cfix_sym_status.clear();
+    bool loaded = false;
+    const AppConfig cfg = load_app_config(cfg_path, &loaded);
+    if (!loaded) {
+        g_cfix_sym_status = "config not loaded: " + cfg_path;
+        return;
+    }
+    const std::vector<std::string> names = split_list(cfg.symbols);
+    const std::vector<std::string> ids = split_list(cfg.cfix_symbol);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        CfixSymRow r;
+        r.name = names[i];
+        r.security_id = i < ids.size() ? ids[i] : std::string();
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.10g",
+                      lookup_num(cfg.raw, names[i] + ".point", cfg.point));
+        r.point = buf;
+        std::snprintf(buf, sizeof(buf), "%.10g",
+                      lookup_num(cfg.raw, names[i] + ".contract_size",
+                                 100000.0));
+        r.contract_size = buf;
+        const double ms = lookup_num(cfg.raw, names[i] + ".max_spread_points",
+                                     0.0);
+        std::snprintf(buf, sizeof(buf), "%.10g", ms);
+        r.max_spread_points = buf;
+        g_cfix_sym_rows.push_back(std::move(r));
+    }
+    g_cfix_sym_src = cfg_path;
+    g_cfix_sym_status =
+        "loaded " + std::to_string(names.size()) + " symbol(s) from config";
+    if (names.size() != ids.size())
+        g_cfix_sym_status += " — WARNING symbols/cfix_symbol count differ";
+}
+
+// Write the editor rows to state/cfix_symbols.ini (rendered by the shared
+// parser's renderer so UI and engine agree on the format).
+std::string cfix_sym_save() {
+    std::vector<hft::CfixSymbolRow> rows;
+    for (const auto& r : g_cfix_sym_rows) {
+        if (r.name.empty() && r.security_id.empty()) continue;
+        hft::CfixSymbolRow o;
+        o.name = r.name;
+        o.security_id = r.security_id;
+        char* end = nullptr;
+        o.point = std::strtod(r.point.c_str(), &end);
+        o.contract_size = std::strtod(r.contract_size.c_str(), nullptr);
+        o.max_spread_points = std::strtod(r.max_spread_points.c_str(), nullptr);
+        rows.push_back(std::move(o));
+    }
+    std::string err;
+    // Validate by re-parsing the rendered text (one source of truth).
+    const std::string text = hft::render_cfix_symbols(rows);
+    std::vector<hft::CfixSymbolRow> check;
+    if (!hft::parse_cfix_symbols(text, check, &err))
+        return "invalid: " + err;
+    std::ofstream out(cfix_sym_ini_path(), std::ios::trunc);
+    if (!out) return "cannot write " + cfix_sym_ini_path();
+    out << text;
+    return "saved " + std::to_string(check.size()) + " symbol(s) to " +
+           cfix_sym_ini_path();
+}
+
+void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
+    if (!ImGui::CollapsingHeader("cFIX symbols (runtime override)")) return;
+    const std::string cfg = resolve_config(
+        prefs.strategy == 0 ? prefs.engine_cfg_one : prefs.engine_cfg_two);
+    ImGui::TextDisabled(
+        "Edits symbols/SecurityIDs + economics for the NEXT START only; the "
+        "repo config is never modified (writes state/cfix_symbols.ini).");
+    ImGui::BeginDisabled(observer);
+    if (ImGui::Button("Load from config##cfs_load")) cfix_sym_load(cfg);
+    ImGui::SameLine();
+    if (ImGui::Button("Add row##cfs_add"))
+        g_cfix_sym_rows.push_back(CfixSymRow{});
+    ImGui::SameLine();
+    ImGui::Checkbox("Pass at START (--cfix-symbols)", &g_cfix_sym_override);
+    ImGui::EndDisabled();
+
+    if (ImGui::BeginTable("##cfs_tbl", 6,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingFixedFit)) {
+        for (const char* c : {"symbol", "security id", "point", "contract",
+                              "max spread", ""})
+            ImGui::TableSetupColumn(c);
+        ImGui::TableHeadersRow();
+        int remove_at = -1;
+        for (int i = 0; i < static_cast<int>(g_cfix_sym_rows.size()); ++i) {
+            CfixSymRow& r = g_cfix_sym_rows[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(i);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::SetNextItemWidth(90);
+            char nb[24];
+            std::snprintf(nb, sizeof(nb), "%s", r.name.c_str());
+            if (ImGui::InputText("##n", nb, sizeof(nb)))
+                r.name = nb;
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(70);
+            char ib[16];
+            std::snprintf(ib, sizeof(ib), "%s", r.security_id.c_str());
+            if (ImGui::InputText("##i", ib, sizeof(ib))) r.security_id = ib;
+            ImGui::TableSetColumnIndex(2);
+            ImGui::SetNextItemWidth(80);
+            char pb[24];
+            std::snprintf(pb, sizeof(pb), "%s", r.point.c_str());
+            if (ImGui::InputText("##p", pb, sizeof(pb))) r.point = pb;
+            ImGui::TableSetColumnIndex(3);
+            ImGui::SetNextItemWidth(90);
+            char cb[24];
+            std::snprintf(cb, sizeof(cb), "%s", r.contract_size.c_str());
+            if (ImGui::InputText("##c", cb, sizeof(cb))) r.contract_size = cb;
+            ImGui::TableSetColumnIndex(4);
+            ImGui::SetNextItemWidth(80);
+            char mb[24];
+            std::snprintf(mb, sizeof(mb), "%s", r.max_spread_points.c_str());
+            if (ImGui::InputText("##m", mb, sizeof(mb)))
+                r.max_spread_points = mb;
+            ImGui::TableSetColumnIndex(5);
+            if (ImGui::SmallButton("x##rm")) remove_at = i;
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (remove_at >= 0)
+            g_cfix_sym_rows.erase(g_cfix_sym_rows.begin() + remove_at);
+    }
+    ImGui::BeginDisabled(observer);
+    if (ImGui::Button("Save symbols##cfs_save")) {
+        g_cfix_sym_status = cfix_sym_save();
+        notice(g_cfix_sym_status);
+    }
+    ImGui::EndDisabled();
+    if (!g_cfix_sym_status.empty())
+        text_colored(kMuted, g_cfix_sym_status);
+}
+
 void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     CTradeProfile& p = g_ctrade_edit.p;
     ImGui::BeginDisabled(observer);
@@ -2962,6 +3122,8 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+    ImGui::Spacing();
+    draw_ctrade_symbols_editor(prefs, observer);
 }
 
 // Cached symbol metadata for the selected engine config. load_app_config is
@@ -3184,6 +3346,14 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
         command += " --wire-b=" + quote_arg(wire_b);
     if (!override_path.empty())
         command += " --strategy-override=" + quote_arg(override_path);
+    // cFIX symbols override (UI editor -> state/cfix_symbols.ini). Only for a
+    // OneLeg cFIX START and only when the operator enabled + saved it.
+    if (prefs.strategy == 0 && g_cfix_sym_override) {
+        std::error_code fs_ec;
+        const std::string ini = cfix_sym_ini_path();
+        if (std::filesystem::exists(ini, fs_ec))
+            command += " --cfix-symbols=" + quote_arg(ini);
+    }
 
     const std::string log_path = state_dir() + "\\engine_ui_last.log";
     SECURITY_ATTRIBUTES sa{};

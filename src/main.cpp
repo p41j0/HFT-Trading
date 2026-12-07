@@ -39,6 +39,7 @@
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
 #include "hft/exec_latency.hpp"
+#include "hft/cfix_symbols.hpp"
 #include "hft/execution_policy.hpp"
 #include "hft/position.hpp"
 #include "hft/protect.hpp"
@@ -1003,6 +1004,70 @@ int main(int argc, char** argv) {
     bool risk_loaded = false;
     AppConfig         cfg    = load_app_config(cfg_path, &cfg_loaded);
     const RiskLimits  limits = load_risk_limits(risk_path, &risk_loaded);
+
+    // cFIX symbol-set override (UI editor): when --cfix-symbols=<path> is given
+    // and the config is a cFIX quote mode, replace symbols/cfix_symbol (1:1
+    // SecurityIDs) and the per-symbol economics from the override file. Runtime
+    // only: the repo config is never modified. The overlay is prepended to
+    // cfg.raw so <SYM>.point/contract_size/... resolve from it.
+    if (const auto cfix_sym_arg = option_value("--cfix-symbols")) {
+        const bool cfix_mode =
+            cfg.mode == "cfix" || cfg.mode == "cfix-demo" ||
+            cfg.order_venue == "cfixapi";
+        if (!cfix_mode) {
+            std::printf("FATAL config: --cfix-symbols requires a cfix mode "
+                        "(got mode=%s order_venue=%s)\n",
+                        cfg.mode.c_str(), cfg.order_venue.c_str());
+            return 2;
+        }
+        std::ifstream sym_in(*cfix_sym_arg, std::ios::binary);
+        if (!sym_in) {
+            std::printf("FATAL config: --cfix-symbols cannot read %s\n",
+                        cfix_sym_arg->c_str());
+            return 2;
+        }
+        std::string sym_text((std::istreambuf_iterator<char>(sym_in)),
+                             std::istreambuf_iterator<char>());
+        std::vector<hft::CfixSymbolRow> sym_rows;
+        std::string sym_error;
+        if (!hft::parse_cfix_symbols(sym_text, sym_rows, &sym_error)) {
+            std::printf("FATAL config: --cfix-symbols: %s\n",
+                        sym_error.c_str());
+            return 2;
+        }
+        std::string names;
+        std::string ids;
+        std::string overlay = "{\n";
+        bool first = true;
+        for (const auto& r : sym_rows) {
+            if (!names.empty()) names += ',';
+            names += r.name;
+            if (!ids.empty()) ids += ',';
+            ids += r.security_id;
+            if (!first) overlay += ",\n";
+            first = false;
+            char buf[320];
+            std::snprintf(
+                buf, sizeof(buf),
+                "  \"%s.point\": %.10g,\n  \"%s.contract_size\": %.10g%s",
+                r.name.c_str(), r.point, r.name.c_str(), r.contract_size,
+                r.max_spread_points > 0.0 ? "" : "");
+            overlay += buf;
+            if (r.max_spread_points > 0.0) {
+                std::snprintf(buf, sizeof(buf),
+                              ",\n  \"%s.max_spread_points\": %.10g",
+                              r.name.c_str(), r.max_spread_points);
+                overlay += buf;
+            }
+        }
+        overlay += "\n}\n";
+        cfg.symbols = names;
+        cfg.cfix_symbol = ids;
+        cfg.raw = overlay + cfg.raw;
+        if (!check_config)
+            std::printf("cfix symbols override: %zu symbol(s) from %s\n",
+                        sym_rows.size(), cfix_sym_arg->c_str());
+    }
 
     // S20: an enabled but malformed schedule must never run with an
     // accidental "always open" behaviour.
