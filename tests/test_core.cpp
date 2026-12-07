@@ -2439,6 +2439,12 @@ int main() {
         CHECK(rep.ea_acc_dt_ms == 12);
         CHECK(rep.ea_deal_dt_ms == 57);
         CHECK(rep.ea_acc_px == 108450000); // 1.08450 -> Px
+        // accepted->deal (blank) = deal - acc = 45 ms for this MT4 frame.
+        CHECK(rep.ea_deal_dt_ms - rep.ea_acc_dt_ms == 45);
+        // Sync frame (acc == deal, e.g. an old MT4): blank would be 0.
+        CHECK(parse_ea_report(
+            "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|150|150|1.08450", rep));
+        CHECK(rep.ea_deal_dt_ms - rep.ea_acc_dt_ms == 0);
         // Minimal 9-field frame: no acc_px -> 0.
         CHECK(parse_ea_report(
             "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|12|57", rep));
