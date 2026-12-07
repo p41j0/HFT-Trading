@@ -4862,6 +4862,31 @@ int main() {
         CHECK(ring.broker_slow());  // > 300 and warm
     }
 
+    // Poin 1 step 1c: schema scalar validation (range/enum).
+    {
+        using hft::validate_cfg_scalars;
+        // valid values -> no violations
+        CHECK(validate_cfg_scalars(
+                  "{\"ntrades\":5,\"tp_sl_anchor\":\"signal\",\"lot\":0.05,"
+                  "\"stale_limit_sec\":1000000}")
+                  .empty());
+        // out-of-range integer, bad enum, non-numeric -> flagged
+        auto v = validate_cfg_scalars(
+            "{\"ntrades\":99,\"tp_sl_anchor\":\"bogus\",\"lot\":\"abc\"}");
+        CHECK(v.size() == 3);
+        bool nt = false, anchor = false, lot = false;
+        for (const auto& x : v) {
+            if (x.key == "ntrades") nt = true;
+            if (x.key == "tp_sl_anchor") anchor = true;
+            if (x.key == "lot") lot = true;
+        }
+        CHECK(nt);
+        CHECK(anchor);
+        CHECK(lot);
+        // absent keys are not flagged (defaults apply)
+        CHECK(validate_cfg_scalars("{\"mode\":\"cfix\"}").empty());
+    }
+
     if (failures == 0) {
         std::printf("ALL TESTS PASSED\n");
         return 0;

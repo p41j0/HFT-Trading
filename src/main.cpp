@@ -16,6 +16,7 @@
 #endif
 
 #include "hft/config.hpp"
+#include "hft/config_schema.hpp"
 #include "hft/strategy_override_schema.hpp"
 #include "hft/economics.hpp"
 #include "hft/provider_registry.hpp"
@@ -2485,9 +2486,14 @@ int main(int argc, char** argv) {
                     cfg.cfix_password.empty() ? "no password" : "password present");
         std::printf("  symbols    : %s | point=%.5f lot=%.2f\n",
                     cfg.symbols.c_str(), cfg.point, cfg.lot);
-        // Poin 1 schema lint: surface keys that are neither known top-level, a
-        // known "<SYM>.<suffix>", nor a structured prefix (typo / drift). Warn
-        // only; never rejects a config.
+        // Poin 1 step 1c: schema-driven scalar validation (range/enum) from the
+        // central table. Same bounds the ad-hoc checks enforce; a violation is
+        // fatal (exit 2) so the contract is unchanged.
+        for (const auto& v : hft::validate_cfg_scalars(cfg.raw)) {
+            std::printf("  FATAL config: %s %s\n", v.key.c_str(),
+                        v.message.c_str());
+            return 2;
+        }
         {
             const auto unknown =
                 hft::lint_unknown_config_keys(cfg.raw, symbol_names);

@@ -14,6 +14,9 @@
 // as unknown. This does not change how values are read (behaviour-preserving);
 // it only makes drift/typos visible.
 
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -121,8 +124,67 @@ inline constexpr std::string_view kStructuredPrefixes[] = {
     "provider.", "schedule_profile.", "news_blackout.", "holiday.",
 };
 
-// The canonical symbols list from `symbols` (CSV), used to recognise
-// "<SYM>.<suffix>" keys. Only these base names count as per-symbol prefixes.
+// --- typed scalar specs (Poin 1, step 1c) -----------------------------------
+// Central bounds/enums for the scalar top-level fields whose ad-hoc range checks
+// are scattered through main.cpp. Values with no entry here are only
+// type-parsed, not range-checked, by this pass (the existing per-field logic
+// still applies). The schema is the single place new scalars should declare
+// their range/enum so engine and UI agree.
+enum class CfgFieldType { Number, Integer, Enum };
+
+struct CfgScalarSpec {
+    const char*       name;
+    CfgFieldType      type;
+    double            min_value;   // Number/Integer
+    double            max_value;   // Number/Integer
+    const char* const* enum_values; // Enum
+    std::size_t       enum_count;  // Enum
+};
+
+inline constexpr const char* kTpSlAnchorVals[] = {"entry", "signal"};
+inline constexpr const char* kEntryOrderTypeVals[] = {
+    "market", "limit", "stop", "postonly"};
+inline constexpr const char* kExitModeVals[] = {"combined_gap", "at_mean",
+                                                "tpsl"};
+
+inline constexpr CfgScalarSpec kScalarSpecs[] = {
+    {"emergency_reconciler_sec", CfgFieldType::Number, 0.0, 3600.0, nullptr, 0},
+    {"emergency_resume_sec", CfgFieldType::Number, 0.0, 3600.0, nullptr, 0},
+    {"smart_close_slippage_pct", CfgFieldType::Number, 1.0, 100.0, nullptr, 0},
+    {"broker_tp_pad_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"broker_sl_pad_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"breakeven_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"trailing_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"trailing_step_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"protect_throttle_ms", CfgFieldType::Integer, 50.0, 5000.0, nullptr, 0},
+    {"volume_risk_pct", CfgFieldType::Number, 0.0, 100.0, nullptr, 0},
+    {"volume_equity_divider", CfgFieldType::Number, 0.0, 1e12, nullptr, 0},
+    {"ntrades", CfgFieldType::Integer, 1.0, 20.0, nullptr, 0},
+    {"max_instances", CfgFieldType::Integer, 1.0, 32.0, nullptr, 0},
+    {"close_gap_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"close_gap_start_delay_ms", CfgFieldType::Integer, 0.0, 600000.0, nullptr,
+     0},
+    {"tp_sl_anchor", CfgFieldType::Enum, 0, 0, kTpSlAnchorVals, 2},
+    {"entry_order_type", CfgFieldType::Enum, 0, 0, kEntryOrderTypeVals, 4},
+    {"exit_mode", CfgFieldType::Enum, 0, 0, kExitModeVals, 3},
+    {"tp_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"sl_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"min_gap_points", CfgFieldType::Number, 0.0, 1e18, nullptr, 0},
+    {"max_spread_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
+    {"lot", CfgFieldType::Number, 0.0, 10.0, nullptr, 0},
+    {"report_rate_limit_per_sec", CfgFieldType::Integer, 0.0, 1e6, nullptr, 0},
+    {"min_order_spacing_sec", CfgFieldType::Integer, 0.0, 86400.0, nullptr, 0},
+    {"startup_cooldown_sec", CfgFieldType::Integer, 0.0, 86400.0, nullptr, 0},
+    {"stale_limit_sec", CfgFieldType::Number, 0.0, 1e18, nullptr, 0},
+    {"max_runtime_sec", CfgFieldType::Integer, 0.0, 1e9, nullptr, 0},
+};
+
+// A single validation finding.
+struct CfgViolation {
+    std::string key;
+    std::string message;
+};
+
 inline std::vector<std::string> cfg_symbol_names(std::string_view symbols_csv) {
     std::vector<std::string> out;
     std::size_t s = 0;
@@ -162,6 +224,72 @@ inline CfgKeyKind classify_cfg_key(std::string_view key,
             if (suffix == s) return CfgKeyKind::PerSymbol;
     }
     return CfgKeyKind::Unknown;
+}
+
+// Validate the scalar top-level fields that have a spec: parse the raw JSON
+// value and check its range/enum. Returns one violation per offending key (only
+// keys actually present in the raw text). This centralises the bounds that were
+// previously scattered ad-hoc; it complements (does not replace) cross-field
+// and per-symbol checks.
+inline std::vector<CfgViolation> validate_cfg_scalars(std::string_view raw) {
+    std::vector<CfgViolation> out;
+    const auto find_value = [&](std::string_view key) -> std::string_view {
+        const std::string pat = "\"" + std::string(key) + "\"";
+        const std::size_t k = raw.find(pat);
+        if (k == std::string_view::npos) return {};
+        std::size_t v = k + pat.size();
+        while (v < raw.size() &&
+               (raw[v] == ' ' || raw[v] == '\t' || raw[v] == '\n' ||
+                raw[v] == '\r'))
+            ++v;
+        if (v >= raw.size() || raw[v] != ':') return {};
+        ++v;
+        while (v < raw.size() &&
+               (raw[v] == ' ' || raw[v] == '\t' || raw[v] == '\n' ||
+                raw[v] == '\r'))
+            ++v;
+        if (v >= raw.size()) return {};
+        if (raw[v] == '"') { // string
+            const std::size_t e = raw.find('"', v + 1);
+            if (e == std::string_view::npos) return {};
+            return raw.substr(v + 1, e - v - 1);
+        }
+        std::size_t e = v;
+        while (e < raw.size() && raw[e] != ',' && raw[e] != '}' &&
+               raw[e] != '\n' && raw[e] != '\r')
+            ++e;
+        std::string_view tok = raw.substr(v, e - v);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t'))
+            tok.remove_suffix(1);
+        return tok;
+    };
+    for (const auto& spec : kScalarSpecs) {
+        const std::string_view val = find_value(spec.name);
+        if (val.empty()) continue; // key absent -> defaults apply
+        if (spec.type == CfgFieldType::Enum) {
+            bool ok = false;
+            for (std::size_t i = 0; i < spec.enum_count; ++i)
+                if (val == spec.enum_values[i]) { ok = true; break; }
+            if (!ok)
+                out.push_back({spec.name, "not an allowed value"});
+            continue;
+        }
+        // numeric
+        std::string tmp(val);
+        char* end = nullptr;
+        const double d = std::strtod(tmp.c_str(), &end);
+        if (end == tmp.c_str() || *end != '\0' || !std::isfinite(d)) {
+            out.push_back({spec.name, "not a finite number"});
+            continue;
+        }
+        if (spec.type == CfgFieldType::Integer && d != std::floor(d)) {
+            out.push_back({spec.name, "must be an integer"});
+            continue;
+        }
+        if (d < spec.min_value || d > spec.max_value)
+            out.push_back({spec.name, "out of range"});
+    }
+    return out;
 }
 
 } // namespace hft
