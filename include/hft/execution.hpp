@@ -113,6 +113,11 @@ struct ExecutionReport {
     // (older EA, sync MT4, or reject). No engine<->terminal clock sync needed.
     std::int32_t  ea_acc_dt_ms    = -1;
     std::int32_t  ea_deal_dt_ms   = -1;
+    // L1b: price the EA requested when the order was accepted (0 = absent).
+    //   slip_net   = ea_acc_px   - engine send price
+    //   slip_blank = avg_price   - ea_acc_px   (deal vs accepted)
+    //   slip_total = avg_price   - engine send price
+    Px            ea_acc_px       = 0;
 };
 
 // S8 broker bracket outcome reported by the EA. protect_position() only proves

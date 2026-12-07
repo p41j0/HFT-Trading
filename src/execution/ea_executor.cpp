@@ -168,8 +168,10 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     // L1 blank-spot deltas (optional trailing fields; absent on older EA).
     std::string acc_dt_f;
     std::string deal_dt_f;
+    std::string acc_px_f;
     if (pos != std::string::npos) acc_dt_f = next_field(pos);
     if (pos != std::string::npos) deal_dt_f = next_field(pos);
+    if (pos != std::string::npos) acc_px_f = next_field(pos);
     if (id_f.empty() ||
         std::any_of(id_f.begin(), id_f.end(),
                     [](unsigned char c) { return c < '0' || c > '9'; }))
@@ -202,6 +204,7 @@ bool parse_ea_report(const std::string& line, ExecutionReport& out) {
     };
     if (!acc_dt_f.empty())  rep.ea_acc_dt_ms  = parse_ms(acc_dt_f);
     if (!deal_dt_f.empty()) rep.ea_deal_dt_ms = parse_ms(deal_dt_f);
+    if (!acc_px_f.empty())  rep.ea_acc_px     = parse_px(acc_px_f);
 
     out = rep;
     return true;

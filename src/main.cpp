@@ -6812,16 +6812,34 @@ int main(int argc, char** argv) {
                     const long deal_ms = rep->ea_deal_dt_ms;
                     const long blank_ms =
                         (acc_ms >= 0 && deal_ms >= 0) ? (deal_ms - acc_ms) : -1;
-                    // L3: engine->MetaTrader send price (the reference the
-                    // engine requested) and the wall-clock send time derived
-                    // from the local RTT (send = done - latency).
+                    // L3b: three-stage slip. send_px = engine->MT price,
+                    // acc_px = EA requested/accepted price, deal_px = fill.
                     const Px send_px = report_ref_px;
+                    const Px acc_px = rep->ea_acc_px;
+                    const Px deal_px = rep->avg_price;
+                    const double slip_net_pts =
+                        (acc_px > 0 && send_px > 0 && eng->point_px > 0)
+                            ? static_cast<double>(acc_px - send_px) /
+                                  static_cast<double>(eng->point_px)
+                            : 0.0;
+                    const double slip_blank_pts =
+                        (deal_px > 0 && acc_px > 0 && eng->point_px > 0)
+                            ? static_cast<double>(deal_px - acc_px) /
+                                  static_cast<double>(eng->point_px)
+                            : 0.0;
+                    const double slip_total_pts =
+                        (deal_px > 0 && send_px > 0 && eng->point_px > 0)
+                            ? static_cast<double>(deal_px - send_px) /
+                                  static_cast<double>(eng->point_px)
+                            : 0.0;
+                    const double net_ms =
+                        (rtt_ms >= 0 && deal_ms >= 0)
+                            ? rtt_ms - static_cast<double>(deal_ms)
+                            : -1.0;
                     const Nanos send_ns =
                         (rep->latency_ns > 0 && rep->done_ns > rep->latency_ns)
                             ? rep->done_ns - rep->latency_ns
                             : 0;
-                    // Engine send time (UTC HH:MM:SS.mmm) — the authoritative
-                    // "when the engine handed the price to MetaTrader".
                     char send_utc[24] = "-";
                     if (send_ns > 0) {
                         const std::tm tmv = hft::schedule_gmtime(
@@ -6833,14 +6851,18 @@ int main(int argc, char** argv) {
                                           (send_ns % 1000000000LL) / 1000000LL));
                     }
                     std::printf(
-                        "BLANK [%s] id=%llu send=%s rtt=%.1fms ea_accept=%ldms "
-                        "accept_deal=%ldms ea_deal=%ldms send_px=%s fill_px=%s\n",
+                        "BLANK [%s] id=%llu send=%s rtt=%.1fms net=%.1fms "
+                        "blank=%ldms send_px=%s acc_px=%s deal_px=%s "
+                        "slip_net=%.1f slip_blank=%.1f slip_total=%.1f pt\n",
                         eng->name.c_str(),
                         static_cast<unsigned long long>(rep->client_order_id),
-                        send_utc, rtt_ms, acc_ms, blank_ms, deal_ms,
+                        send_utc, rtt_ms, net_ms, blank_ms,
                         px_to_string(send_px).c_str(),
-                        px_to_string(rep->avg_price).c_str());
-                    // CSV (header once), append-only; written off the send path.
+                        px_to_string(acc_px).c_str(),
+                        px_to_string(deal_px).c_str(), slip_net_pts,
+                        slip_blank_pts, slip_total_pts);
+                    // CSV (header once) — one row per fill; the Latency subtab
+                    // reads this file. Written off the send path.
                     {
                         const std::filesystem::path csv =
                             "state/exec_latency.csv";
@@ -6851,16 +6873,21 @@ int main(int argc, char** argv) {
                         std::ofstream f(csv, std::ios::app);
                         if (f) {
                             if (fresh)
-                                f << "done_ns,send_utc,engine,symbol,id,rtt_ms,"
-                                     "ea_accept_ms,accept_deal_ms,ea_deal_ms,"
-                                     "send_px,fill_px\n";
+                                f << "done_ns,send_utc,engine,symbol,id,"
+                                     "rtt_ms,net_ms,accept_ms,blank_ms,deal_ms,"
+                                     "send_px,acc_px,deal_px,"
+                                     "slip_net_pt,slip_blank_pt,slip_total_pt\n";
                             f << static_cast<unsigned long long>(rep->done_ns)
                               << ',' << send_utc << ',' << eng->name << ','
-                              << eng->symbol << ',' << rep->client_order_id << ','
-                              << std::fixed << std::setprecision(1) << rtt_ms
-                              << ',' << acc_ms << ',' << blank_ms << ','
-                              << deal_ms << ',' << px_to_string(send_px) << ','
-                              << px_to_string(rep->avg_price) << '\n';
+                              << eng->symbol << ',' << rep->client_order_id
+                              << ',' << std::fixed << std::setprecision(1)
+                              << rtt_ms << ',' << net_ms << ',' << acc_ms << ','
+                              << blank_ms << ',' << deal_ms << ','
+                              << px_to_string(send_px) << ','
+                              << px_to_string(acc_px) << ','
+                              << px_to_string(deal_px) << ','
+                              << std::setprecision(2) << slip_net_pts << ','
+                              << slip_blank_pts << ',' << slip_total_pts << '\n';
                         }
                     }
                     // Live UI (audit ring -> Workspace Log / Audit tab) + ring.

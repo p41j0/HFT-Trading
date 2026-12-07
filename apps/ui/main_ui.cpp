@@ -3457,6 +3457,123 @@ void draw_ws_discovery(const hft::UiEngineMeta& e,
     }
 }
 
+// L3b: Latency subtab. Reads state/exec_latency.csv (engine-written, off the
+// send path) and shows the three-stage time + slip, so the operator sees
+// engine->broker accept (net, co-location candidate) vs accepted->deal (blank,
+// broker matching) vs total, per fill, plus rolling averages.
+void draw_ws_latency() {
+    static std::string status = "press Refresh";
+    static std::vector<std::vector<std::string>> rows;
+    static double avg_net = 0, avg_blank = 0, avg_total = 0;
+    static double avg_slip_net = 0, avg_slip_blank = 0, avg_slip_total = 0;
+    static int slow_blank = 0;
+    static int samples = 0;
+
+    ImGui::TextDisabled(
+        "Blank-spot latency: engine send -> broker accept (net) -> deal (blank). "
+        "Written by the engine to state/exec_latency.csv after each fill.");
+    if (ImGui::Button("Refresh##lat_refresh")) {
+        rows.clear();
+        std::ifstream in("state/exec_latency.csv", std::ios::binary);
+        if (!in) {
+            status = "not found: state/exec_latency.csv (run a live EA session)";
+            samples = 0;
+        } else {
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                rows.push_back(parse_csv_line(line));
+            }
+            status = rows.empty() ? "empty"
+                                  : (std::to_string(rows.size() - 1) +
+                                     " fill row(s)");
+        }
+        // Aggregate (skip header row 0). Columns:
+        // done_ns[0],send_utc[1],engine[2],symbol[3],id[4],rtt_ms[5],net_ms[6],
+        // accept_ms[7],blank_ms[8],deal_ms[9],send_px[10],acc_px[11],
+        // deal_px[12],slip_net[13],slip_blank[14],slip_total[15]
+        double sn = 0, sb = 0, st = 0, ss_n = 0, ss_b = 0, ss_t = 0;
+        int n = 0, slow = 0;
+        for (std::size_t i = 1; i < rows.size(); ++i) {
+            const auto& r = rows[i];
+            if (r.size() < 16) continue;
+            auto num = [](const std::string& s) {
+                try { return std::stod(s); } catch (...) { return 0.0; }
+            };
+            const double net = num(r[6]);
+            const double blank = num(r[8]);
+            const double total = num(r[5]);
+            if (net > 0) { sn += net; ++n; }
+            if (blank > 0) { sb += blank; if (blank > 300) ++slow; }
+            if (total > 0) st += total;
+            ss_n += num(r[13]);
+            ss_b += num(r[14]);
+            ss_t += num(r[15]);
+        }
+        samples = n;
+        avg_net = n ? sn / n : 0;
+        avg_blank = n ? sb / n : 0;
+        avg_total = (rows.size() > 1) ? st / (rows.size() - 1) : 0;
+        avg_slip_net = n ? ss_n / n : 0;
+        avg_slip_blank = n ? ss_b / n : 0;
+        avg_slip_total = (rows.size() > 1) ? ss_t / (rows.size() - 1) : 0;
+        slow_blank = slow;
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", status.c_str());
+    if (samples > 0) {
+        ImGui::Spacing();
+        ImGui::Text("avg net (engine->accept) : %6.1f ms   slip %+.2f pt",
+                    avg_net, avg_slip_net);
+        ImGui::Text("avg blank (accept->deal) : %6.1f ms   slip %+.2f pt%s",
+                    avg_blank, avg_slip_blank,
+                    slow_blank > 0 ? "   [>300ms seen: broker slow]" : "");
+        ImGui::Text("avg total (engine->deal): %6.1f ms   slip %+.2f pt",
+                    avg_total, avg_slip_total);
+        ImGui::TextDisabled(
+            "net large -> co-locate engine+terminal near broker; "
+            "blank large -> broker matching is the cost (consider another broker).");
+    }
+    ImGui::Separator();
+    if (ImGui::BeginTable("##lat_tbl", 9,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingFixedFit |
+                              ImGuiTableFlags_ScrollY,
+                          ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 18))) {
+        const char* hdr[] = {"send(UTC)", "sym", "net ms", "blank ms",
+                             "deal ms", "send px", "acc px", "deal px",
+                             "slip pt"};
+        for (const char* c : hdr) ImGui::TableSetupColumn(c);
+        ImGui::TableHeadersRow();
+        // newest last: show in reverse so the latest fill is on top
+        for (std::size_t idx = rows.size(); idx-- > 1;) {
+            const auto& r = rows[idx];
+            if (r.size() < 16) continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(r[1].c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(r[3].c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::Text("%s", r[6].c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::Text("%s", r[8].c_str());
+            ImGui::TableSetColumnIndex(4);
+            ImGui::Text("%s", r[9].c_str());
+            ImGui::TableSetColumnIndex(5);
+            ImGui::Text("%s", r[10].c_str());
+            ImGui::TableSetColumnIndex(6);
+            ImGui::Text("%s", r[11].c_str());
+            ImGui::TableSetColumnIndex(7);
+            ImGui::Text("%s", r[12].c_str());
+            ImGui::TableSetColumnIndex(8);
+            ImGui::Text("%s", r[15].c_str());
+        }
+        ImGui::EndTable();
+    }
+}
+
 void draw_ws_log(const hft::UiEngineMeta& e) {
     static bool all_engines = false;
     ImGui::Checkbox("All engines", &all_engines);
@@ -5640,6 +5757,10 @@ bool draw_workspace(const hft::UiSnapshot& s, const hft::UiMetaBlob& m,
                                 ws_view_flags(WsView_Log))) {
             g_ws.view = g_opts.ws_view = WsView_Log;
             draw_ws_log(e);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Latency")) {
+            draw_ws_latency();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Debug", nullptr,

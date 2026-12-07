@@ -2434,9 +2434,14 @@ int main() {
         // older EA -> -1; present -> parsed; accepted->deal = deal - acc.
         CHECK(rep.ea_acc_dt_ms == -1 || rep.ea_acc_dt_ms >= 0); // prior parse
         CHECK(parse_ea_report(
-            "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|12|57", rep));
+            "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|12|57|1.08450", rep));
         CHECK(rep.ea_acc_dt_ms == 12);
         CHECK(rep.ea_deal_dt_ms == 57);
+        CHECK(rep.ea_acc_px == 108450000); // 1.08450 -> Px
+        // Minimal 9-field frame: no acc_px -> 0.
+        CHECK(parse_ea_report(
+            "REPORT|7|FILLED|0.01|1.08456|987654321|0.00|12|57", rep));
+        CHECK(rep.ea_acc_px == 0);
         // Legacy 6-field frame (no pos_volume, no delay) -> both absent.
         CHECK(parse_ea_report("REPORT|7|FILLED|0.01|1.08456|987654321", rep));
         CHECK(rep.ea_acc_dt_ms == -1);
