@@ -1,4 +1,5 @@
 #include "hft/config.hpp"
+#include "hft/config_schema.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -457,6 +458,43 @@ RiskLimits load_risk_limits(const std::string& path, bool* loaded) {
         get_int(s, "min_order_time_sec", lim.min_order_spacing_sec));
     lim.max_spread_points   = get_num(s, "max_spread_slow_points", lim.max_spread_points);
     return lim;
+}
+
+std::vector<std::string> lint_unknown_config_keys(
+    const std::string& raw, const std::vector<std::string>& symbols) {
+    std::vector<std::string> unknown;
+    // Extract every `"name":` key in the flat JSON. Nested risk_limits are not
+    // passed here (engine configs are flat); `provider.<id>.<field>` style keys
+    // are single flat keys and are covered by the structured-prefix rule.
+    std::size_t i = 0;
+    const std::size_t n = raw.size();
+    while (i < n) {
+        if (raw[i] != '"') { ++i; continue; }
+        // find the closing quote of a potential key
+        std::size_t j = i + 1;
+        std::string key;
+        bool escaped = false;
+        while (j < n) {
+            const char c = raw[j];
+            if (escaped) { key.push_back(c); escaped = false; ++j; continue; }
+            if (c == '\\') { escaped = true; ++j; continue; }
+            if (c == '"') break;
+            key.push_back(c);
+            ++j;
+        }
+        if (j >= n) break;
+        // Is this a key? It must be followed by optional ws then ':'
+        std::size_t k = j + 1;
+        while (k < n && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\r' ||
+                         raw[k] == '\n'))
+            ++k;
+        const bool is_key = (k < n && raw[k] == ':');
+        i = j + 1;
+        if (!is_key || key.empty()) continue;
+        if (hft::classify_cfg_key(key, symbols) == hft::CfgKeyKind::Unknown)
+            unknown.push_back(std::move(key));
+    }
+    return unknown;
 }
 
 } // namespace hft

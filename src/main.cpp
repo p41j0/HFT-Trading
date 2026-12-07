@@ -2485,6 +2485,22 @@ int main(int argc, char** argv) {
                     cfg.cfix_password.empty() ? "no password" : "password present");
         std::printf("  symbols    : %s | point=%.5f lot=%.2f\n",
                     cfg.symbols.c_str(), cfg.point, cfg.lot);
+        // Poin 1 schema lint: surface keys that are neither known top-level, a
+        // known "<SYM>.<suffix>", nor a structured prefix (typo / drift). Warn
+        // only; never rejects a config.
+        {
+            const auto unknown =
+                hft::lint_unknown_config_keys(cfg.raw, symbol_names);
+            if (!unknown.empty()) {
+                std::printf("  WARN unknown config key(s):");
+                std::size_t shown = 0;
+                for (const auto& k : unknown) {
+                    if (shown++ >= 12) { std::printf(" …"); break; }
+                    std::printf(" %s", k.c_str());
+                }
+                std::printf("\n");
+            }
+        }
         std::printf("  symbol sel : %s | wire A=%s wire B=%s\n",
                     canonical_symbol.c_str(),
                     wire_a.empty() ? "-" : wire_a.c_str(),

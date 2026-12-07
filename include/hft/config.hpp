@@ -356,6 +356,13 @@ struct AppConfig {
 AppConfig load_app_config(const std::string& path, bool* loaded = nullptr);
 RiskLimits load_risk_limits(const std::string& path, bool* loaded = nullptr);
 
+// Lint the top-level JSON keys of a config against the central registry
+// (hft/config_schema.hpp): returns the keys that are neither a known top-level
+// key, a known "<SYM>.<suffix>", nor under an allowed structured prefix.
+// Used by --check-config to surface typos / drift without rejecting the config.
+std::vector<std::string> lint_unknown_config_keys(const std::string& raw,
+                                                 const std::vector<std::string>& symbols);
+
 // Per-symbol overrides: config keys of the form "<SYMBOL>.<field>" (e.g.
 // "GBPUSD.min_gap_points": 40, "USDJPY.strategy": "meanrev") override the
 // global defaults per symbol. Resolved after load via AppConfig::lookup.

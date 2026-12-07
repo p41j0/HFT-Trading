@@ -39,6 +39,7 @@
 #include "hft/hold_policy.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
+#include "hft/config_schema.hpp"
 #include "hft/fix_username.hpp"
 #include "hft/trading_schedule.hpp"
 #include "hft/connection_profiles.hpp"
@@ -4811,6 +4812,36 @@ int main() {
         CHECK(hft::parse_cfix_symbols(hft::render_cfix_symbols(rt), rows,
                                       &err));
         CHECK(rows.size() == 1 && rows[0].name == "GBPUSD");
+    }
+
+    // Poin 1 schema: classify + lint unknown keys.
+    {
+        const auto syms = hft::cfg_symbol_names("XAUUSD,EURUSD");
+        CHECK(syms.size() == 2);
+        using hft::CfgKeyKind;
+        CHECK(hft::classify_cfg_key("mode", syms) == CfgKeyKind::TopLevel);
+        CHECK(hft::classify_cfg_key("tf_points", syms) == CfgKeyKind::Unknown);
+        CHECK(hft::classify_cfg_key("XAUUSD.min_gap_points", syms) ==
+              CfgKeyKind::PerSymbol);
+        CHECK(hft::classify_cfg_key("XAUUSD.pnt", syms) == CfgKeyKind::Unknown);
+        CHECK(hft::classify_cfg_key("provider.2.symbol_map", syms) ==
+              CfgKeyKind::Structured);
+        // Unknown top-level and per-symbol keys are reported; valid ones are not.
+        const std::string raw =
+            "{\"mode\":\"cfix\",\"mni_gap\":1,\"XAUUSD.min_gap_points\":5,"
+            "\"XAUUSD.bad\":2,\"symbols\":\"XAUUSD\"}";
+        const auto unknown = hft::lint_unknown_config_keys(raw, syms);
+        bool has_typo = false, has_badsym = false, has_valid = false;
+        for (const auto& k : unknown) {
+            if (k == "mni_gap") has_typo = true;
+            if (k == "XAUUSD.bad") has_badsym = true;
+            if (k == "mode" || k == "XAUUSD.min_gap_points" ||
+                k == "symbols")
+                has_valid = true;
+        }
+        CHECK(has_typo);
+        CHECK(has_badsym);
+        CHECK(!has_valid);
     }
 
     // L3: blank-spot ring p95 + "broker slow" verdict.
