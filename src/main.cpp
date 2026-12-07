@@ -97,6 +97,11 @@ private:
 struct SymbolEngine {
     std::string  name;      // display: "EURUSD/A"
     std::string  symbol;
+    // The broker terminal's name for this symbol (e.g. "XAUUSDs"), used when the
+    // order goes to an EA venue whose chart/MarketInfo only knows that spelling.
+    // Empty = the venue speaks the canonical symbol. Resolved from
+    // --wire-a/--wire-b or provider.<id>.symbol_map at startup.
+    std::string  wire_symbol;
     std::string  group;
     std::string  stg_type;
     std::string  exit_mode = "tpsl";
@@ -3403,6 +3408,13 @@ int main(int argc, char** argv) {
             // Venue assignment + per-engine freshness set (staleness gate
             // checks these venues instead of the global fast/slow pair).
             e->trade_venue = venue_i;
+            // Broker wire name for this venue, so an order routed to an EA
+            // terminal charts the symbol the terminal actually knows
+            // (XAUUSD -> XAUUSDs). cFIX venues speak the canonical name.
+            if (venue_i == cfg.slow_venue_id)
+                e->wire_symbol = wire_a;
+            else if (venue_i == cfg.legb_venue_id)
+                e->wire_symbol = wire_b;
             e->point_px = sym_point_px;
             e->price_digits = sym_digits;
             e->keeper.set_point_px(sym_point_px);
@@ -3965,6 +3977,12 @@ int main(int argc, char** argv) {
                     continue;
                 const std::string wire = kv.substr(0, eq);     // native name
                 const std::string canon = kv.substr(eq + 1);   // strategy name
+                // An explicit --wire-a (the symbol the UI/operator chose for
+                // THIS terminal) wins over a stale symbol_map entry. Otherwise
+                // a leftover "XAUUSDs=XAUUSD" from a different broker would
+                // override the Exness "XAUUSD" and the EA rejects every order.
+                if (canon == canonical_symbol && !wire_a.empty())
+                    continue;
                 ea_venue->set_audit_alias(canon, wire);
             }
         }
@@ -5075,7 +5093,7 @@ int main(int argc, char** argv) {
             o.tif         = TimeInForce::IOC;
             o.created_ns  = now_ns();
             o.position_id = ticket;
-            std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
+            std::strncpy(o.symbol, (eng->wire_symbol.empty() ? eng->symbol : eng->wire_symbol).c_str(), sizeof(o.symbol) - 1);
             const auto id = send_tracked(o, eng);
             if (id != 0) {
                 bind_order(id, eng);
@@ -5140,7 +5158,7 @@ int main(int argc, char** argv) {
         o.tif         = TimeInForce::IOC;
         o.created_ns  = now_ns();
         o.position_id = ticket;
-        std::strncpy(o.symbol, eng->symbol.c_str(), sizeof(o.symbol) - 1);
+        std::strncpy(o.symbol, (eng->wire_symbol.empty() ? eng->symbol : eng->wire_symbol).c_str(), sizeof(o.symbol) - 1);
         const auto id = send_tracked(o, eng);
         if (id == 0) return false;
         bind_order(id, eng);
@@ -7373,6 +7391,15 @@ int main(int argc, char** argv) {
                         else if (is_fill && rep->position_qty < 0 &&
                                  rep->filled_qty > 0)
                             it->second += rep->filled_qty;
+                        else if (std::strcmp(rep->status, "REJECTED") == 0 ||
+                                 std::strcmp(rep->status, "CANCELLED") == 0) {
+                            // Fill-proof invariant: a rejected/cancelled entry
+                            // must never leave the ticket in the open book
+                            // (UI "open" can only agree with the broker if the
+                            // book is built from fills alone).
+                            op.erase(it);
+                            ticket_venue.erase(rep->position_id);
+                        }
                     } else if (is_fill &&
                                (rep->position_qty > 0 ||
                                 (rep->position_qty < 0 &&
@@ -9156,7 +9183,11 @@ int main(int argc, char** argv) {
                         so.type = OrderType::Market;
                         so.tif = TimeInForce::FOK;
                         so.created_ns = now_ns();
-                        std::strncpy(so.symbol, sig->symbol, sizeof(so.symbol) - 1);
+                        std::strncpy(so.symbol, (eng->wire_symbol.empty()
+                                                     ? sig->symbol
+                                                     : eng->wire_symbol)
+                                                    .c_str(),
+                                     sizeof(so.symbol) - 1);
                         const auto sorid = send_tracked(so, eng);
                         if (sorid == 0) {
                             std::printf("SOR venue=%u rejected | ", sl.venue_id);
@@ -9202,7 +9233,11 @@ int main(int argc, char** argv) {
                     o.tif = TimeInForce::GTC;
                 }
                 o.created_ns  = now_ns();
-                std::strncpy(o.symbol, sig->symbol, sizeof(o.symbol) - 1);
+                std::strncpy(o.symbol, (eng->wire_symbol.empty()
+                                            ? sig->symbol
+                                            : eng->wire_symbol)
+                                           .c_str(),
+                             sizeof(o.symbol) - 1);
                 if (algo_enabled) {
                     bool algo_pending = false;
                     for (const auto& aq : algo_queue)
@@ -9304,7 +9339,11 @@ int main(int argc, char** argv) {
                     m.type       = OrderType::Market;
                     m.tif        = TimeInForce::FOK;
                     m.created_ns = now_ns();
-                    std::strncpy(m.symbol, sig->symbol, sizeof(m.symbol) - 1);
+                    std::strncpy(m.symbol, (twin->wire_symbol.empty()
+                                                ? sig->symbol
+                                                : twin->wire_symbol)
+                                               .c_str(),
+                                 sizeof(m.symbol) - 1);
                     const auto mid = send_tracked(m, twin);
                     hedge_pairs.push_back(
                         {primary_id, mid, eng, twin, false, false,

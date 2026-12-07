@@ -3996,6 +3996,21 @@ bool auto_match_wire(const hft::UiSymbolVenue* live, bool live_fresh,
     if (!live_fresh || live == nullptr || live->complete == 0 ||
         live->count <= 0 || canonical.empty())
         return false;
+    // 1) Exact base symbol wins. If the terminal actually lists "XAUUSD", use
+    //    it verbatim — never substitute a suffix variant (XAUUSDs) from a
+    //    different broker/session. This is the Market Watch name the EA chart
+    //    trades.
+    for (int i = 0; i < live->count; ++i) {
+        const char* name = live->names[i];
+        if (name[0] == '\0') continue;
+        if (canonical == name) {
+            if (wire == canonical) return false;
+            wire = canonical;
+            return true;
+        }
+    }
+    // 2) Otherwise exactly one suffix variant (e.g. XAUUSD.m) and no plain
+    //    base: accept it. More than one variant = ambiguous, do not guess.
     const char* only = nullptr;
     int matches = 0;
     for (int i = 0; i < live->count; ++i) {
@@ -4004,7 +4019,7 @@ bool auto_match_wire(const hft::UiSymbolVenue* live, bool live_fresh,
         if (!hft::symbol_variant_of(canonical, name, extra_suffixes)) continue;
         only = name;
         ++matches;
-        if (matches > 1) return false;  // ambiguous: do not guess
+        if (matches > 1) return false;
     }
     if (matches != 1 || only == nullptr) return false;
     if (wire == only) return false;
