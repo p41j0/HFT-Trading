@@ -2175,6 +2175,27 @@ int main(int argc, char** argv) {
     std::map<std::string, PairSettings> pair_settings;
     for (const auto& nm : symbol_names) {
         const std::string pf = nm + ".";
+
+        // M1 gap-convergence label params (per symbol; only meaningful for an
+        // ml_alpha tab but validated whenever present, before --check-config
+        // exits). horizon=0 disables M1; points=<1 would make every signal a
+        // win. Reject malformed/out-of-range values rather than clamp silently.
+        {
+            double m1_horizon = 0.0;
+            double m1_points  = 1.0;
+            if (!strict_config_number(cfg.raw, pf + "ml_gap_horizon_ticks",
+                                      0.0, m1_horizon) ||
+                !strict_config_number(cfg.raw, pf + "ml_gap_label_points",
+                                      1.0, m1_points) ||
+                m1_horizon < 0.0 || m1_horizon > 100000.0 ||
+                m1_points  < 1.0 || m1_points  > 100000.0) {
+                std::printf("FATAL config: %sml_gap_horizon_ticks must be "
+                            "0..100000 and %sml_gap_label_points must be "
+                            "1..100000\n", pf.c_str(), pf.c_str());
+                return 2;
+            }
+        }
+
         double confirm_ms = 0.0;
         double tp_money   = 0.0;
         double sl_money   = 0.0;
@@ -3231,12 +3252,28 @@ int main(int argc, char** argv) {
                                 model_path.c_str(), onnx.detail.c_str());
                 const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
+                // M1 gap-convergence label (per symbol; default OFF for
+                // backward compatibility — the PnL label stays in effect until
+                // opted in). When <SYM>.ml_gap_horizon_ticks > 0, a signal is
+                // labelled +1 if the deviation from the rolling mean contracts
+                // by <SYM>.ml_gap_label_points within that many ticks, else -1;
+                // the PnL label at close is then skipped.
+                const std::size_t ml_horizon = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, static_cast<std::int64_t>(
+                        std::llround(lookup_num(
+                            cfg.raw, pf + "ml_gap_horizon_ticks", 0.0)))));
+                const std::int64_t ml_gap_pts = static_cast<std::int64_t>(
+                    std::llround(lookup_num(cfg.raw,
+                                            pf + "ml_gap_label_points", 1.0)));
                 e->strat = std::make_unique<MlAlphaStrategy>(
                     cfg.slow_venue_id, nm.c_str(), sym_point_px, model, lot_i,
-                    static_cast<std::size_t>(win_i > 0 ? win_i : 32));
-                std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s\n",
+                    static_cast<std::size_t>(win_i > 0 ? win_i : 32),
+                    ml_horizon, ml_gap_pts);
+                std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s "
+                            "gap_label(horizon=%zu,pts=%lld)\n",
                             e->name.c_str(), static_cast<long long>(win_i),
-                            lots_to_string(lot_i).c_str(), model_path.c_str());
+                            lots_to_string(lot_i).c_str(), model_path.c_str(),
+                            ml_horizon, static_cast<long long>(ml_gap_pts));
             } else if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->strat = std::make_unique<OneLegHiddenStrategy>(
@@ -7256,24 +7293,28 @@ int main(int argc, char** argv) {
 
                     // Update the ML model from the entry that opened THIS
                     // position (exact match by position_id), using the real
-                    // feature vector captured at entry. M0 keeps the realized
-                    // PnL label; M1 replaces it with gap-convergence.
+                    // feature vector captured at entry. When M1 gap-convergence
+                    // labelling is active it already trained the model from gap
+                    // outcomes above, so the PnL label here is skipped to avoid
+                    // two conflicting signals; it remains the fallback when M1
+                    // is disabled (ml_gap_horizon_ticks=0).
                     {
                         const auto mit = ml_entries.find(rep->position_id);
                         if (mit != ml_entries.end()) {
                             if (auto* ml_stg = dynamic_cast<MlAlphaStrategy*>(
                                     eng->strat.get())) {
-                                // Label: +1 win / -1 loss (M1 -> gap convergence).
-                                const double label =
-                                    pnl_delta > 0.0 ? 1.0 : -1.0;
-                                // Count only updates that actually applied a
-                                // step (no-op on empty model/features), so the
-                                // learning gauge never inflates.
-                                if (ml_stg->update_with_label(
-                                        mit->second.features, label)) {
-                                    metrics_snap.ml_online_updates_total
-                                        .fetch_add(1,
-                                                   std::memory_order_relaxed);
+                                if (!ml_stg->gap_label_enabled()) {
+                                    // Label: +1 win / -1 loss (PnL fallback).
+                                    const double label =
+                                        pnl_delta > 0.0 ? 1.0 : -1.0;
+                                    // Count only updates that actually applied
+                                    // a step (no-op on empty model/features).
+                                    if (ml_stg->update_with_label(
+                                            mit->second.features, label)) {
+                                        metrics_snap.ml_online_updates_total
+                                            .fetch_add(1,
+                                                       std::memory_order_relaxed);
+                                    }
                                 }
                             }
                             ml_entries.erase(mit);
@@ -8790,6 +8831,22 @@ int main(int argc, char** argv) {
                                                : 0);
             }
             eng->strat->on_tick(tick);
+
+            // M1: apply gap-convergence labels the strategy resolved on this
+            // tick. When M1 labelling is on, it replaces the PnL label at close
+            // (the close path below skips its update). Labels are applied here
+            // — right after on_tick, on the same loop thread — so the model
+            // tracks the gap outcome independently of the execution venue.
+            if (eng->stg_type == "ml_alpha") {
+                if (auto* ml_stg =
+                        dynamic_cast<MlAlphaStrategy*>(eng->strat.get())) {
+                    for (auto& rl : ml_stg->take_resolved_labels()) {
+                        if (ml_stg->update_with_label(rl.first, rl.second))
+                            metrics_snap.ml_online_updates_total.fetch_add(
+                                1, std::memory_order_relaxed);
+                    }
+                }
+            }
 
             if (auto sig = eng->strat->poll_signal()) {
                 // S3: a stopped or paused tab is not entitled to a signal.

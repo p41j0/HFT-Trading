@@ -61,10 +61,23 @@ public:
                     std::int64_t  point_px,
                     const MlModel& model,
                     Lots          lot_micro,
-                    std::size_t   window);     // rolling window (ticks)
+                    std::size_t   window,      // rolling window (ticks)
+                    // M1 gap-convergence label: a resolved signal waits this many
+                    // ticks after the signal before it is labelled (horizon) and
+                    // counts as a win when the deviation-from-mean shrinks by at
+                    // least gap_label_points. horizon 0 disables M1 labelling
+                    // (callers fall back to the PnL label). Additive with
+                    // defaults so existing call sites compile unchanged.
+                    std::size_t   gap_label_horizon   = 0,
+                    std::int64_t  gap_label_points    = 1);
 
     void on_tick(const TickData& tick) override;
     std::optional<Signal> poll_signal() override;
+
+    // M1: when M1 labelling is enabled, drain the (features, label) samples the
+    // strategy resolved from gap convergence over the horizon since the signal.
+    // The engine feeds each one to update_with_label(). Empty when M1 is off.
+    std::vector<std::pair<std::vector<double>, double>> take_resolved_labels();
 
     // Online learning feedback interface
     void update_from_feedback(double realized_pnl, double predicted_return);
@@ -79,6 +92,9 @@ public:
 
     double        last_score() const noexcept { return last_score_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // True when M1 gap-convergence labelling is active; the engine then skips
+    // the PnL label at close so the two label sources never fight.
+    bool          gap_label_enabled() const noexcept { return gap_label_horizon_ > 0; }
     // Actual feature vector used for the latest score, so the engine's online
     // feedback updates from REAL features (not a fabricated stand-in).
     const std::vector<double>& features() const noexcept { return last_features_; }
@@ -107,6 +123,25 @@ private:
 
     // Online learning state
     std::vector<double> last_features_;  // features from last evaluation for update
+
+    // M1 gap-convergence labelling. Each emitted signal registers a pending
+    // label resolved `gap_label_horizon_` TICKS later (not signals), so labels
+    // resolve even when no further signal fires. At resolution the label
+    // compares the current deviation from the mean against the deviation at
+    // signal time.
+    std::size_t  gap_label_horizon_ = 0;
+    std::int64_t gap_label_points_  = 1;
+    std::uint64_t signal_seq_ = 0;     // number of signals emitted so far
+    std::vector<double> last_dev_;     // signed deviation (points) of latest tick
+
+    struct PendingLabel {
+        std::uint64_t       resolve_at_tick = 0; // ticks_seen_ that resolves it
+        std::vector<double> features;       // entry features (copied at signal)
+        double              dev_points = 0.0; // signed deviation at signal time
+        double              abs_dev_points = 0.0; // |deviation| at signal time
+    };
+    std::vector<PendingLabel> pending_labels_;
+    std::vector<std::pair<std::vector<double>, double>> resolved_labels_;
 };
 
 } // namespace hft

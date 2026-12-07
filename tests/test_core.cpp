@@ -2130,6 +2130,65 @@ int main() {
         }
     }
 
+    // 25c. M1 gap-convergence label: a signal whose deviation from the mean
+    // contracts by >= gap_label_points within the horizon labels +1; one whose
+    // deviation stays/widens labels -1. Labels resolve from on_tick only.
+    {
+        // Mean-reversion prior: score rises (BUY) as mid drops below the mean,
+        // so a warm window then a drop fires a signal with a negative dev.
+        MlModel m;
+        m.w = {-1.0};          // w0 = -1 on x0 = (mid-mean)/point
+        m.b = 0.0;
+        m.threshold = 0.5;
+        const Px base = 108455000;
+
+        // (a) convergence -> +1. Horizon 3 ticks, need >= 1 point shrink.
+        {
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, /*window*/16,
+                               /*horizon*/3, /*gap_points*/1);
+            for (int i = 0; i < 8; ++i)
+                ml.on_tick(make_tick(2, base, base + 1000));
+            // Drop 50 points below mean -> BUY signal, dev ~ -50.
+            ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+            CHECK(ml.poll_signal().has_value());
+            CHECK(ml.gap_label_enabled());
+            // Recover 20 points toward the mean; within horizon clicks.
+            for (int i = 0; i < 3; ++i)
+                ml.on_tick(make_tick(2, base - 30000, base - 30000 + 1000));
+            auto labels = ml.take_resolved_labels();
+            CHECK(labels.size() == 1);
+            if (!labels.empty()) CHECK(labels[0].second == 1.0);
+        }
+        // (b) divergence (deviation widens) -> -1.
+        {
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, /*window*/16,
+                               /*horizon*/3, /*gap_points*/1);
+            for (int i = 0; i < 8; ++i)
+                ml.on_tick(make_tick(2, base, base + 1000));
+            ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+            CHECK(ml.poll_signal().has_value());
+            // Push further away from the mean -> |dev| grows -> loss.
+            for (int i = 0; i < 3; ++i)
+                ml.on_tick(make_tick(2, base - 90000, base - 90000 + 1000));
+            auto labels = ml.take_resolved_labels();
+            CHECK(labels.size() == 1);
+            if (!labels.empty()) CHECK(labels[0].second == -1.0);
+        }
+        // (c) M1 disabled (horizon 0): no labels ever produced.
+        {
+            MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 16, 0, 1);
+            CHECK(!ml.gap_label_enabled());
+            for (int i = 0; i < 8; ++i)
+                ml.on_tick(make_tick(2, base, base + 1000));
+            ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+            std::optional<Signal> s = ml.poll_signal();
+            (void)s;
+            for (int i = 0; i < 5; ++i)
+                ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+            CHECK(ml.take_resolved_labels().empty());
+        }
+    }
+
     // 26. EngineMetrics: atomic counter updates (realized_pnl, entries, fills, rejects, closes)
     {
         EngineMetrics metrics;

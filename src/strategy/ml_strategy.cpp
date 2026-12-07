@@ -60,12 +60,16 @@ MlModel MlModel::load_file(const std::string& path) {
 
 MlAlphaStrategy::MlAlphaStrategy(std::uint32_t venue, const char* symbol,
                                  std::int64_t point_px, const MlModel& model,
-                                 Lots lot_micro, std::size_t window)
+                                 Lots lot_micro, std::size_t window,
+                                 std::size_t gap_label_horizon,
+                                 std::int64_t gap_label_points)
     : venue_(venue),
       point_px_(point_px),
       model_(model),
       lot_micro_(lot_micro),
-      window_(window ? window : 32) {
+      window_(window ? window : 32),
+      gap_label_horizon_(gap_label_horizon),
+      gap_label_points_(gap_label_points > 0 ? gap_label_points : 1) {
     std::strncpy(symbol_, symbol, sizeof(symbol_) - 1);
     symbol_[sizeof(symbol_) - 1] = '\0';
     ring_.assign(window_, 0);
@@ -89,6 +93,28 @@ void MlAlphaStrategy::on_tick(const TickData& tick) {
         ++filled_;
     }
     evaluate();
+
+    // M1: resolve any pending gap labels whose horizon elapsed at this tick.
+    if (gap_label_horizon_ > 0 && !pending_labels_.empty()) {
+        const std::int64_t denom = filled_ > 0 ? static_cast<std::int64_t>(filled_) : 1;
+        const double dev_now = static_cast<double>(mid - (sum_ / denom)) /
+                               static_cast<double>(point_px_);
+        for (auto it = pending_labels_.begin(); it != pending_labels_.end();) {
+            if (ticks_seen_ >= it->resolve_at_tick) {
+                // Win = the deviation from the mean contracted by at least
+                // gap_label_points over the horizon. |dev_now| and the entry
+                // magnitude share the same point scale and signed direction.
+                const double shrink = it->abs_dev_points - std::fabs(dev_now);
+                const double label  = (shrink >=
+                                       static_cast<double>(gap_label_points_))
+                                          ? 1.0 : -1.0;
+                resolved_labels_.emplace_back(std::move(it->features), label);
+                it = pending_labels_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 void MlAlphaStrategy::evaluate() {
@@ -113,6 +139,7 @@ void MlAlphaStrategy::evaluate() {
     const double f3 = static_cast<double>((at(0) - at(1)) > 0 ? 1 : 0);
 
     last_features_ = {f0, f1, f2, f3};
+    last_dev_ = {f0}; // signed deviation from the mean in points (for M1 label)
 
     // --- score: w·x + b (pad with 0 if the model expects more features) ---
     double score = model_.b;
@@ -120,17 +147,31 @@ void MlAlphaStrategy::evaluate() {
         score += model_.w[i] * (i < last_features_.size() ? last_features_[i] : 0.0);
     last_score_ = score;
 
+    // M1: register a pending gap-convergence label at every signed signal that
+    // actually fires, resolved `gap_label_horizon_` signals later by on_tick.
+    const bool fired_buy  = score >  model_.threshold;
+    const bool fired_sell = score < -model_.threshold;
+    if (gap_label_horizon_ > 0 && (fired_buy || fired_sell)) {
+        PendingLabel pl;
+        pl.resolve_at_tick = ticks_seen_ + gap_label_horizon_;
+        pl.features       = last_features_;
+        pl.dev_points     = f0;
+        pl.abs_dev_points = std::fabs(f0);
+        pending_labels_.push_back(std::move(pl));
+        ++signal_seq_;
+    }
+
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
     sig.qty      = lot_micro_;
     sig.venue_id = venue_;
 
-    if (score > model_.threshold) {
+    if (fired_buy) {
         sig.side            = Side::Buy;
         sig.reference_price = 0; // venue best quote at execution
         sig.confidence      = std::min(1.0, score / (2.0 * model_.threshold));
         pending_ = sig;
-    } else if (score < -model_.threshold) {
+    } else if (fired_sell) {
         sig.side            = Side::Sell;
         sig.reference_price = 0;
         sig.confidence      = std::min(1.0, -score / (2.0 * model_.threshold));
@@ -140,6 +181,13 @@ void MlAlphaStrategy::evaluate() {
 
 std::optional<Signal> MlAlphaStrategy::poll_signal() {
     return std::exchange(pending_, std::nullopt);
+}
+
+std::vector<std::pair<std::vector<double>, double>>
+MlAlphaStrategy::take_resolved_labels() {
+    std::vector<std::pair<std::vector<double>, double>> out;
+    out.swap(resolved_labels_);
+    return out;
 }
 
 // --- Online learning feedback ------------------------------------------------
