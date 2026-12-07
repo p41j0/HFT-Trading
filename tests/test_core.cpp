@@ -39,6 +39,7 @@
 #include "hft/hold_policy.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
+#include "hft/fix_username.hpp"
 #include "hft/trading_schedule.hpp"
 #include "hft/connection_profiles.hpp"
 #include "hft/ui_bridge.hpp"
@@ -4772,6 +4773,21 @@ int main() {
         CHECK(!symbol_variant_of("", "EURUSD"));            // empty base
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.123456789"));  // >8 tail
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.ec-n")); // '-' inside tail
+    }
+
+    // FIX 553 Username auto-derive from SenderCompID "<env>.<venue>.<account>".
+    {
+        using hft::fix_username_from_sender;
+        CHECK(fix_username_from_sender("demo.b2prime.5169647") == "5169647");
+        CHECK(fix_username_from_sender("live4.icmarkets.6199021") ==
+              "6199021");
+        CHECK(fix_username_from_sender("demo.icmarkets.10139618") ==
+              "10139618");
+        // No dot / non-numeric tail -> empty (field stays editable).
+        CHECK(fix_username_from_sender("acct123").empty());
+        CHECK(fix_username_from_sender("venue.acct").empty());
+        CHECK(fix_username_from_sender("a.b.").empty());
+        CHECK(fix_username_from_sender("").empty());
     }
 
     // cFIX symbols override parser (UI editor -> engine --cfix-symbols).

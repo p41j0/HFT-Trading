@@ -2,6 +2,7 @@
 
 #include "hft/config.hpp"
 #include "hft/cfix_symbols.hpp"
+#include "hft/fix_username.hpp"
 #include "hft/strategy_override_schema.hpp"
 #include "hft/connection_catalogue.hpp"
 #include "hft/connection_profiles.hpp"
@@ -3046,6 +3047,12 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
         text_colored(kMuted, g_cfix_sym_status);
 }
 
+// Derive the FIX 553 Username from a SenderCompID of the form
+// "<env>.<venue>.<account>" (e.g. demo.b2prime.5169647 -> "5169647").
+std::string derive_username_from_sender(const std::string& sender) {
+    return hft::fix_username_from_sender(sender);
+}
+
 void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     CTradeProfile& p = g_ctrade_edit.p;
     ImGui::BeginDisabled(observer);
@@ -3064,9 +3071,20 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     input_text_field("SenderCompID", "##ct_sender", p.sender_comp_id);
     input_text_field("TargetCompID", "##ct_target", p.target_comp_id);
     input_text_field("SenderSubID", "##ct_sub", p.sender_sub_id);
+    // Auto-derive 553 when empty, so a new profile never carries a stale
+    // username that mismatches the SenderCompID ("Username does not match").
+    if (p.username.empty()) {
+        const std::string d = derive_username_from_sender(p.sender_comp_id);
+        if (!d.empty()) p.username = d;
+    }
     input_text_field("Username (553)", "##ct_user", p.username);
-    ImGui::TextDisabled("553 must match the account the SenderCompID belongs "
-                        "to; used for the live Logon.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Derive from SenderCompID##ct_derive")) {
+        const std::string d = derive_username_from_sender(p.sender_comp_id);
+        if (!d.empty()) p.username = d;
+    }
+    ImGui::TextDisabled("553 must match the account in the SenderCompID "
+                        "(e.g. demo.b2prime.5169647 -> 5169647).");
     ImGui::TextDisabled("The order venue still uses SenderSubID=TRADE.");
     ImGui::TextDisabled(p.use_ssl
                             ? "Implicit TLS; cFIX demo TLS port 5211."
