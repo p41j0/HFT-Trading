@@ -68,11 +68,18 @@ public:
 
     // Online learning feedback interface
     void update_from_feedback(double realized_pnl, double predicted_return);
+    // Update the model from an explicit (features, label) pair: one SGD step
+    // toward `label` (score space). Used by the engine with the REAL feature
+    // vector captured at entry (M0).
+    void update_with_label(const std::vector<double>& x, double label);
     MlModel model() const { return model_; }
     MlModel& model_mut() { return model_; }
 
     double        last_score() const noexcept { return last_score_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+    // Actual feature vector used for the latest score, so the engine's online
+    // feedback updates from REAL features (not a fabricated stand-in).
+    const std::vector<double>& features() const noexcept { return last_features_; }
     double dev_metric() const override { return 0.0; }
     const char* symbol_name() const override { return symbol_; }
 

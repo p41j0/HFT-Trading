@@ -3813,15 +3813,19 @@ int main(int argc, char** argv) {
                     static_cast<unsigned>(cfg.metrics_port));
     }
 
-    // Track predicted returns for ML engines (for online learning feedback)
-    std::unordered_map<std::uint64_t, double> entry_predictions;     // order_id -> predicted return score
+    // Track the ML entry so the online learner updates from the REAL feature
+    // vector of the position when it closes. Keyed by position_id (same id for
+    // the entry fill and its closing fill), not order_id, so matching is exact
+    // and multi-position safe.
+    struct MlEntry { double score = 0.0; std::vector<double> features; };
+    std::unordered_map<std::uint64_t, MlEntry> ml_entries; // position_id -> entry
     std::unordered_map<std::uint64_t, double> entry_pnls;            // position_id -> PnL at entry (for delta calc)
     std::map<std::string, double> engine_pnl_history;      // engine name -> running PnL for promotion
     std::map<std::string, double> engine_win_rate;         // engine name -> win rate approximation
     std::unordered_map<std::string, double> engine_entry_pnls;       // engine name -> PnL at last entry
 
-    // Online learning components (ML weight updates, A/B promotion, checkpointing)
-    OnlineLearner online_learner(1e-5, 1e-4);
+    // Online learning components (A/B promotion, checkpointing). Per-strategy
+    // weight updates happen directly in MlAlphaStrategy::update_with_label (M0).
     AutoPromoter auto_promoter(100, 0.0);
     ModelCheckpoint checkpoint_mgr("./models", std::chrono::seconds(30));
 
@@ -7194,22 +7198,31 @@ int main(int argc, char** argv) {
                 }
 
                 // --- Online Learning Feedback Integration ---
-                // Capture predicted score when order fills (position opens)
-                if (std::strcmp(rep->status, "FILLED") == 0 ||
-                    std::strcmp(rep->status, "PARTIAL_FILL") == 0) {
-                    // Check if this is an entry order (is_exit == false in keeper)
+                // Capture the ML entry (score + REAL feature vector) when the
+                // order fills, keyed by position_id so the closing fill of the
+                // same position can update from exactly these features.
+                if ((std::strcmp(rep->status, "FILLED") == 0 ||
+                     std::strcmp(rep->status, "PARTIAL_FILL") == 0) &&
+                    rep->position_id != 0) {
                     const auto it = order_owner_.find(rep->client_order_id);
                     if (it != order_owner_.end()) {
                         SymbolEngine* owner_eng = it->second;
                         if (owner_eng && owner_eng->stg_type == "ml_alpha") {
-                            // Try to cast to MlAlphaStrategy to get last score
                             MlAlphaStrategy* ml_stg =
-                                dynamic_cast<MlAlphaStrategy*>(owner_eng->strat.get());
-                            if (ml_stg) {
-                                const double predicted = ml_stg->last_score();
-                                entry_predictions[rep->client_order_id] = predicted;
-                                std::printf("ML    captured prediction=%.4f for order %llu\n",
-                                            predicted, static_cast<unsigned long long>(rep->client_order_id));
+                                dynamic_cast<MlAlphaStrategy*>(
+                                    owner_eng->strat.get());
+                            if (ml_stg && !ml_stg->features().empty()) {
+                                MlEntry e;
+                                e.score = ml_stg->last_score();
+                                e.features = ml_stg->features();
+                                ml_entries[rep->position_id] = std::move(e);
+                                std::printf(
+                                    "ML    captured entry pos=%llu score=%.4f "
+                                    "features=%zu\n",
+                                    static_cast<unsigned long long>(
+                                        rep->position_id),
+                                    ml_stg->last_score(),
+                                    ml_stg->features().size());
                             }
                         }
                     }
@@ -7233,33 +7246,25 @@ int main(int argc, char** argv) {
                     engine_pnl_history[eng->name] = close_pnl;
                     engine_win_rate[eng->name] = (pnl_delta > 0) ? 1.0 : 0.0;
 
-                    // Find the entry order that opened this position and get its prediction
-                    // We need to find which order_id corresponds to this position
-                    for (const auto& pred_pair : entry_predictions) {
-                        // For simplicity, use the score directly if available
-                        double predicted = pred_pair.second;
-
-                        // Online learner update: prediction error = realized - predicted (scaled)
-                        if (ml_engines.size() > 0) {
-                            // Get features from the ML strategy for gradient update
-                            MlAlphaStrategy* ml_stg =
-                                dynamic_cast<MlAlphaStrategy*>(eng->strat.get());
-                            if (ml_stg) {
-                                // Use model features for update
-                                MlModel mdl = ml_stg->model();
-                                std::vector<double> features = {predicted / 1000.0, 0.0, 0.0, 0.5};
-                                if (!mdl.w.empty()) {
-                                    online_learner.update(mdl, pnl_delta - (predicted * 10.0), features);
-                                    // Update ML online learning metrics
-                                    metrics_snap.ml_online_updates_total.fetch_add(1, std::memory_order_relaxed);
-                                    metrics_snap.ml_online_updates_pending.store(1, std::memory_order_relaxed);
-                                }
+                    // Update the ML model from the entry that opened THIS
+                    // position (exact match by position_id), using the real
+                    // feature vector captured at entry. M0 keeps the realized
+                    // PnL label; M1 replaces it with gap-convergence.
+                    {
+                        const auto mit = ml_entries.find(rep->position_id);
+                        if (mit != ml_entries.end()) {
+                            if (auto* ml_stg = dynamic_cast<MlAlphaStrategy*>(
+                                    eng->strat.get())) {
+                                // Label: +1 win / -1 loss (M1 -> gap convergence).
+                                const double label =
+                                    pnl_delta > 0.0 ? 1.0 : -1.0;
+                                ml_stg->update_with_label(mit->second.features,
+                                                          label);
+                                metrics_snap.ml_online_updates_total.fetch_add(
+                                    1, std::memory_order_relaxed);
                             }
+                            ml_entries.erase(mit);
                         }
-
-                        // Cleanup: remove this prediction since position closed
-                        entry_predictions.erase(pred_pair.first);
-                        break; // Only process one entry prediction per close
                     }
 
                     // Feed engine PnL to auto-promoter for A/B testing
@@ -7289,17 +7294,8 @@ int main(int argc, char** argv) {
                 }
 
                 // Consume pending ML updates and apply to strategy models
-                if (online_learner.has_updates()) {
-                    MlModel updated = online_learner.consume_updates();
-                    // Apply updated weights to each ML strategy
-                    for (auto& e : engines) {
-                        if (auto* ml_stg = dynamic_cast<MlAlphaStrategy*>(e->strat.get())) {
-                            ml_stg->model_mut() = updated;
-                        }
-                    }
-                    // Reset pending flag after consuming updates
-                    metrics_snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
-                }
+                // (removed in M0: online updates are applied directly to each
+                // ML strategy via update_with_label with the real features.)
 
                 // Hedge pair resolution (parallel ORDER_INTENT): each terminal
                 // report updates the pair it belongs to. An ORPHAN — one leg

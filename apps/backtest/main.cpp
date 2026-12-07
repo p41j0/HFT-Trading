@@ -30,6 +30,8 @@
 //   state/reports/backtest_summary.json aggregate + per-symbol + sources
 #include "hft/backtest_model.hpp"
 #include "hft/config.hpp"
+#include "hft/ml_backend.hpp"
+#include "hft/ml_strategy.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/strategy.hpp"
@@ -814,6 +816,25 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                     error = nm + ".exit_dev_points must be >= 0";
                     return false;
                 }
+            } else if (type == "ml_alpha") {
+                // M0: ML alpha is backtestable. Load the same model the engine
+                // uses (<SYM>.ml_model, default models/eurusd_linear.json) so a
+                // trained artefact can be evaluated offline before live.
+                const std::string model_path = cfg_str(
+                    cfg, nm + ".ml_model", "models/eurusd_linear.json");
+                OnnxStatus onnx{};
+                const MlModel model = load_model(model_path, &onnx);
+                if (!model.valid()) {
+                    error = nm + " ml_alpha model not loaded: " + model_path;
+                    return false;
+                }
+                const double window_raw = cfg_num(cfg, nm + ".window", 32.0);
+                const std::size_t window = static_cast<std::size_t>(
+                    window_raw >= 2.0 ? std::llround(window_raw) : 32);
+                runner.strat = std::make_unique<MlAlphaStrategy>(
+                    cfg.slow_venue_id, nm.c_str(), sym.point_px, model, lot,
+                    window);
+                runner.exit_mode = "tpsl";
             } else {
                 error = nm + " unsupported engine type '" + type + "'";
                 return false;
