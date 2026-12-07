@@ -410,6 +410,13 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
         hft::MlModel model = hft::load_model(preset.model_path, &onnx);
         if (!model.valid())
             return fail("cannot load ml_alpha model '" + preset.model_path + "'");
+        // M2: fail closed on a model trained for the old feature layout. The
+        // scorer pads/truncates to w.size(), so a <6 weight model would map the
+        // old x3 (direction) onto the new x3 (7-tick momentum) silently.
+        if (model.w.size() < 6)
+            return fail("ml_alpha model '" + preset.model_path + "' has " +
+                        std::to_string(model.w.size()) +
+                        " weights; the 6-feature layout needs >=6 (retrain)");
         e->strat = std::make_unique<MlAlphaStrategy>(
             preset.trade_venue, sym, preset.point_px, model, preset.lot,
             preset.window);
@@ -3250,6 +3257,17 @@ int main(int argc, char** argv) {
                     std::printf("ml WARNING: %s fell back to JSON (%s); "
                                 "build with -DHFT_ENABLE_ONNX=ON for production\n",
                                 model_path.c_str(), onnx.detail.c_str());
+                // M2: a model with <6 weights was trained for the old feature
+                // layout; refuse it (exit 2) instead of silently mapping old
+                // x3=direction onto the new x3=7-tick momentum.
+                if (model.valid() && model.w.size() < 6) {
+                    std::printf("FATAL config: %sml_model '%s' has %zu "
+                                "weights; the 6-feature layout needs >=6 "
+                                "(retrain)\n",
+                                pf.c_str(), model_path.c_str(),
+                                model.w.size());
+                    return 2;
+                }
                 const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
                 // M1 gap-convergence label (per symbol; default OFF for

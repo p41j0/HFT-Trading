@@ -828,6 +828,12 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                     error = nm + " ml_alpha model not loaded: " + model_path;
                     return false;
                 }
+                if (model.w.size() < 6) {
+                    error = nm + " ml_alpha model '" + model_path + "' has " +
+                            std::to_string(model.w.size()) +
+                            " weights; the 6-feature layout needs >=6 (retrain)";
+                    return false;
+                }
                 const double window_raw = cfg_num(cfg, nm + ".window", 32.0);
                 const std::size_t window = static_cast<std::size_t>(
                     window_raw >= 2.0 ? std::llround(window_raw) : 32);

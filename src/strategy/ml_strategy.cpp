@@ -67,12 +67,11 @@ MlAlphaStrategy::MlAlphaStrategy(std::uint32_t venue, const char* symbol,
       point_px_(point_px),
       model_(model),
       lot_micro_(lot_micro),
-      window_(window ? window : 32),
       gap_label_horizon_(gap_label_horizon),
-      gap_label_points_(gap_label_points > 0 ? gap_label_points : 1) {
+      gap_label_points_(gap_label_points > 0 ? gap_label_points : 1),
+      store_(window ? window : 32) {
     std::strncpy(symbol_, symbol, sizeof(symbol_) - 1);
     symbol_[sizeof(symbol_) - 1] = '\0';
-    ring_.assign(window_, 0);
 }
 
 void MlAlphaStrategy::on_tick(const TickData& tick) {
@@ -80,25 +79,16 @@ void MlAlphaStrategy::on_tick(const TickData& tick) {
     if (tick.venue_id != venue_) return;
     ++ticks_seen_;
 
-    const Px mid = (tick.bid + tick.ask) / 2;
-    if (filled_ >= ring_.size()) {
-        sum_ -= ring_[head_];
-        ring_[head_] = mid;
-        sum_ += mid;
-        head_ = (head_ + 1) % ring_.size();
-    } else {
-        ring_[head_] = mid;
-        sum_ += mid;                  // BUGFIX: accumulate the rolling sum
-        head_ = (head_ + 1) % ring_.size();
-        ++filled_;
-    }
+    // Single feature pipeline: the canonical FeatureStore owns the rolling
+    // mean/momentum/spread/direction (no duplicate ring here).
+    store_.on_tick(tick.bid, tick.ask, point_px_);
     evaluate();
 
     // M1: resolve any pending gap labels whose horizon elapsed at this tick.
     if (gap_label_horizon_ > 0 && !pending_labels_.empty()) {
-        const std::int64_t denom = filled_ > 0 ? static_cast<std::int64_t>(filled_) : 1;
-        const double dev_now = static_cast<double>(mid - (sum_ / denom)) /
-                               static_cast<double>(point_px_);
+        const double dev_now =
+            (static_cast<double>(store_.last_mid() - store_.mean_mid())) /
+            static_cast<double>(point_px_);
         for (auto it = pending_labels_.begin(); it != pending_labels_.end();) {
             if (ticks_seen_ >= it->resolve_at_tick) {
                 // Win = the deviation from the mean contracted by at least
@@ -118,28 +108,13 @@ void MlAlphaStrategy::on_tick(const TickData& tick) {
 }
 
 void MlAlphaStrategy::evaluate() {
-    if (!model_.valid() || filled_ < 2) return;
+    if (!model_.valid() || store_.count() < 2) return;
 
-    const std::size_t n = ring_.size();
-    const std::size_t last = (head_ + n - 1) % n; // newest mid
-    const Px mid = ring_[last];
-    const Px mean = filled_ >= 2 ? sum_ / static_cast<std::int64_t>(filled_) : mid;
-
-    // --- feature pipeline (real-time, doubles confined to ML space) ---
-    const auto at = [&](std::size_t back) -> Px {
-        if (filled_ <= back) return mid; // insufficient history: neutral
-        return ring_[(last + n - back) % n];
-    };
-    const double f0 = static_cast<double>(mid - mean) /
-                      static_cast<double>(point_px_);
-    const double f1 = static_cast<double>(mid - at(3)) /
-                      static_cast<double>(point_px_);
-    const double f2 = static_cast<double>(mid - at(7)) /
-                      static_cast<double>(point_px_);
-    const double f3 = static_cast<double>((at(0) - at(1)) > 0 ? 1 : 0);
-
-    last_features_ = {f0, f1, f2, f3};
-    last_dev_ = {f0}; // signed deviation from the mean in points (for M1 label)
+    // --- canonical 6-feature vector (doubles confined to ML space) ---
+    double f[FeatureStore::kCount] = {};
+    store_.features(f);
+    const double f0 = f[0]; // deviation from mean, points (basis of M1 label)
+    last_features_.assign(f, f + FeatureStore::kCount);
 
     // --- score: w·x + b (pad with 0 if the model expects more features) ---
     double score = model_.b;
@@ -148,7 +123,7 @@ void MlAlphaStrategy::evaluate() {
     last_score_ = score;
 
     // M1: register a pending gap-convergence label at every signed signal that
-    // actually fires, resolved `gap_label_horizon_` signals later by on_tick.
+    // actually fires, resolved `gap_label_horizon_` ticks later by on_tick.
     const bool fired_buy  = score >  model_.threshold;
     const bool fired_sell = score < -model_.threshold;
     if (gap_label_horizon_ > 0 && (fired_buy || fired_sell)) {

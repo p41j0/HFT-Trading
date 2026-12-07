@@ -9,11 +9,14 @@ CSV columns expected: receive_ns,symbol,bid,ask (TickWriter export format).
 Output model format (flat JSON consumed by MlModel::load_file):
     {"w0":..., "w1":..., ..., "b":..., "threshold":...}
 
-Features mirror MlAlphaStrategy::evaluate() EXACTLY:
+Features mirror MlAlphaStrategy::evaluate() EXACTLY (canonical 6-feature
+hft::FeatureStore layout, M2):
     x0 = (mid - mean_window) / point        deviation
-    x1 = (mid - mid[-3]) / point            short momentum
-    x2 = (mid - mid[-7]) / point            long momentum
-    x3 = 1 if mid rose vs the previous tick else 0
+    x1 = (mid - mid[-1]) / point            1-tick momentum
+    x2 = (mid - mid[-3]) / point            3-tick momentum
+    x3 = (mid - mid[-7]) / point            7-tick momentum
+    x4 = last tick direction (-1/0/+1)
+    x5 = (ask - bid) / point                spread in points
 Label: forward N-tick return in points (default 10).
 
 stdlib only — no numpy required.
@@ -24,7 +27,7 @@ import json
 
 
 def load_series(path, symbol):
-    mids = []
+    mids, spreads = [], []
     with open(path, newline="") as f:
         reader = csv.reader(f)
         header = next(reader, None)
@@ -34,23 +37,29 @@ def load_series(path, symbol):
             try:
                 if symbol and row[1] != symbol:
                     continue
-                mids.append((float(row[2]) + float(row[3])) / 2.0)
+                bid, ask = float(row[2]), float(row[3])
+                mids.append((bid + ask) / 2.0)
+                spreads.append(ask - bid)
             except (ValueError, IndexError):
                 continue
-    return mids
+    return mids, spreads
 
 
-def build_rows(mids, point, window, horizon):
+def build_rows(mids, spreads, point, window, horizon):
     xs, ys = [], []
     for i in range(7, len(mids) - horizon):
         w = mids[i - window:i]
         mean = sum(w) / len(w)
         mid = mids[i]
+        prev = mids[i - 1]
+        direction = 1.0 if mid > prev else (-1.0 if mid < prev else 0.0)
         xs.append([
-            (mid - mean) / point,
-            (mid - mids[i - 3]) / point,
-            (mid - mids[i - 7]) / point,
-            1.0 if (mid - mids[i - 1]) > 0 else 0.0,
+            (mid - mean) / point,          # x0 deviation from mean
+            (mid - mids[i - 1]) / point,   # x1 1-tick momentum
+            (mid - mids[i - 3]) / point,   # x2 3-tick momentum
+            (mid - mids[i - 7]) / point,   # x3 7-tick momentum
+            direction,                     # x4 last direction
+            spreads[i] / point,            # x5 spread in points
         ])
         ys.append((mids[i + horizon] - mid) / point)
     return xs, ys
@@ -84,8 +93,8 @@ def main():
     ap.add_argument("--out", default="model.json")
     a = ap.parse_args()
 
-    mids = load_series(a.csv, a.symbol)
-    xs, ys = build_rows(mids, a.point, a.window, a.horizon)
+    mids, spreads = load_series(a.csv, a.symbol)
+    xs, ys = build_rows(mids, spreads, a.point, a.window, a.horizon)
     w, b = train(xs, ys)
     model = {f"w{i}": round(v, 6) for i, v in enumerate(w)}
     model["b"] = round(b, 6)

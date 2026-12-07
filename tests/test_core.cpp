@@ -2062,7 +2062,7 @@ int main() {
     {
         const MlModel m = MlModel::load_file("models/eurusd_linear.json");
         CHECK(m.valid());
-        CHECK(m.w.size() == 4);
+        CHECK(m.w.size() == 6); // M2 canonical 6-feature layout
         CHECK(m.threshold == 1.0);
 
         MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);

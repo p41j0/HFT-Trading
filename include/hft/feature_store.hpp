@@ -81,6 +81,12 @@ public:
         return count_ > 0 ? sum_ / static_cast<double>(count_) : 0.0;
     }
 
+    // Newest mid-price (0 before the first tick).
+    Px last_mid() const noexcept {
+        if (count_ == 0) return 0;
+        return mids_[(idx_ + window_ - 1) % window_];
+    }
+
     // out[kCount]; returns the number of valid features (0 before the first
     // tick, features degrade gracefully when history is short).
     std::size_t features(double* out) const {

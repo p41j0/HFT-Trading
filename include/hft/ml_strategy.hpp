@@ -5,11 +5,14 @@
 //   - Model: linear w·x + b loaded from a FLAT JSON file
 //     {"w0":..., "w1":..., ..., "b":..., "threshold":...} — produced offline
 //     by tools/train_linear_alpha.py (or exported from ONNX training).
-//   - Features (real-time pipeline, computed from the rolling mid window):
-//       x0 = (mid - mean) / point_px        deviation from rolling mean
-//       x1 = (mid - mid[-3]) / point_px     short momentum
-//       x2 = (mid - mid[-7]) / point_px       long momentum
-//       x3 = direction of last tick change  (+1/-1)
+//   - Features: the canonical 6-vector from hft::FeatureStore (single feature
+//     pipeline shared with research; no duplicate rolling ring here):
+//       x0 = (mid - rolling mean) / point_px   deviation
+//       x1 = momentum over 1 tick,  points
+//       x2 = momentum over 3 ticks, points
+//       x3 = momentum over 7 ticks, points
+//       x4 = last tick direction (-1/0/+1)
+//       x5 = current spread in points
 //   - Signal: score > +threshold -> BUY; score < -threshold -> SELL.
 //   - All order/position math downstream stays EXACT integer (Px/Lots);
 //     floats are confined to the feature/model space (the ML boundary).
@@ -19,7 +22,13 @@
 //
 // Online learning extension: MlModel::compute() and ::update() for gradient
 // descent weight updates from PnL feedback, enabling incremental model refinement.
+//
+// NOTE (M2): the feature layout changed from the older 4-vector
+// (dev, 3-tick, 7-tick, direction) to this 6-vector, so a model trained on the
+// old layout must be retrained; models/eurusd_linear.json was migrated with
+// w4/w5 = 0 (a neutral extension that keeps the same score).
 #include "strategy.hpp"
+#include "feature_store.hpp"
 
 #include <string>
 #include <vector>
@@ -110,13 +119,6 @@ private:
     MlModel       model_;
     Lots          lot_micro_;
 
-    // rolling mid window (fixed size = window_)
-    std::vector<Px> ring_;
-    std::size_t     head_   = 0;
-    std::size_t     filled_ = 0;
-    std::int64_t    sum_    = 0;
-    std::size_t     window_ = 32;
-
     double        last_score_ = 0.0;
     std::uint64_t ticks_seen_ = 0;
     std::optional<Signal> pending_;
@@ -132,7 +134,7 @@ private:
     std::size_t  gap_label_horizon_ = 0;
     std::int64_t gap_label_points_  = 1;
     std::uint64_t signal_seq_ = 0;     // number of signals emitted so far
-    std::vector<double> last_dev_;     // signed deviation (points) of latest tick
+    FeatureStore  store_;              // canonical 6-feature pipeline (M2)
 
     struct PendingLabel {
         std::uint64_t       resolve_at_tick = 0; // ticks_seen_ that resolves it
