@@ -970,8 +970,11 @@ int main(int argc, char** argv) {
         return ec ? std::string(".") : p.string();
     }();
     bool check_config = false;
+    bool print_effective = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-config") == 0) check_config = true;
+        if (std::strcmp(argv[i], "--print-effective") == 0)
+            print_effective = true;
     }
 
     // Desktop launcher symbol selection. `--symbol` picks one canonical entry
@@ -1009,6 +1012,7 @@ int main(int argc, char** argv) {
     bool risk_loaded = false;
     AppConfig         cfg    = load_app_config(cfg_path, &cfg_loaded);
     const RiskLimits  limits = load_risk_limits(risk_path, &risk_loaded);
+    bool cfix_sym_loaded = false; // --cfix-symbols applied
 
     // cFIX symbol-set override (UI editor): when --cfix-symbols=<path> is given
     // and the config is a cFIX quote mode, replace symbols/cfix_symbol (1:1
@@ -1069,6 +1073,7 @@ int main(int argc, char** argv) {
         cfg.symbols = names;
         cfg.cfix_symbol = ids;
         cfg.raw = overlay + cfg.raw;
+        cfix_sym_loaded = true;
         if (!check_config)
             std::printf("cfix symbols override: %zu symbol(s) from %s\n",
                         sym_rows.size(), cfix_sym_arg->c_str());
@@ -1272,11 +1277,13 @@ int main(int argc, char** argv) {
     // Connections window overrides (desktop UI -> engine). Passwords arrive
     // DPAPI-decrypted from %LOCALAPPDATA%\hft-platform\connections.json —
     // never from the repo config directory.
+    bool legacy_conns_used = false; // legacy connections.json supplied a host
     {
         const Connections conns = load_connections();
         const bool store = connections_store_exists();
         if (store && conns.cfix.host.empty() == false) {
             cfg.cfix_host           = conns.cfix.host;
+            legacy_conns_used       = true;
             cfg.cfix_quote_port     = static_cast<std::uint16_t>(
                 conns.cfix.use_ssl ? conns.cfix.port_ssl : conns.cfix.port_plain);
             // The UI's TLS switch is authoritative for BOTH FIX sessions:
@@ -1653,6 +1660,54 @@ int main(int argc, char** argv) {
     if (!wire_b.empty())
         std::printf("SYMBOL wire B: %s -> %s\n", wire_b.c_str(),
                     canonical_symbol.c_str());
+
+    // P2.1: explicit effective-config report. After every override layer has
+    // been applied, print the final value of the connection/critical fields and
+    // WHICH layer supplied it (config / cfix-symbols / legacy / profile / cli /
+    // override). This makes precedence visible so "a leftover value won" is
+    // never a silent surprise. `--print-effective` prints it then exits 0.
+    if (print_effective) {
+        const char* src_conn =
+            ctrade_loaded ? "profile(--ctrade-profile)"
+            : (legacy_conns_used ? "legacy(connections.json)" : "config");
+        const char* src_ports =
+            (mt5_a_loaded || mt4_a_loaded) ? "profile(--mt5/mt4-profile)"
+            : (legacy_conns_used ? "legacy(connections.json)" : "config");
+        const char* src_syms = cfix_sym_loaded ? "--cfix-symbols" : "config";
+        const char* src_wire_a = wire_a_arg ? "--wire-a"
+                                 : (wire_a.empty() ? "-" : "symbol_map");
+        std::printf("EFFECTIVE CONFIG (source in parentheses)\n");
+        std::printf("  mode          : %s\n", cfg.mode.c_str());
+        std::printf("  cfix host     : %s  (%s)\n", cfg.cfix_host.c_str(),
+                    src_conn);
+        std::printf("  cfix port     : %u  ssl=%d  (%s)\n",
+                    static_cast<unsigned>(cfg.cfix_quote_port),
+                    cfg.cfix_quote_ssl ? 1 : 0, src_conn);
+        std::printf("  cfix sender   : %s  (%s)\n",
+                    cfg.cfix_sender_comp_id.c_str(), src_conn);
+        std::printf("  cfix target   : %s  (%s)\n",
+                    cfg.cfix_target_comp_id.c_str(), src_conn);
+        std::printf("  cfix sub      : %s  (%s)\n",
+                    cfg.cfix_sender_sub_id.c_str(), src_conn);
+        std::printf("  cfix username : %s  (%s)\n",
+                    cfg.cfix_username.c_str(), src_conn);
+        std::printf("  slow port     : %u  ea port %u  (%s)\n",
+                    static_cast<unsigned>(cfg.slow_tcp_port),
+                    static_cast<unsigned>(cfg.ea_port), src_ports);
+        std::printf("  symbols       : %s  (%s)\n", cfg.symbols.c_str(),
+                    src_syms);
+        std::printf("  cfix_symbol   : %s  (%s)\n", cfg.cfix_symbol.c_str(),
+                    src_syms);
+        std::printf("  wire A        : %s  (%s)\n",
+                    wire_a.empty() ? "-" : wire_a.c_str(), src_wire_a);
+        std::printf("  strategy ovr  : %s\n",
+                    strategy_override_arg ? "applied" : "-");
+        std::printf("  presets       : %s\n",
+                    cfg.preset_autoload ? "autoload on" : "off");
+        std::printf("  password      : %s\n",
+                    cfg.cfix_password.empty() ? "missing" : "present");
+    }
+    if (print_effective && !check_config) return 0;
 
     // EA feeder for a leg: rename the terminal's wire symbol to the canonical
     // strategy symbol at ingest, so every downstream consumer (strategy, risk,
