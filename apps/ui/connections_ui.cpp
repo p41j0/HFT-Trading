@@ -1,6 +1,7 @@
 #include "connections_ui.hpp"
 
 #include "hft/config.hpp"
+#include "hft/config_schema.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/fix_username.hpp"
 #include "hft/fix_session.hpp"
@@ -3497,6 +3498,38 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
         if (error != nullptr)
             *error = "engine config not found: " + trim_copy(raw_cfg);
         return false;
+    }
+
+    // P1d: pre-START validation from the SAME schema the engine uses. Scalar
+    // range/enum violations block START (engine would exit 2); unknown keys are
+    // surfaced as a warning but do not block.
+    {
+        bool loaded_cfg = false;
+        const AppConfig pre = hft::load_app_config(cfg, &loaded_cfg);
+        if (loaded_cfg) {
+            std::string first;
+            std::size_t bad = 0;
+            for (const auto& v : hft::validate_cfg_scalars(pre.raw)) {
+                if (bad == 0) first = v.key + " " + v.message;
+                ++bad;
+            }
+            if (bad > 0) {
+                if (error != nullptr)
+                    *error = "config invalid (" + std::to_string(bad) +
+                             " field(s)): " + first +
+                             " — fix the config before START";
+                return false;
+            }
+            const auto unknown =
+                hft::lint_unknown_config_keys(pre.raw,
+                                              hft::cfg_symbol_names(pre.symbols));
+            if (!unknown.empty()) {
+                std::string msg = "config warning: unknown key(s)";
+                for (std::size_t i = 0; i < unknown.size() && i < 6; ++i)
+                    msg += " " + unknown[i];
+                notice(msg);
+            }
+        }
     }
 
     const ConfigSymbolInfo& sym_info = config_symbol_info(cfg);
