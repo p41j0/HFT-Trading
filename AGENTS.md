@@ -83,6 +83,37 @@ the MetaTrader EA, which cannot be tested in CI.
   `METRICS_TOKEN`, `HFT_ANCHOR_PRIVATE_KEY`. `--check-config` may only report
   `present|missing`, never the value.
 
+## Config precedence (one order, visible)
+
+A run's effective value is the result of these layers, applied in order (later
+wins), and it must be inspectable, never a silent surprise:
+
+1. `config/<file>.json` — baseline (repo config; **never modified by the UI**).
+2. `--cfix-symbols=<ini>` (UI symbol editor) — replaces `symbols`/`cfix_symbol`
+   + per-symbol economics for cfix mode.
+3. **Legacy** `%LOCALAPPDATA%\hft-platform\connections.json` — **DEPRECATED**.
+   Fills only domains a named profile does NOT cover (hftfeed always; cFIX/ports
+   only when no matching profile is selected). A chosen profile **wins**; a
+   stale demo host/username must not leak into a profile run.
+4. **Named profile** `--ctrade-profile` / `--mt5|mt4-profile-a|b` (UI Connections)
+   — authoritative for host/port/TLS/sender/target/sub/username/password and
+   the EA feeder/executor ports. Passwords are DPAPI, decrypted by ProfileStore;
+   never on argv.
+5. `--strategy-override=<ini>` — per-symbol strategy/risk thresholds.
+6. `preset_autoload` (`state/presets/*`) — restores per-symbol instances.
+
+Wire symbol: `--wire-a/--wire-b` **win** over `provider.<id>.symbol_map` /
+global `symbol_map`; venues A and B apply `symbol_map` symmetrically.
+
+Rules:
+- `hft_mvp --print-effective` prints the winning source of each connection
+  field (config / --cfix-symbols / legacy / profile / --wire / symbol_map).
+- `connections.json` is legacy: the UI no longer relies on it; do not add new
+  fields there. New account/credential data goes in named profiles
+  (`profiles/ctrade|mt5|mt4`).
+- Do not make the legacy layer override a selected profile, and do not let
+  `symbol_map` override an explicit `--wire`.
+
 ## Multi-asset correctness
 
 - Price increment is **per symbol**: `<SYM>.point` overrides the global

@@ -10,6 +10,23 @@ Naming convention: `<mode>_<venue-or-purpose>_<env>.json`
 - **venue/purpose**: what the pair is (e.g. `twoleg_mt5_mt5`, `multiasset`).
 - **env**: `live`, `test`, `drill`, `discover`, `replay`.
 
+## What actually wins at START (precedence)
+
+These files are the **baseline only**. At START the engine applies (later wins):
+1. this `${file}.json`,
+2. `--cfix-symbols=<ini>` (UI cFIX symbol editor),
+3. legacy `%LOCALAPPDATA%\hft-platform\connections.json` (DEPRECATED — only
+   fills domains a named profile does not cover; a selected profile wins),
+4. named profile `--ctrade-profile` / `--mt5|mt4-profile-a|b` (UI Connections:
+   host/port/TLS/sender/target/sub/username/password + EA ports),
+5. `--strategy-override=<ini>` (per-symbol thresholds),
+6. `state/presets/*` (preset_autoload).
+
+`--wire-a/--wire-b` beat `provider.<id>.symbol_map`. Run
+`hft_mvp --config=... --print-effective` to see the winning source of every
+connection field. So a value you "changed in the JSON" may be overridden by a
+profile or legacy store — `--print-effective` tells you which.
+
 ## Live / operational configs
 
 | File | Mode | Fast/quote | Slow/exec | Symbols | Notes |
