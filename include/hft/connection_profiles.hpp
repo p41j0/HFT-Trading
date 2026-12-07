@@ -49,6 +49,10 @@ struct CTradeProfile {
     std::string   sender_comp_id;
     std::string   target_comp_id = "cServer";
     std::string   sender_sub_id = "QUOTE";
+    // FIX tag 553 (Username = account id). Sent on Logon; must match the
+    // account the SenderCompID belongs to. Empty -> engine falls back to the
+    // config cfix_username.
+    std::string   username;
 };
 
 // Two named MT5/MT4 profiles can point at the same broker account. The engine

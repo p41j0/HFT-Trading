@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -981,7 +982,8 @@ bool ctrade_dirty() {
                p.password != d.password ||
                p.sender_comp_id != d.sender_comp_id ||
                p.target_comp_id != d.target_comp_id ||
-               p.sender_sub_id != d.sender_sub_id;
+               p.sender_sub_id != d.sender_sub_id ||
+               p.username != d.username || p.use_ssl != d.use_ssl;
     }
     return true;
 }
@@ -2439,7 +2441,11 @@ void draw_connector_registry_panel(ConnectorFamily family,
                                    ConnectorProtocol protocol_filter2,
                                    bool use_protocol_filter,
                                    const char* table_id, bool observer) {
-    if (!ImGui::CollapsingHeader("Connector registry (read-only)")) return;
+    // Unique header id per panel: cTrade draws two (Open API + FIX), and a
+    // repeated "Connector registry (read-only)" label collides in ImGui.
+    const std::string header = std::string("Connector registry (read-only)###") +
+                               (table_id != nullptr ? table_id : "reg");
+    if (!ImGui::CollapsingHeader(header.c_str())) return;
     std::vector<const ConnectorDescriptor*> rows;
     for (const auto& desc : connector_catalogue()) {
         if (desc.family != family) continue;
@@ -2972,12 +2978,23 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
     ImGui::Checkbox("Pass at START (--cfix-symbols)", &g_cfix_sym_override);
     ImGui::EndDisabled();
 
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
     if (ImGui::BeginTable("##cfs_tbl", 6,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_SizingFixedFit)) {
-        for (const char* c : {"symbol", "security id", "point", "contract",
-                              "max spread", ""})
-            ImGui::TableSetupColumn(c);
+                              ImGuiTableFlags_SizingFixedFit |
+                              ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY,
+                          ImVec2(avail.x > 0 ? avail.x : 0,
+                                 ImGui::GetTextLineHeightWithSpacing() * 12))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("symbol", ImGuiTableColumnFlags_WidthFixed, 96);
+        ImGui::TableSetupColumn("security id",
+                                ImGuiTableColumnFlags_WidthFixed, 96);
+        ImGui::TableSetupColumn("point", ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("contract",
+                                ImGuiTableColumnFlags_WidthFixed, 96);
+        ImGui::TableSetupColumn("max spread",
+                                ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 26);
         ImGui::TableHeadersRow();
         int remove_at = -1;
         for (int i = 0; i < static_cast<int>(g_cfix_sym_rows.size()); ++i) {
@@ -2985,28 +3002,28 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
             ImGui::TableNextRow();
             ImGui::PushID(i);
             ImGui::TableSetColumnIndex(0);
-            ImGui::SetNextItemWidth(90);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             char nb[24];
             std::snprintf(nb, sizeof(nb), "%s", r.name.c_str());
             if (ImGui::InputText("##n", nb, sizeof(nb)))
                 r.name = nb;
             ImGui::TableSetColumnIndex(1);
-            ImGui::SetNextItemWidth(70);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             char ib[16];
             std::snprintf(ib, sizeof(ib), "%s", r.security_id.c_str());
             if (ImGui::InputText("##i", ib, sizeof(ib))) r.security_id = ib;
             ImGui::TableSetColumnIndex(2);
-            ImGui::SetNextItemWidth(80);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             char pb[24];
             std::snprintf(pb, sizeof(pb), "%s", r.point.c_str());
             if (ImGui::InputText("##p", pb, sizeof(pb))) r.point = pb;
             ImGui::TableSetColumnIndex(3);
-            ImGui::SetNextItemWidth(90);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             char cb[24];
             std::snprintf(cb, sizeof(cb), "%s", r.contract_size.c_str());
             if (ImGui::InputText("##c", cb, sizeof(cb))) r.contract_size = cb;
             ImGui::TableSetColumnIndex(4);
-            ImGui::SetNextItemWidth(80);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             char mb[24];
             std::snprintf(mb, sizeof(mb), "%s", r.max_spread_points.c_str());
             if (ImGui::InputText("##m", mb, sizeof(mb)))
@@ -3047,8 +3064,9 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     input_text_field("SenderCompID", "##ct_sender", p.sender_comp_id);
     input_text_field("TargetCompID", "##ct_target", p.target_comp_id);
     input_text_field("SenderSubID", "##ct_sub", p.sender_sub_id);
-    ImGui::TextDisabled("Username (553) comes from the engine config "
-                        "cfix_username.");
+    input_text_field("Username (553)", "##ct_user", p.username);
+    ImGui::TextDisabled("553 must match the account the SenderCompID belongs "
+                        "to; used for the live Logon.");
     ImGui::TextDisabled("The order venue still uses SenderSubID=TRADE.");
     ImGui::TextDisabled(p.use_ssl
                             ? "Implicit TLS; cFIX demo TLS port 5211."

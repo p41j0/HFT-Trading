@@ -342,7 +342,8 @@ std::string serialize_ctrade(const CTradeProfile& p, bool& ok) {
         << "\",\n"
         << "  \"target_comp_id\": \"" << json_escape(p.target_comp_id)
         << "\",\n"
-        << "  \"sender_sub_id\": \"" << json_escape(p.sender_sub_id) << "\"\n"
+        << "  \"sender_sub_id\": \"" << json_escape(p.sender_sub_id) << "\",\n"
+        << "  \"username\": \"" << json_escape(p.username) << "\"\n"
         << "}\n";
     return out.str();
 }
@@ -438,8 +439,9 @@ bool parse_ctrade(const std::string& body, CTradeProfile& out,
     read_bool_field(body, "use_ssl", out.use_ssl);
     read_string_field(body, "sender_comp_id", out.sender_comp_id);
     read_string_field(body, "target_comp_id", out.target_comp_id);
-    read_string_field(body, "sender_sub_id", out.sender_sub_id);
-    if (out.target_comp_id.empty()) out.target_comp_id = "cServer";
+        read_string_field(body, "sender_sub_id", out.sender_sub_id);
+        read_string_field(body, "username", out.username);
+        if (out.target_comp_id.empty()) out.target_comp_id = "cServer";
     if (out.sender_sub_id.empty()) out.sender_sub_id = "QUOTE";
     if (out.sender_comp_id.empty()) {
         set_error(error, "cTrade profile has no SenderCompID");

@@ -1379,6 +1379,10 @@ int main(int argc, char** argv) {
         cfg.cfix_target_comp_id = ctrade_profile.target_comp_id;
         cfg.cfix_sender_sub_id  = ctrade_profile.sender_sub_id;
         cfg.cfix_password       = ctrade_profile.password;
+        // Tag 553 must match the profile's account; the config value is the
+        // demo default and would otherwise be sent against a live SenderCompID.
+        if (!ctrade_profile.username.empty())
+            cfg.cfix_username = ctrade_profile.username;
         ctrade_loaded           = true;
     }
     if (mt4_a_arg) {
