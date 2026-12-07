@@ -19,6 +19,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <atomic>
+#include <fstream>
+#include <mutex>
+#include <thread>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -800,18 +804,29 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
                          bool* ok) {
     out->clear();
     *ok = false;
+    // Mirror everything to state/fix_probe.log so the outcome can be inspected
+    // even if the UI widget is not visible (and to self-diagnose).
+    std::ofstream log("state/fix_probe.log", std::ios::trunc);
+    const auto note = [&](const std::string& s) {
+        *out += s;
+        if (log) log << s << "\n";
+    };
+    note("target " + p.host + ":" + std::to_string(p.port) +
+         " sender=" + p.sender_comp_id + " sub=" + p.sender_sub_id +
+         " user=" + p.username + " pw=" +
+         (p.password.empty() ? "missing" : "present"));
     if (p.host.empty() || p.port == 0) {
-        *out = "host/port not set";
+        note("host/port not set");
         return false;
     }
     hft::TlsSocket tls;
     std::string terr;
     if (!tls.connect(p.host, static_cast<std::uint16_t>(p.port),
                      hft::TlsVersion::Tls12, &terr)) {
-        *out = "TLS FAIL " + p.host + ":" + std::to_string(p.port) +
-               " (" + terr + ")";
+        note("TLS FAIL (" + terr + ")");
         return false;
     }
+    note("TLS OK; logon sent");
     std::vector<std::string> f = {"8=FIX.4.4", "35=A",
                                   "49=" + p.sender_comp_id,
                                   "56=" + p.target_comp_id,
@@ -821,7 +836,7 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
     if (!p.password.empty()) f.push_back("554=" + p.password);
     const std::string frame = hft::FixCodec::encode_frame("FIX.4.4", f);
     if (!tls.send_all(frame.data(), frame.size())) {
-        *out = "TLS OK, but LOGON send failed";
+        note("LOGON send failed");
         return false;
     }
     hft::FixCodec codec;
@@ -829,13 +844,13 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
     const DWORD deadline = GetTickCount() + 4000;
     for (;;) {
         if (GetTickCount() > deadline) {
-            *out = "TLS OK; LOGON TIMEOUT (no reply in 4 s)";
+            note("LOGON TIMEOUT (no reply in 4 s)");
             tls.close();
             return true;
         }
         const int n = tls.recv(buf, sizeof(buf));
-        if (n < 0) { // closed
-            *out = "TLS OK; connection closed before a FIX reply";
+        if (n < 0) {
+            note("connection closed before a FIX reply");
             tls.close();
             return true;
         }
@@ -846,7 +861,6 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
         std::vector<std::string> frames;
         codec.extract_frames(buf, static_cast<std::size_t>(n), frames);
         for (const auto& fr : frames) {
-            // Redact 554 value before showing.
             std::string shown = fr;
             std::size_t q = shown.find("554=");
             if (q != std::string::npos) {
@@ -856,19 +870,65 @@ bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
             }
             if (fr.find("35=A") != std::string::npos) {
                 *ok = true;
-                *out = "LOGON OK (server 35=A).\n" + shown;
+                note("LOGON OK (server 35=A).\n" + shown);
                 tls.close();
                 return true;
             }
             if (fr.find("35=5") != std::string::npos ||
                 fr.find("35=3") != std::string::npos) {
-                *out = "LOGON REJECTED.\n" + shown;
+                note("LOGON REJECTED.\n" + shown);
                 tls.close();
                 return true;
             }
         }
     }
 }
+
+// --- Async wrapper: run the probe off the UI thread -------------------------
+std::mutex                  g_fixlog_mu;
+std::atomic<bool>           g_fixlog_running{false};
+std::atomic<bool>           g_fixlog_done{false};
+bool                        g_fixlog_ok = false;
+std::string                 g_fixlog_out;
+std::thread                 g_fixlog_thread;
+
+void start_fix_logon_probe(const CTradeProfile& p) {
+    if (g_fixlog_running.load()) return; // one at a time
+    {
+        std::lock_guard<std::mutex> lk(g_fixlog_mu);
+        g_fixlog_out.clear();
+        g_fixlog_ok = false;
+        g_fixlog_done = false;
+    }
+    g_fixlog_running = true;
+    if (g_fixlog_thread.joinable()) g_fixlog_thread.join();
+    g_fixlog_thread = std::thread([p]() {
+        std::string out;
+        bool ok = false;
+        run_fix_logon_probe(p, &out, &ok);
+        {
+            std::lock_guard<std::mutex> lk(g_fixlog_mu);
+            g_fixlog_out = std::move(out);
+            g_fixlog_ok = ok;
+            g_fixlog_done = true;
+        }
+        g_fixlog_running = false;
+    });
+}
+
+// Poll from the draw loop: move a finished probe's result into the UI state.
+void poll_fix_logon_probe() {
+    if (!g_fixlog_done.load()) return;
+    std::lock_guard<std::mutex> lk(g_fixlog_mu);
+    if (!g_fixlog_done.load()) return; // re-check under lock
+    g_ct_probe_state = g_fixlog_ok ? 1 : 3;
+    g_ct_probe_text =
+        g_fixlog_ok ? "FIX logon OK (server accepted 35=A)"
+                    : "FIX logon failed (see output)";
+    g_ct_probe_detail = g_fixlog_out;
+    g_fixlog_done = false;
+}
+
 
 void section_label(const char* text) {
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s", text);
@@ -3197,29 +3257,34 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
         g_ct_probe_text = detail;
     }
     ImGui::SameLine();
-    if (ImGui::Button("Test FIX logon##ct_logon", ImVec2(120.0f, 30.0f))) {
-        std::string out_text;
-        bool ok = false;
-        run_fix_logon_probe(p, &out_text, &ok);
-        g_ct_probe_state = ok ? 1 : 3;
-        g_ct_probe_text = ok ? "FIX logon OK (server accepted 35=A)"
-                             : "FIX logon failed (see output)";
-        g_ct_probe_detail = out_text;
+    ImGui::BeginDisabled(g_fixlog_running.load());
+    if (ImGui::Button(g_fixlog_running.load() ? "Testing…##ct_logon"
+                                              : "Test FIX logon##ct_logon",
+                      ImVec2(130.0f, 30.0f))) {
+        start_fix_logon_probe(p);
+        g_ct_probe_state = 2; // "running"
+        g_ct_probe_text = "FIX logon test running in background…";
+        g_ct_probe_detail.clear();
     }
+    ImGui::EndDisabled();
+    poll_fix_logon_probe();
     ImGui::EndDisabled();
     ImGui::Spacing();
     if (g_ct_probe_state != 0) {
-        text_colored(g_ct_probe_state == 1 ? kPositive : kNegative,
-                     g_ct_probe_text);
+        const ImU32 col = g_ct_probe_state == 1
+                              ? kPositive
+                              : (g_ct_probe_state == 2 ? kMuted : kNegative);
+        text_colored(col, g_ct_probe_text);
         if (!g_ct_probe_detail.empty()) {
             ImGui::BeginChild("##ct_logon_out", ImVec2(0, 90), true);
             ImGui::TextUnformatted(g_ct_probe_detail.c_str());
             ImGui::EndChild();
         }
         ImGui::TextDisabled(
-            "Test TCP checks reachability only. Test FIX logon sends a real "
-            "Logon (TLS 5211, password via child env) and shows the server's "
-            "58= reason (e.g. RET_ACCOUNT_DISABLED) without opening a session.");
+            "Test TCP: reachability only. Test FIX logon: real Logon over TLS "
+            "on a background thread (password in-process, never on the command "
+            "line) showing the server 58= reason; no trading session opens. "
+            "Full log: state/fix_probe.log.");
     }
     if (!g_ctrade_edit.is_new) {
         text_colored(kMuted, "Editing: " + g_ctrade_edit.original);
