@@ -61,7 +61,7 @@
   "ticks_dir": "ticks",
   "exit_mode": "tpsl",
   "XAUUSD.engines": "momentum",
-  "XAUUSD.point": 0.01,
+  "XAUUSD.point": 0.001,
   "XAUUSD.contract_size": 100,
   "XAUUSD.venue_contract_sizes": "2:100",
   "XAUUSD.max_spread_points": 150,
@@ -111,3 +111,4 @@
   "ETHUSD.venue_contract_sizes": "2:1",
   "ETHUSD.max_spread_points": 1500
 }
+

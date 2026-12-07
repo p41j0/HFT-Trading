@@ -70,6 +70,11 @@ input string InpAuthToken      = "";          // Shared token sent as AUTH|token
 #define RX_LIMIT  65536
 
 int      g_socket        = -1;
+// L1: per-command timing for the blank-spot report. Set when an ORDER/CLOSE
+// line is parsed; SendReport uses them for acc_dt/deal_dt/acc_px.
+uint     g_recv_ms       = 0;
+uint     g_req_ms        = 0;
+double   g_req_px        = 0.0;
 bool     g_wsa_ready     = false;
 uint     g_last_attempt  = 0;
 string   g_trade_symbol  = "";
@@ -512,15 +517,29 @@ void SendReport(const long cmd_id, const string status, const double lots,
   {
    if(g_socket < 0)
       return;
-   // L1: append EA-relative timing deltas. MT4 OrderSend is synchronous, so
-   // the "accepted -> deal" split does not exist (acc_dt is always 0); the two
-   // trailing fields keep the frame shape identical to MT5 and read as 0 to an
-   // older engine. The engine treats 0 as "not reported (sync)".
+   // L1 blank-spot timing. MT4 OrderSend is synchronous, so accept and deal
+   // coincide: acc_dt = deal_dt = (now - ORDER received) while the order was in
+   // flight, and acc_px carries the requested price so the engine can show the
+   // send->deal slip and the total time even without an accept/deal split.
+   long acc_dt  = 0;
+   long deal_dt = 0;
+   double accPx = 0.0;
+   if(g_recv_ms != 0 && (status == "FILLED" || status == "REJECTED" ||
+                         status == "CANCELLED"))
+     {
+      const uint now = GetTickCount();
+      deal_dt = (long)(now - g_recv_ms);
+      acc_dt  = deal_dt; // synchronous: no separate accept->deal window
+      accPx   = g_req_px;
+     }
    const string frame = "REPORT|" + IntegerToString(cmd_id) + "|" +
                         status + "|" + DoubleToString(lots, 2) + "|" +
                         DoubleToString(price, 8) + "|" +
                         IntegerToString(position_ticket) + "|" +
-                        DoubleToString(position_lots, 2) + "|0|0\n";
+                        DoubleToString(position_lots, 2) + "|" +
+                        IntegerToString(acc_dt) + "|" +
+                        IntegerToString(deal_dt) + "|" +
+                        DoubleToString(accPx, 8) + "\n";
    SendFrame(frame);
   }
 
@@ -810,6 +829,7 @@ void HandleOpen(const long cmd_id, const string side, const string sym,
 
    const int ticket = OrderSend(sym, type, norm, price, slip, 0, 0,
                                 comment, magic, 0, clrWhite);
+   g_req_px = price; // L1: requested/accepted price for the latency report
    if(ticket <= 0)
      {
       const int err = GetLastError();
@@ -1353,6 +1373,9 @@ void PollPending()
 //-------------------------------------------------------------------
 void HandleCommand(const string line)
   {
+   const uint tRecv0 = GetTickCount(); // L1: ORDER/CLOSE received by the EA
+   g_recv_ms = tRecv0;
+   g_req_px  = 0.0;
    const int n = SplitFields(line);
    if(n < 1)
       return;
