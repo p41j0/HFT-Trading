@@ -74,6 +74,7 @@ int      g_socket        = -1;
 // line is parsed; SendReport uses them for acc_dt/deal_dt/acc_px.
 uint     g_recv_ms       = 0;
 uint     g_req_ms        = 0;
+uint     g_send_ms       = 0;   // just before OrderSend/OrderClose (submitted)
 double   g_req_px        = 0.0;
 bool     g_wsa_ready     = false;
 uint     g_last_attempt  = 0;
@@ -517,10 +518,11 @@ void SendReport(const long cmd_id, const string status, const double lots,
   {
    if(g_socket < 0)
       return;
-   // L1 blank-spot timing. MT4 OrderSend is synchronous, so accept and deal
-   // coincide: acc_dt = deal_dt = (now - ORDER received) while the order was in
-   // flight, and acc_px carries the requested price so the engine can show the
-   // send->deal slip and the total time even without an accept/deal split.
+   // L1 blank-spot timing. MT4 OrderSend/OrderClose is synchronous but BLOCKS
+   // for the broker round trip (the journal shows close->closed ~150 ms). So:
+   //   acc_dt  = submit - received   (EA handling before the call)
+   //   deal_dt = return - received   (whole call returned / deal known)
+   //   blank   = deal_dt - acc_dt    (time the broker call itself took)
    long acc_dt  = 0;
    long deal_dt = 0;
    double accPx = 0.0;
@@ -529,7 +531,7 @@ void SendReport(const long cmd_id, const string status, const double lots,
      {
       const uint now = GetTickCount();
       deal_dt = (long)(now - g_recv_ms);
-      acc_dt  = deal_dt; // synchronous: no separate accept->deal window
+      acc_dt  = g_send_ms >= g_recv_ms ? (long)(g_send_ms - g_recv_ms) : 0;
       accPx   = g_req_px;
      }
    const string frame = "REPORT|" + IntegerToString(cmd_id) + "|" +
@@ -830,6 +832,7 @@ void HandleOpen(const long cmd_id, const string side, const string sym,
    const int ticket = OrderSend(sym, type, norm, price, slip, 0, 0,
                                 comment, magic, 0, clrWhite);
    g_req_px = price; // L1: requested/accepted price for the latency report
+   g_send_ms = GetTickCount(); // L1: submit time (start of the broker call)
    if(ticket <= 0)
      {
       const int err = GetLastError();
@@ -938,6 +941,7 @@ void HandleClose(const long cmd_id, const string sym, const double lots,
      }
 
    g_req_px = reqPrice; // L1: requested close price for the latency report
+   g_send_ms = GetTickCount(); // L1: submit time (start of the broker call)
    if(!OrderClose((int)actual_ticket, lots, reqPrice, slip, clrWhite))
      {
       const int err = GetLastError();
