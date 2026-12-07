@@ -11,6 +11,15 @@
 //   5 current spread in points
 // The compute path is a few arithmetic ops; the roadmap KPI is <2 us and the
 // benchmark suite asserts the budget on the build machine.
+//
+// Window: the rolling mean/back-references use `window` ticks (default 64,
+// clamped to [8, kMaxWindow]). A strategy may size it to its own horizon.
+//
+// Warmup correctness: while the ring is not yet full, a back-reference `k`
+// ticks is only valid when `k < count_`. Earlier this only rejected `k >
+// count_`, so `ago(1)` on the very first tick read an unwritten slot (0) and
+// reported a huge momentum of `(mid - 0) / point_px` — a spurious signal
+// spike at startup. The guard is now `k >= count_` and such features are 0.
 #include "types.hpp"
 
 #include <array>
@@ -20,16 +29,28 @@ namespace hft {
 
 class FeatureStore {
 public:
-    static constexpr std::size_t kWindow = 64;
-    static constexpr std::size_t kCount  = 6;
+    static constexpr std::size_t kMaxWindow = 256;
+    static constexpr std::size_t kCount     = 6;
+
+    explicit FeatureStore(std::size_t window = 64) {
+        set_window(window);
+        reset();
+    }
+
+    void set_window(std::size_t window) {
+        window_ = window < 8 ? 8 : (window > kMaxWindow ? kMaxWindow : window);
+        reset();
+    }
+
+    std::size_t window() const noexcept { return window_; }
 
     void reset() {
         count_ = 0;
         idx_ = 0;
-        sum_ = 0;
+        sum_ = 0.0;
         prev_mid_ = 0;
         spread_ = 0;
-        direction_ = 0;
+        direction_ = 0.0;
         mids_.fill(0);
     }
 
@@ -43,16 +64,16 @@ public:
         }
         prev_mid_ = mid;
         spread_ = ask - bid;
-        if (count_ < kWindow) {
+        if (count_ < window_) {
             mids_[count_] = mid;
             sum_ += static_cast<double>(mid);
             ++count_;
-            idx_ = count_ % kWindow;
+            idx_ = count_ % window_;
         } else {
             sum_ -= static_cast<double>(mids_[idx_]);
             mids_[idx_] = mid;
             sum_ += static_cast<double>(mid);
-            idx_ = (idx_ + 1) % kWindow;
+            idx_ = (idx_ + 1) % window_;
         }
     }
 
@@ -67,13 +88,15 @@ public:
         for (std::size_t i = 0; i < kCount; ++i) out[i] = 0.0;
         if (count_ == 0) return 0;
         const double mean = mean_mid();
-        const std::size_t last_pos = (idx_ + kWindow - 1) % kWindow;
+        const std::size_t last_pos = (idx_ + window_ - 1) % window_;
         const Px last = mids_[last_pos];
         out[0] = static_cast<double>(last - static_cast<Px>(mean)) /
                  static_cast<double>(point_px_);
+        // `ago(k)` = signed move over k ticks. Valid only once at least k+1
+        // ticks are buffered (i.e. k < count_); otherwise neutral 0.
         const auto ago = [&](std::size_t k) -> double {
-            const std::size_t pos = (last_pos + kWindow - k) % kWindow;
-            if (k > count_) return 0.0;
+            if (k >= count_) return 0.0;
+            const std::size_t pos = (last_pos + window_ - k) % window_;
             return static_cast<double>(last - mids_[pos]) /
                    static_cast<double>(point_px_);
         };
@@ -88,9 +111,10 @@ public:
     std::size_t count() const noexcept { return count_; }
 
 private:
-    std::array<Px, kWindow> mids_{};
+    std::array<Px, kMaxWindow> mids_{};
     std::size_t count_ = 0;
     std::size_t idx_ = 0;
+    std::size_t window_ = 64;
     double sum_ = 0.0;
     Px prev_mid_ = 0;
     Px spread_ = 0;

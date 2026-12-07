@@ -406,6 +406,27 @@ int main() {
         CHECK(f[4] == 1.0);  // last direction up
         CHECK(std::fabs(f[5] - 1.0) < 1e-9); // spread 10 px / point 1000 = 1 pt
 
+        // Warmup correctness: with a single tick, every back-reference is
+        // invalid and must be neutral 0 — not (mid-0)/point from an unwritten
+        // slot (the C4996-adjacent ago(k) guard bug that spiked startup).
+        {
+            FeatureStore warm(64);
+            warm.on_tick(1084550000 - 500, 1084550000 + 500, pt);
+            double g[FeatureStore::kCount] = {};
+            CHECK(warm.features(g) == FeatureStore::kCount);
+            CHECK(std::fabs(g[0]) < 1.0);  // deviation ~0 on first tick
+            CHECK(std::fabs(g[1]) < 1e-9); // 1-tick momentum neutral
+            CHECK(std::fabs(g[2]) < 1e-9); // 3-tick momentum neutral
+            CHECK(std::fabs(g[3]) < 1e-9); // 7-tick momentum neutral
+        }
+        // Runtime window sizing (roadmap KPIs use it; strategy horizon uses it).
+        {
+            FeatureStore small(16);
+            CHECK(small.window() == 16);
+            FeatureStore clamped(4); // below kMinWindow -> 8
+            CHECK(clamped.window() == 8);
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
         volatile double sink = 0;
         Px mid = 1084550000;
