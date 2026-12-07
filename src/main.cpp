@@ -4306,6 +4306,9 @@ int main(int argc, char** argv) {
     std::unordered_map<std::uint64_t, double> order_edge;   // S10: signal edge pts per id
     std::unordered_map<std::uint64_t, Side> order_side;     // signal side per id
     std::unordered_map<std::uint64_t, bool> order_is_exit;  // true = close leg
+    // Authoritative order-type label captured at send time (no report-time
+    // fallback): buy-open / sell-open / buy-close / sell-close.
+    std::unordered_map<std::uint64_t, const char*> order_type;
     std::map<std::pair<std::uint32_t, std::uint64_t>, ProtectState>
         protections; // S8: (executor venue, position ticket) -> bracket
     hft::DrawdownGuard dd_guard;
@@ -5037,6 +5040,11 @@ int main(int argc, char** argv) {
             order_ref[id] = expected;
             order_side[id] = o.side;
             order_is_exit[id] = o.position_id != 0; // close leg vs entry
+            order_type[id] = o.side == Side::Buy
+                                 ? (o.position_id != 0 ? "buy-close"
+                                                       : "buy-open")
+                                 : (o.position_id != 0 ? "sell-close"
+                                                       : "sell-open");
             order_venue_of[id] = o.venue_id;
             venue_stats[o.venue_id].orders++;
             if (trace) trace->on_order(id, e->name, o, now_ns());
@@ -6775,6 +6783,12 @@ int main(int argc, char** argv) {
                 const auto oref = order_ref.find(rep->client_order_id);
                 const auto oside = order_side.find(rep->client_order_id);
                 const Side osd = oside != order_side.end() ? oside->second : eng->keeper.side();
+                // Capture the order-type label NOW (the maps are erased before
+                // the latency block runs): authoritative side+entry/exit from
+                // send time, never a report-time guess.
+                const auto ot_it = order_type.find(rep->client_order_id);
+                const char* otype_label =
+                    ot_it != order_type.end() ? ot_it->second : "-";
                 const Px report_ref_px =
                     oref != order_ref.end() ? oref->second : 0;
                 const auto oedge = order_edge.find(rep->client_order_id);
@@ -6826,6 +6840,7 @@ int main(int argc, char** argv) {
                 }
                 order_ref.erase(rep->client_order_id);
                 order_side.erase(rep->client_order_id);
+                order_type.erase(rep->client_order_id);
                 order_edge.erase(rep->client_order_id);
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
@@ -6906,16 +6921,9 @@ int main(int argc, char** argv) {
                     const Px send_px = report_ref_px;
                     const Px acc_px = rep->ea_acc_px;
                     const Px deal_px = rep->avg_price;
-                    // Order type label: buy/sell x open/close (which side the
-                    // fill was and whether it opened or closed exposure).
-                    const auto oexit = order_is_exit.find(rep->client_order_id);
-                    const bool is_close_leg =
-                        oexit != order_is_exit.end() ? oexit->second : false;
-                    const char* otype = osd == Side::Buy
-                                            ? (is_close_leg ? "buy-close"
-                                                            : "buy-open")
-                                            : (is_close_leg ? "sell-close"
-                                                            : "sell-open");
+                    // Order type label captured at send time (authoritative):
+                    // the per-order side/exit, not a report-time guess.
+                    const char* otype = otype_label;
                     // Side-aware slip: positive = adverse (paid more on a buy /
                     // received less on a sell). Without this, buy and sell rows
                     // mix signs and look random. Skipped when a price is 0 (no
