@@ -7198,10 +7198,18 @@ int main(int argc, char** argv) {
                 }
 
                 // --- Online Learning Feedback Integration ---
-                // Capture the ML entry (score + REAL feature vector) when the
-                // order fills, keyed by position_id so the closing fill of the
-                // same position can update from exactly these features.
-                if ((std::strcmp(rep->status, "FILLED") == 0 ||
+                // Capture the ML entry (score + REAL feature vector) ONLY on an
+                // ENTRY fill. A close fill reports the SAME position_id on MT5
+                // (DEAL_POSITION_ID) and is bound to this engine, so without
+                // this gate it would overwrite the stored entry vector with
+                // exit-time features before the update below reads it. The
+                // entry/exit label is fixed at send time (order_type), never a
+                // report-time guess.
+                const bool ml_entry_fill =
+                    std::strcmp(otype_label, "buy-open") == 0 ||
+                    std::strcmp(otype_label, "sell-open") == 0;
+                if (ml_entry_fill &&
+                    (std::strcmp(rep->status, "FILLED") == 0 ||
                      std::strcmp(rep->status, "PARTIAL_FILL") == 0) &&
                     rep->position_id != 0) {
                     const auto it = order_owner_.find(rep->client_order_id);
