@@ -94,6 +94,7 @@ int                         g_mt4_probe_state = 0;
 std::string                 g_mt4_probe_text;
 int                         g_ct_probe_state = 0;
 std::string                 g_ct_probe_text;
+std::string                 g_ct_probe_detail;  // full logon probe output
 
 // cFIX symbols editor (runtime override -> state/cfix_symbols.ini -> engine
 // --cfix-symbols). Loaded from the selected strategy config on demand; never
@@ -786,6 +787,108 @@ bool tcp_v4_reachable(const std::string& host, std::uint16_t port,
     *detail = ok ? "TCP connect ok; TLS and FIX logon not tested"
                  : "TCP connect failed or timed out";
     return ok;
+}
+
+// Run hft_tls_probe.exe (next to hft_ui.exe) for a real TLS + FIX Logon check
+// against the profile, WITHOUT opening a trading session. The password is
+// passed via a child-only environment variable (never on the command line, so
+// it does not show in the process list). Returns the probe's output text and
+// sets `ok` true only when the server answered Logon (35=A).
+bool run_fix_logon_probe(const CTradeProfile& p, std::string* out,
+                         bool* ok) {
+    out->clear();
+    *ok = false;
+    if (p.host.empty() || p.port == 0) {
+        *out = "host/port not set";
+        return false;
+    }
+    // Locate hft_tls_probe.exe next to this executable.
+    char self[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, self, MAX_PATH) == 0) {
+        *out = "cannot locate own path";
+        return false;
+    }
+    std::filesystem::path dir = std::filesystem::path(self).parent_path();
+    const std::filesystem::path probe = dir / "hft_tls_probe.exe";
+    if (!std::filesystem::exists(probe)) {
+        *out = "hft_tls_probe.exe not found next to hft_ui.exe";
+        return false;
+    }
+    // Child-only password env var (unique name; removed after the run).
+    const std::string env_name =
+        "HFT_PROBE_PW_" + std::to_string(GetCurrentProcessId());
+    const bool had_pw = !p.password.empty();
+    if (had_pw)
+        SetEnvironmentVariableA(env_name.c_str(), p.password.c_str());
+
+    std::string cmd = "\"" + probe.string() + "\" \"" + p.host + "\" " +
+                      std::to_string(p.port) + " --logon" +
+                      " --sender=" + p.sender_comp_id +
+                      " --target=" + p.target_comp_id +
+                      " --sub=" + p.sender_sub_id;
+    if (!p.username.empty()) cmd += " --username=" + p.username;
+    if (had_pw) cmd += " --env-password=" + env_name;
+    if (!p.use_ssl)
+        *out = "(profile is plain TCP; this probe uses TLS — use port 5211)\n";
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rpipe = nullptr, wpipe = nullptr;
+    if (!CreatePipe(&rpipe, &wpipe, &sa, 0)) {
+        if (had_pw) SetEnvironmentVariableA(env_name.c_str(), nullptr);
+        *out = "CreatePipe failed";
+        return false;
+    }
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wpipe;
+    si.hStdError = wpipe;
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back('\0');
+    const BOOL created = CreateProcessA(
+        probe.string().c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE, 0,
+        nullptr, nullptr, &si, &pi);
+    CloseHandle(wpipe);
+    if (had_pw) SetEnvironmentVariableA(env_name.c_str(), nullptr);
+    if (!created) {
+        CloseHandle(rpipe);
+        *out = "CreateProcess failed (error " +
+               std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    // Read output (bounded, ~5 s).
+    char buf[4096];
+    DWORD avail = 0;
+    const DWORD deadline = GetTickCount() + 5000;
+    for (;;) {
+        if (GetTickCount() > deadline) break;
+        if (PeekNamedPipe(rpipe, nullptr, 0, nullptr, &avail, nullptr) &&
+            avail > 0) {
+            DWORD nread = 0;
+            if (!ReadFile(rpipe, buf, sizeof(buf) - 1, &nread, nullptr) ||
+                nread == 0)
+                break;
+            buf[nread] = '\0';
+            out->append(buf, nread);
+        } else {
+            if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {
+                // process ended: drain remaining
+                if (PeekNamedPipe(rpipe, nullptr, 0, nullptr, &avail, nullptr) &&
+                    avail > 0)
+                    continue;
+                break;
+            }
+        }
+    }
+    WaitForSingleObject(pi.hProcess, 2000);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rpipe);
+    *ok = out->find("LOGON OK") != std::string::npos;
+    return true;
 }
 
 void section_label(const char* text) {
@@ -3114,13 +3217,30 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
         g_ct_probe_state = ok ? 1 : 3;
         g_ct_probe_text = detail;
     }
+    ImGui::SameLine();
+    if (ImGui::Button("Test FIX logon##ct_logon", ImVec2(120.0f, 30.0f))) {
+        std::string out_text;
+        bool ok = false;
+        run_fix_logon_probe(p, &out_text, &ok);
+        g_ct_probe_state = ok ? 1 : 3;
+        g_ct_probe_text = ok ? "FIX logon OK (server accepted 35=A)"
+                             : "FIX logon failed (see output)";
+        g_ct_probe_detail = out_text;
+    }
     ImGui::EndDisabled();
     ImGui::Spacing();
     if (g_ct_probe_state != 0) {
         text_colored(g_ct_probe_state == 1 ? kPositive : kNegative,
                      g_ct_probe_text);
+        if (!g_ct_probe_detail.empty()) {
+            ImGui::BeginChild("##ct_logon_out", ImVec2(0, 90), true);
+            ImGui::TextUnformatted(g_ct_probe_detail.c_str());
+            ImGui::EndChild();
+        }
         ImGui::TextDisabled(
-            "Plain TCP probe only; no FIX logon or password was sent.");
+            "Test TCP checks reachability only. Test FIX logon sends a real "
+            "Logon (TLS 5211, password via child env) and shows the server's "
+            "58= reason (e.g. RET_ACCOUNT_DISABLED) without opening a session.");
     }
     if (!g_ctrade_edit.is_new) {
         text_colored(kMuted, "Editing: " + g_ctrade_edit.original);

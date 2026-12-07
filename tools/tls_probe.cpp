@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     bool        logon      = false;
     std::string sender     = "PROBE";
     std::string target     = "cServer";
+    std::string sub        = "QUOTE";
     std::string username;
     const char* env_pw_var = nullptr;
     for (int i = 3; i < argc; ++i) {
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
         if (a == "--logon") logon = true;
         else if (a.rfind("--sender=", 0) == 0) sender = a.substr(9);
         else if (a.rfind("--target=", 0) == 0) target = a.substr(9);
+        else if (a.rfind("--sub=", 0) == 0) sub = a.substr(6);
         else if (a.rfind("--username=", 0) == 0) username = a.substr(11);
         else if (a.rfind("--env-password=", 0) == 0)
             env_pw_var = argv[i] + 15;
@@ -89,6 +91,7 @@ int main(int argc, char** argv) {
                                   "98=0",
                                   "108=30",
                                   "141=Y"};
+    if (!sub.empty()) f.push_back("50=" + sub);
     if (!username.empty()) f.push_back("553=" + username);
     if (env_pw_var != nullptr) {
         const char* pw = std::getenv(env_pw_var);
