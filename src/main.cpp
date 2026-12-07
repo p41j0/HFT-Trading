@@ -1281,7 +1281,16 @@ int main(int argc, char** argv) {
     {
         const Connections conns = load_connections();
         const bool store = connections_store_exists();
-        if (store && conns.cfix.host.empty() == false) {
+        // P2.2 precedence: a named profile (--ctrade-profile / --mt5|mt4-profile)
+        // WINS over the legacy single-profile store. The legacy connections.json
+        // must never bleed a stale host/username/port into a run that explicitly
+        // selects a profile. It still fills domains with no profile (hftfeed, or
+        // everything when no profile is chosen) for backward compatibility.
+        const bool cfix_from_profile = ctrade_arg.has_value();
+        const bool ports_from_profile =
+            mt5_a_arg.has_value() || mt4_a_arg.has_value();
+        if (store && !cfix_from_profile &&
+            conns.cfix.host.empty() == false) {
             cfg.cfix_host           = conns.cfix.host;
             legacy_conns_used       = true;
             cfg.cfix_quote_port     = static_cast<std::uint16_t>(
@@ -1295,9 +1304,12 @@ int main(int argc, char** argv) {
                 cfg.cfix_sender_comp_id = conns.cfix.sender_comp_id;
             cfg.cfix_target_comp_id = conns.cfix.target_comp_id;
         }
-        cfg.cfix_password = conns.cfix.password; // may be empty
-        if (store && conns.mt5.feeder_port != 0) cfg.slow_tcp_port = conns.mt5.feeder_port;
-        if (store && conns.mt5.executor_port != 0) cfg.ea_port = conns.mt5.executor_port;
+        if (!cfix_from_profile)
+            cfg.cfix_password = conns.cfix.password; // may be empty
+        if (store && !ports_from_profile && conns.mt5.feeder_port != 0)
+            cfg.slow_tcp_port = conns.mt5.feeder_port;
+        if (store && !ports_from_profile && conns.mt5.executor_port != 0)
+            cfg.ea_port = conns.mt5.executor_port;
         if (store && conns.hftfeed.host.empty() == false) {
             cfg.hftfeed_host = conns.hftfeed.host;
             cfg.hftfeed_port = static_cast<std::uint16_t>(conns.hftfeed.port);
@@ -1690,7 +1702,8 @@ int main(int argc, char** argv) {
         std::printf("  cfix sub      : %s  (%s)\n",
                     cfg.cfix_sender_sub_id.c_str(), src_conn);
         std::printf("  cfix username : %s  (%s)\n",
-                    cfg.cfix_username.c_str(), src_conn);
+                    cfg.cfix_username.c_str(),
+                    ctrade_loaded ? "profile(--ctrade-profile)" : "config");
         std::printf("  slow port     : %u  ea port %u  (%s)\n",
                     static_cast<unsigned>(cfg.slow_tcp_port),
                     static_cast<unsigned>(cfg.ea_port), src_ports);
