@@ -2,6 +2,8 @@
 #include "hft/tls_socket.hpp"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -582,6 +584,19 @@ void FixMarketDataSession::handle_frame(const std::string& frame, TickBuffer& si
                 }
                 std::printf("fixsession: Security List parsed %zu symbols\n",
                             subscribed_symbols_.size());
+                // Poin 3: persist the id|name map so the UI cFIX symbols editor
+                // can offer the broker's REAL names/IDs (no manual typing, no
+                // wrong SecurityID). Best-effort; never fails the session.
+                std::error_code ec;
+                std::filesystem::create_directories("state", ec);
+                std::ofstream sl_out("state/cfix_security_list.txt",
+                                     std::ios::trunc);
+                if (sl_out) {
+                    sl_out << "# cFIX Security List (id|name), written by the "
+                              "engine after 35=y\n";
+                    for (const auto& e : subscribed_symbols_)
+                        sl_out << e.first << '|' << e.second << '\n';
+                }
             }
             // After Security List, proceed to subscribe
             subscribe();

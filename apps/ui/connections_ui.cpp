@@ -3133,6 +3133,40 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
     if (ImGui::Button("Add row##cfs_add"))
         g_cfix_sym_rows.push_back(CfixSymRow{});
     ImGui::SameLine();
+    // Poin 3: pull the broker's real id|name map (written by the engine after
+    // the cFIX Security List 35=y). Merge symbols not already present; point/
+    // contract are left for the operator (they are per-instrument facts).
+    if (ImGui::Button("Import from Security List##cfs_import")) {
+        std::ifstream in("state/cfix_security_list.txt", std::ios::binary);
+        int added = 0;
+        if (!in) {
+            g_cfix_sym_status = "no state/cfix_security_list.txt — run a cFIX "
+                                "discovery START first";
+        } else {
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                const std::size_t bar = line.find('|');
+                if (bar == std::string::npos) continue;
+                CfixSymRow r;
+                r.security_id = line.substr(0, bar);
+                r.name = line.substr(bar + 1);
+                bool exists = false;
+                for (const auto& e : g_cfix_sym_rows)
+                    if (e.name == r.name) { exists = true; break; }
+                if (!exists) {
+                    g_cfix_sym_rows.push_back(std::move(r));
+                    ++added;
+                }
+            }
+            g_cfix_sym_status =
+                "imported " + std::to_string(added) +
+                " symbol(s) from Security List; set point/contract then Save";
+        }
+        notice(g_cfix_sym_status);
+    }
+    ImGui::SameLine();
     ImGui::Checkbox("Pass at START (--cfix-symbols)", &g_cfix_sym_override);
     ImGui::EndDisabled();
 
