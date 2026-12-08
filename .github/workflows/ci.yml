@@ -3,6 +3,9 @@ name: ci
 on:
   push:
   pull_request:
+  # Allow manual re-runs without pushing a commit (e.g. after a billing/runner
+  # outage clears, or to retry a transient network failure).
+  workflow_dispatch:
 
 # Least privilege: every job only reads the repo. No workflow needs write
 # scopes, so cap the default token instead of inheriting a broad one.
