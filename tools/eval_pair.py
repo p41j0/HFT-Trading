@@ -43,14 +43,18 @@ def build(rows, point, Z, fee):
     n = len(rows)
     X = []
     day = []
+    hours = []
     win = deque()
     mg_hist = []
     gaps = []  # (gab, gba) per row for momentum
     for (t, ba, aa, bb, ab) in rows:
         ma = (ba + aa) * 0.5
         mb = (bb + ab) * 0.5
-        gab = (bb - aa) / point - fee
-        gba = (ba - ab) / point - fee
+        # Raw executable gaps. A constant fee subtracts equally from both and
+        # cancels out of every label difference, so it must NOT be applied
+        # here; net-of-cost is encoded in the convergence threshold instead.
+        gab = (bb - aa) / point
+        gba = (ba - ab) / point
         mg = (ma - mb) / point
         win.append(mg)
         if len(win) > Z:
@@ -67,7 +71,10 @@ def build(rows, point, Z, fee):
         z = (mg - m) / sd if sd > 0 else 0.0
         X.append([gab, gba, mg, z, (aa - ba) / point, (ab - bb) / point])
         gaps.append((gab, gba))
-        day.append(int((t // 1_000_000_000) // 86400))
+        sec = t // 1_000_000_000
+        day.append(sec // 86400)
+        X[-1] = X[-1]  # keep
+        hours.append((sec % 86400) // 3600)
     # gap momentum (10 rows)
     for i in range(n):
         j = i - 10
@@ -77,7 +84,7 @@ def build(rows, point, Z, fee):
         else:
             X[i].append(0.0)
             X[i].append(0.0)
-    return X, day
+    return X, day, hours
 
 
 def labels(X, gaps, H, MC):
@@ -161,34 +168,70 @@ def auc_rank(score, label):
 
 def run(path, point, H, MC, fee, Z):
     rows = load(path)
-    X, day = build(rows, point, Z, fee)
+    X, day, hours = build(rows, point, Z, 0.0)
     gaps = [(x[0], x[1]) for x in X]
-    ys = labels(X, gaps, H, MC)
+    # Net-of-cost: a trade is only a genuine +1 if the gap closes by MORE than
+    # the round-trip cost, so require convergence >= fee + margin. A plain
+    # subtraction of fee from both gaps would cancel and do nothing.
+    net_mc = MC + fee
+    ys = labels(X, gaps, H, net_mc)
     udays = sorted(set(day))
     print(f"{path}: rows={len(X)} days={len(udays)} "
-          f"+1={sum(1 for y in ys if y>0)}/{len(ys)}")
+          f"+1={sum(1 for y in ys if y>0)}/{len(ys)} "
+          f"(net converge >= {net_mc:g} pts)")
+
+    # Sessions (UTC): Asia 0-7, London 7-12,Overlap 12-16, NY 16-21, Late 21-24
+    def session(h):
+        if h < 7:
+            return "Asia"
+        if h < 12:
+            return "London"
+        if h < 16:
+            return "Overlap"
+        if h < 21:
+            return "NY"
+        return "Late"
+
     out = []
+    # per-session aggregate: list of AUC across test days
+    sess_auc = {}
     for k in range(1, len(udays)):
         tr = [i for i in range(len(ys)) if day[i] in udays[:k]]
-        te = [i for i in range(len(ys)) if day[i] == udays[k]]
-        if len(tr) < 100 or len(te) < 100:
+        te_all = [i for i in range(len(ys)) if day[i] == udays[k]]
+        if len(tr) < 100 or len(te_all) < 100:
             continue
         mean, std = standardize_fit(X, tr)
         w, b = train(X, ys, tr, mean, std)
-        sc = []
-        lb = []
-        for i in te:
+
+        def score_of(i):
             xi = X[i]
             s = b
             for kk in range(len(w)):
                 s += w[kk] * (xi[kk] - mean[kk]) / std[kk]
-            sc.append(s)
-            lb.append(ys[i])
-        a = auc_rank(sc, lb)
+            return s
+
         dd = dt.datetime.fromtimestamp(udays[k] * 86400,
                                        dt.timezone.utc).strftime("%Y-%m-%d")
-        out.append((dd, a, len(te)))
-        print(f"  test {dd} AUC={a:.4f} n={len(te)}")
+        a_all = auc_rank([score_of(i) for i in te_all],
+                         [ys[i] for i in te_all])
+        out.append((dd, a_all, len(te_all)))
+        line = [f"  test {dd} all AUC={a_all:.4f} n={len(te_all)}"]
+        for sname in ("Asia", "London", "Overlap", "NY", "Late"):
+            te = [i for i in te_all if session(hours[i]) == sname]
+            if len(te) < 80:
+                continue
+            a = auc_rank([score_of(i) for i in te],
+                         [ys[i] for i in te])
+            sess_auc.setdefault(sname, []).append(a)
+            line.append(f"{sname}={a:.3f}({len(te)})")
+        print("  ".join(line))
+    print("session summary (mean AUC across test days, days>0.55):")
+    for sname in ("Asia", "London", "Overlap", "NY", "Late"):
+        v = [x for x in sess_auc.get(sname, []) if x == x]
+        if v:
+            print(f"  {sname:8s} mean={sum(v)/len(v):.4f} "
+                  f"min={min(v):.4f} max={max(v):.4f} "
+                  f"({sum(1 for x in v if x>0.55)}/{len(v)} >0.55)")
     return out
 
 
