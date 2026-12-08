@@ -67,6 +67,34 @@ def scan(path, limit=None):
     return out
 
 
+def scan_window(path, lo, hi):
+    """Stream rows of an exporter CSV with receive_ns in [lo, hi] (memory-bounded
+    per window; used by multi-day mode)."""
+    out = []
+    with open(path, newline="") as f:
+        r = csv.reader(f)
+        hdr = next(r, None)
+        if not hdr or hdr[0] != "receive_ns":
+            raise SystemExit(f"{path}: not an exporter CSV (bad header)")
+        for row in r:
+            if len(row) < 4:
+                continue
+            try:
+                t = int(row[0])
+                bid = float(row[2])
+                ask = float(row[3])
+            except ValueError:
+                continue
+            if t < lo:
+                continue
+            if t > hi:
+                break
+            if bid <= 0 or ask < bid:
+                continue
+            out.append((t, (bid + ask) / 2.0, bid, ask))
+    return out
+
+
 def estimate_offset(a, b, max_offset_s, step_s, sample, tol_ns=2_000_000_000):
     """Return (offset_s, median_abs_mid_diff) minimising price disagreement.
 
@@ -138,26 +166,34 @@ def merge(a, b, offset_s, out_path, symbol):
         w = csv.writer(f)
         w.writerow(["receive_ns", "symbol", "bid_a", "ask_a",
                     "bid_b", "ask_b"])
-        ai = bi = 0
-        la, lb = len(a), len(b)
-        while ai < la and bi < lb:
-            # Align A onto B's clock (t_a + shift ~ t_b).
-            ta = a[ai][0] + shift
-            tb = b[bi][0]
-            if tb < ta:
-                bi += 1
-                continue
-            # Pair the A tick with the nearest B tick at/after ta.
-            j = bisect.bisect_left(bts, ta)
-            if j >= lb:
-                break
-            if j > 0 and abs(bts[j - 1] - ta) < abs(bts[j] - ta):
-                j -= 1
-            A = a[ai]
-            B = b[j]
-            w.writerow([B[0], symbol, A[2], A[3], B[2], B[3]])
-            n += 1
-            ai += 1
+        n = merge_into(a, b, offset_s, w, symbol)
+    return n
+
+
+def merge_into(a, b, offset_s, w, symbol):
+    """Pair rows of a and b (a shifted by offset_s onto b's clock) and write
+    to the existing csv writer `w`. Returns the number of paired rows."""
+    shift = offset_s * 1_000_000_000
+    bts = [x[0] for x in b]
+    n = 0
+    ai = bi = 0
+    la, lb = len(a), len(b)
+    while ai < la and bi < lb:
+        ta = a[ai][0] + shift
+        tb = b[bi][0]
+        if tb < ta:
+            bi += 1
+            continue
+        j = bisect.bisect_left(bts, ta)
+        if j >= lb:
+            break
+        if j > 0 and abs(bts[j - 1] - ta) < abs(bts[j] - ta):
+            j -= 1
+        A = a[ai]
+        B = b[j]
+        w.writerow([B[0], symbol, A[2], A[3], B[2], B[3]])
+        n += 1
+        ai += 1
     return n
 
 
@@ -176,6 +212,11 @@ def main():
                     help="offset search step (seconds)")
     ap.add_argument("--sample", type=int, default=4000,
                     help="A ticks sampled for the offset search")
+    ap.add_argument("--days", type=int, default=0,
+                    help="process N consecutive UTC days from --start-day "
+                         "(streaming, low memory). 0 = single window")
+    ap.add_argument("--start-day", default=None,
+                    help="first UTC day for --days mode, YYYY-MM-DD")
     ap.add_argument("--center", default=None,
                     help="centre the window on this UTC time, e.g. "
                          "2026-06-10T13:00 (default: middle of B)")
@@ -187,6 +228,48 @@ def main():
     sym = a.symbol
     if not sym:
         sym = os.path.splitext(os.path.basename(a.csv_a))[0]
+
+    max_off = a.max_offset_min * 60 * 1_000_000_000
+    DAY_NS = 24 * 3600 * 1_000_000_000
+
+    # Multi-day streaming mode: estimate the offset once (first day, busy
+    # hours), then merge day by day so memory stays bounded on multi-GB files.
+    if a.days > 0:
+        if not a.start_day:
+            raise SystemExit("--days needs --start-day YYYY-MM-DD")
+        start = dt.datetime.fromisoformat(a.start_day).replace(
+            tzinfo=dt.timezone.utc)
+        base = int(start.timestamp() * 1e9)
+        d0_hi = base + 18 * 3600 * 1_000_000_000
+        a0 = scan_window(a.csv_a, base, d0_hi + max_off)
+        b0 = scan_window(a.csv_b, base, d0_hi + max_off)
+        if a.skip_estimate:
+            off = a.offset_s
+        else:
+            off, med = estimate_offset(a0, b0, a.max_offset_min * 60,
+                                       a.step_s, a.sample)
+            print(f"symbol={sym} offset from {a.start_day} = {off:+d}s "
+                  f"(median |dmid|={med:.4f})")
+        total = 0
+        with open(a.out, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["receive_ns", "symbol", "bid_a", "ask_a",
+                        "bid_b", "ask_b"])
+            for d in range(a.days):
+                lo = base + d * DAY_NS
+                hi = lo + DAY_NS
+                ad = scan_window(a.csv_a, lo - max_off, hi + max_off)
+                bd = scan_window(a.csv_b, lo - max_off, hi + max_off)
+                if not ad or not bd:
+                    continue
+                n = merge_into(ad, bd, off, w, sym)
+                total += n
+                day = dt.datetime.fromtimestamp(
+                    lo / 1e9, dt.timezone.utc).strftime("%Y-%m-%d")
+                print(f"  {day}: {n} rows")
+        print(f"wrote {total} paired rows to {a.out} "
+              f"({a.days} days from {a.start_day}, offset {off:+d}s)")
+        return
 
     # Load B fully (bounded by the chosen window), then constrain A to the SAME
     # wall-clock window so the busiest-window sampler can only pick ticks that
