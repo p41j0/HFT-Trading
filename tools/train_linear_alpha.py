@@ -35,7 +35,7 @@ KMIN_STD = 1e-3
 
 
 def load_series(path, symbol):
-    mids, spreads = [], []
+    mids, spreads, ts_ns = [], [], []
     with open(path, newline="") as f:
         reader = csv.reader(f)
         header = next(reader, None)
@@ -45,11 +45,33 @@ def load_series(path, symbol):
             try:
                 if symbol and row[1] != symbol:
                     continue
+                t = int(row[0])
                 bid, ask = float(row[2]), float(row[3])
+                if ask < bid or bid <= 0.0:
+                    continue
+                ts_ns.append(t)
                 mids.append((bid + ask) / 2.0)
                 spreads.append(ask - bid)
             except (ValueError, IndexError):
                 continue
+    if ts_ns:
+        # Enforce one time base: receive_ns must be non-decreasing. MT5 exports
+        # are normalised to UTC; a decrease means mixed clocks or a shuffled
+        # file. Sort defensively and report, rather than train on garbage order.
+        if any(ts_ns[i] < ts_ns[i - 1] for i in range(1, len(ts_ns))):
+            order = sorted(range(len(ts_ns)), key=lambda i: ts_ns[i])
+            ts_ns = [ts_ns[i] for i in order]
+            mids = [mids[i] for i in order]
+            spreads = [spreads[i] for i in order]
+            print("note: receive_ns was not monotonic; sorted by time")
+        # The model uses only tick ORDER and gaps, never absolute wall-clock, so
+        # a residual server offset between files is harmless once both are
+        # normalised (UTC). Report the span so a wrong range is visible.
+        span_h = (ts_ns[-1] - ts_ns[0]) / 1e9 / 3600.0
+        dts = sorted((ts_ns[i] - ts_ns[i - 1]) for i in range(1, len(ts_ns)))
+        med_ms = (dts[len(dts) // 2] / 1e6) if dts else 0.0
+        print(f"loaded {len(mids)} rows, span {span_h:.1f} h, "
+              f"median dt {med_ms:.1f} ms")
     return mids, spreads
 
 
@@ -135,6 +157,11 @@ def main():
 
     mids, spreads = load_series(a.csv, a.symbol)
     xs, ys = build_rows(mids, spreads, a.point, a.window, a.horizon)
+    if len(xs) < 50:
+        raise SystemExit(
+            f"only {len(xs)} usable samples after window/horizon trimming; "
+            f"need >= 50. Export a longer tick range (or a smaller --window/"
+            f"--horizon) — a thin file means little REAL tick history.")
     means, stds = fit_standardizer(xs)
     xs_z = [standardize(x, means, stds) for x in xs]
     w, b = train(xs_z, ys, l2=a.l2)
