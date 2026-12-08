@@ -20,6 +20,12 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
 
 ## Backlog (belum dikerjakan)
 
+- **Data training per simbol belum ada.** `tools/train_linear_alpha.py` (Ridge
+  + standardisasi, offline) siap, dan tab UI **ML Lab** (commit de68a64) sudah
+  menyediakan Train/Model-status/Evaluate. Yang belum: CSV tick per simbol
+  (EURUSD, XAUUSD, AUDUSD, GBPUSD, USDJPY, USDCAD, USDCHF, NZDUSD, BTCUSD,
+  ETHUSD). Tanpa data, model yang ada = seed netral. Menunggu data / keputusan
+  sumber tick.
 - **ml_alpha di Tab/instance (dibahas sesi berikutnya).** Jalur tab
   (`build_preset_engine`, `preset.strategy=="ml_alpha"`) saat ini membangun
   `MlAlphaStrategy` **hanya** dengan `(venue, symbol, point, model, lot, window)`
@@ -28,6 +34,10 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
   sudah divalidasi. Perlu keputusan: baca dari `cfg.raw` per-simbol di jalur tab
   (tanpa menambah field ke preset `schema=1` yang beku), atau semantik khusus
   tab. Jalur engine per-simbol & backtest penuh sudah lengkap.
+- **Pemilih strategi per-tab.** Saat ini `<SYM>.engines` read-only di UI
+  (config-only per AGENTS.md). ml_alpha tampil sebagai opsi tapi belum bisa
+  di-toggle dari UI; mengaktifkannya menuntut keputusan (tulis config? preset
+  field baru?).
 
 ## 0. Konteks
 
