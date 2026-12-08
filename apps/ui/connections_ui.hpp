@@ -47,6 +47,10 @@ struct SymbolBaseline {
     double      close_gap_points = 0.0;
     double      close_gap_start_delay_ms = 0.0;
     std::string tp_sl_anchor = "entry";        // entry|signal
+    // Read-only: the configured engine type(s) for this symbol (the
+    // "<SYM>.engines" value, e.g. "momentum" / "ml_alpha"). Strategy TYPE is
+    // config-only (never written to the override file), so the UI only shows it.
+    std::string engines;
 };
 
 struct StrategyBaseline {

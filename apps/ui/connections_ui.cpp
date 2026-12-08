@@ -487,6 +487,7 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             std::llround(lookup_num(cfg.raw, prefix + "pair_slots", 1.0)));
         sb.entry_order_type = lookup_str(cfg.raw, prefix + "entry_order_type",
                                          cfg.entry_order_type);
+        sb.engines = lookup_str(cfg.raw, prefix + "engines", cfg.strategy);
         sb.entry_limit_offset_points =
             lookup_num(cfg.raw, prefix + "entry_limit_offset_points",
                        cfg.entry_limit_offset_points);
@@ -4620,6 +4621,35 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
     ImGui::EndDisabled();
     if (!symbol_error.empty()) text_colored(kNegative, symbol_error);
+
+    // Strategy type is CONFIG-ONLY (AGENTS.md: not an override field). Show the
+    // configured value read-only so the operator can see momentum vs ml_alpha
+    // (and know ml_alpha is not yet selectable here) without ever writing it.
+    {
+        const auto sit = prefs.baseline.symbols.find(canonical.empty()
+                                                         ? prefs.baseline.symbol
+                                                         : canonical);
+        const std::string eng =
+            sit != prefs.baseline.symbols.end() ? sit->second.engines : "";
+        section_label("STRATEGY TYPE (config-only)");
+        const char* items[] = {"momentum", "meanrev", "ml_alpha"};
+        int cur = 0;
+        for (int i = 0; i < 3; ++i)
+            if (eng == items[i]) { cur = i; break; }
+        ImGui::BeginDisabled(true); // never editable here
+        ImGui::SetNextItemWidth(200);
+        ImGui::Combo("##strategy_type", &cur, items, 3);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (eng.empty())
+            ImGui::TextDisabled("no <SYM>.engines in config");
+        else
+            ImGui::TextDisabled("configured: %s", eng.c_str());
+        ImGui::TextDisabled(
+            "Change this in the engine config (<SYM>.engines). ml_alpha needs "
+            "<SYM>.ml_model and a trained model; it is not toggleable from the "
+            "UI yet.");
+    }
 
     section_label("ACCOUNT PROFILES");
     if (!symbols_fresh) {

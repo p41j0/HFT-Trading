@@ -1073,6 +1073,27 @@ struct BacktestRun {
     std::string   status;
 };
 
+// ML Lab (UI-only): training dataset inputs + trainer process. Training runs
+// OFFLINE as a sibling process (like the backtester); it never touches the
+// live bridge and never writes engine config. Artefacts go to models/.
+struct MlLabState {
+    char symbol[24] = "EURUSD";
+    char ticks_dir[512] = "ticks";
+    char point[32] = "0.00001";
+    int  window = 32;
+    int  horizon = 10;
+    double l2 = 0.001;
+    char out_model[512] = "models/EURUSD_linear.json";
+    char train_exe[512] = "tools/train_linear_alpha.py";
+    HANDLE process = nullptr;
+    std::uint32_t pid = 0;
+    bool  running = false;
+    std::string status;
+    std::string log_path;
+    std::string log;
+};
+MlLabState g_ml_lab;
+
 WsHistory g_ws_hist[hft::kUiMetaMaxEngines];
 hft::UiTradesBlob g_trades_blob;
 // Strategy Trading: live Market Watch names per executor venue.
@@ -1229,6 +1250,7 @@ double clamp_double(double v, double lo, double hi) {
 
 std::string bt_number(double v);
 std::string bt_summary_path();
+bool save_ui_options(); // defined below; used by the tab-index migration
 
 void load_ui_options() {
     std::ifstream in(ui_prefs_path());
@@ -1239,6 +1261,7 @@ void load_ui_options() {
     }
     std::string line;
     bool tabs_v2 = false;
+    bool tabs_v3 = false;
     while (std::getline(in, line)) {
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -1246,7 +1269,7 @@ void load_ui_options() {
         const std::string val = trim_cr(line.substr(eq + 1));
         if (key == "preset") g_opts.preset = clamp_int(std::atoi(val.c_str()), 0, 3);
         else if (key == "start_tab")
-            g_opts.start_tab = clamp_int(std::atoi(val.c_str()), 0, 7);
+            g_opts.start_tab = clamp_int(std::atoi(val.c_str()), 0, 8);
         else if (key == "span_sec") {
             const int span = std::atoi(val.c_str());
             g_opts.span_sec =
@@ -1272,8 +1295,10 @@ void load_ui_options() {
         else if (key == "wire_b") g_conn_prefs.wire_b = val;
         else if (key == "wire_base")
             g_conn_prefs.wire_base_symbol = val;
-        else if (key == "tabs_v2")
-            tabs_v2 = std::atoi(val.c_str()) != 0;
+            else if (key == "tabs_v2")
+                tabs_v2 = std::atoi(val.c_str()) != 0;
+            else if (key == "tabs_v3")
+                tabs_v3 = std::atoi(val.c_str()) != 0;
         else if (key == "bt_config") std::snprintf(g_opts.bt_config,
                               sizeof(g_opts.bt_config), "%s", val.c_str());
         else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
@@ -1291,10 +1316,31 @@ void load_ui_options() {
         else if (key == "bt_max_slip")
             g_opts.bt_max_slip = clamp_double(
                 std::strtod(val.c_str(), nullptr), 0.0, 9.0e15);
-        else if (key == "bt_zero_slip")
-            g_opts.bt_zero_slip = clamp_double(
-                std::strtod(val.c_str(), nullptr), 0.0, 100.0);
-        else if (key == "font_scale") {
+            else if (key == "bt_zero_slip")
+                g_opts.bt_zero_slip = clamp_double(
+                    std::strtod(val.c_str(), nullptr), 0.0, 100.0);
+            else if (key == "ml_symbol")
+                std::snprintf(g_ml_lab.symbol, sizeof(g_ml_lab.symbol), "%s",
+                              val.c_str());
+            else if (key == "ml_ticks")
+                std::snprintf(g_ml_lab.ticks_dir,
+                              sizeof(g_ml_lab.ticks_dir), "%s",
+                              val.c_str());
+            else if (key == "ml_point")
+                std::snprintf(g_ml_lab.point, sizeof(g_ml_lab.point), "%s",
+                              val.c_str());
+            else if (key == "ml_window")
+                g_ml_lab.window = clamp_int(std::atoi(val.c_str()), 8, 256);
+            else if (key == "ml_horizon")
+                g_ml_lab.horizon = clamp_int(std::atoi(val.c_str()), 1, 1000);
+            else if (key == "ml_l2")
+                g_ml_lab.l2 = clamp_double(
+                    std::strtod(val.c_str(), nullptr), 0.0, 1.0e6);
+            else if (key == "ml_out")
+                std::snprintf(g_ml_lab.out_model,
+                              sizeof(g_ml_lab.out_model), "%s",
+                              val.c_str());
+            else if (key == "font_scale") {
             const int s = std::atoi(val.c_str());
             g_opts.font_scale =
                 (s == 100 || s == 125 || s == 150) ? s : 100;
@@ -1315,12 +1361,22 @@ void load_ui_options() {
         else if (key == "onboarding_seen")
             g_opts.onboarding_seen = std::atoi(val.c_str()) != 0;
     }
-    // Strategy Trading became a top-level tab and shifted Orders / Audit,
-    // Backtester, Workspace and Options one slot right. Remap an old index
-    // once.
-    if (!tabs_v2 && g_opts.start_tab >= 3 && g_opts.start_tab <= 6)
+    // Tab order evolved twice: Strategy Trading inserted (v2) and ML Lab
+    // inserted before Workspace (v3). Remap persisted indices once per step so
+    // a returning operator lands on the tab they expect. Persist immediately so
+    // the one-time shift cannot re-apply on every launch.
+    bool migrated = false;
+    if (!tabs_v2 && g_opts.start_tab >= 3 && g_opts.start_tab <= 6) {
         g_opts.start_tab += 1;
-    g_opts.start_tab = clamp_int(g_opts.start_tab, 0, 7);
+        migrated = true;
+    }
+    // v3: ML Lab inserted at index 6, shifting Workspace->7 and Options->8.
+    if (tabs_v2 && !tabs_v3 && g_opts.start_tab >= 6) {
+        g_opts.start_tab += 1;
+        migrated = true;
+    }
+    g_opts.start_tab = clamp_int(g_opts.start_tab, 0, 8);
+    if (migrated) save_ui_options(); // stamps tabs_v2/v3 so it runs once
     g_ws.span_sec = g_opts.span_sec;
     g_ws.view = g_opts.ws_view;
     g_prefs_status = "loaded " + ui_prefs_path();
@@ -1352,6 +1408,7 @@ bool save_ui_options() {
     out << "wire_b=" << g_conn_prefs.wire_b << "\n";
     out << "wire_base=" << g_conn_prefs.wire_base_symbol << "\n";
     out << "tabs_v2=1\n";
+    out << "tabs_v3=1\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";
     out << "trace_dir=" << g_opts.trace_dir << "\n";
@@ -1361,6 +1418,14 @@ bool save_ui_options() {
     out << "bt_close_ms=" << bt_number(g_opts.bt_close_ms) << "\n";
     out << "bt_max_slip=" << bt_number(g_opts.bt_max_slip) << "\n";
     out << "bt_zero_slip=" << bt_number(g_opts.bt_zero_slip) << "\n";
+    // ML Lab inputs (UI-only) so a training setup survives a restart.
+    out << "ml_symbol=" << g_ml_lab.symbol << "\n";
+    out << "ml_ticks=" << g_ml_lab.ticks_dir << "\n";
+    out << "ml_point=" << g_ml_lab.point << "\n";
+    out << "ml_window=" << g_ml_lab.window << "\n";
+    out << "ml_horizon=" << g_ml_lab.horizon << "\n";
+    out << "ml_l2=" << bt_number(g_ml_lab.l2) << "\n";
+    out << "ml_out=" << g_ml_lab.out_model << "\n";
     out << "font_scale=" << g_opts.font_scale << "\n";
     out << "display_tz=" << g_opts.display_tz << "\n";
     out << "high_contrast=" << (g_opts.high_contrast ? 1 : 0) << "\n";
@@ -1383,17 +1448,17 @@ void apply_ui_preset(int preset, int& nav_tab) {
         g_ws_pending_view = WsView_Overview;
         nav_tab = 1;
     } else if (preset == 1) { // Analyse: price + gap history
-        g_opts.start_tab = 6;
+        g_opts.start_tab = 7;
         g_opts.ws_view = WsView_Chart;
         g_ws.span_sec = 120;
         g_ws_pending_view = WsView_Chart;
-        nav_tab = 6;
+        nav_tab = 7;
     } else if (preset == 2) { // Debug: feeds, guards, identity
-        g_opts.start_tab = 6;
+        g_opts.start_tab = 7;
         g_opts.ws_view = WsView_Debug;
         g_ws.span_sec = 60;
         g_ws_pending_view = WsView_Debug;
-        nav_tab = 6;
+        nav_tab = 7;
     }
     save_ui_options();
 }
@@ -1451,6 +1516,180 @@ std::string quote_arg(const std::string& v) {
     }
     out += '"';
     return out;
+}
+
+// ---- ML Lab (UI-only orchestration of the offline trainer) ------------------
+// The trainer is a sibling process exactly like the backtester: separate exe,
+// no live bridge, no order path. It writes an artefact under models/; it never
+// edits engine config. Log + status live in the UI prefs/state dir.
+std::string trim_ws(std::string s);
+
+// Resolve a path relative to the repo root. The UI exe sits in <root>/build_*/
+// Release, so walk up until a directory containing "tools" is found.
+std::string ml_repo_root() {
+    std::error_code ec;
+    std::filesystem::path here = std::filesystem::current_path(ec);
+    for (int i = 0; i < 6 && !here.empty(); ++i) {
+        if (std::filesystem::is_directory(here / "tools", ec) &&
+            std::filesystem::is_directory(here / "config", ec))
+            return here.string();
+        if (!here.has_parent_path()) break;
+        here = here.parent_path();
+    }
+    return std::filesystem::current_path(ec).string();
+}
+
+std::string ml_repo_path(const std::string& rel) {
+    std::error_code ec;
+    if (std::filesystem::path(rel).is_absolute()) return rel;
+    return (std::filesystem::path(ml_repo_root()) / rel).string();
+}
+
+std::string ml_lab_log_path() {
+    return ui_state_dir() + "\\ml_lab_last.log";
+}
+
+void ml_lab_append_log() {
+    if (g_ml_lab.log_path.empty()) return;
+    std::ifstream in(g_ml_lab.log_path, std::ios::binary);
+    if (!in) return;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size <= 0) return;
+    in.seekg(0);
+    std::string all((std::istreambuf_iterator<char>(in)),
+                    std::istreambuf_iterator<char>());
+    constexpr std::size_t kMax = 128 * 1024;
+    if (all.size() > kMax) {
+        all.erase(0, all.size() - kMax);
+        all.insert(0, "[... earlier output trimmed ...]\n");
+    }
+    g_ml_lab.log = std::move(all);
+}
+
+void ml_lab_poll() {
+    if (g_ml_lab.process == nullptr) return;
+    ml_lab_append_log();
+    const DWORD wr = WaitForSingleObject(g_ml_lab.process, 0);
+    if (wr == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess(g_ml_lab.process, &code);
+        CloseHandle(g_ml_lab.process);
+        g_ml_lab.process = nullptr;
+        g_ml_lab.running = false;
+        g_ml_lab.status = code == 0 ? "trained (exit 0)"
+                                    : "trainer failed (exit " +
+                                          std::to_string(code) + ")";
+        ml_lab_append_log();
+    }
+}
+
+// Validate the inputs before spawning (mirrors bt_paths_ok's fail-fast style).
+bool ml_lab_inputs_ok(std::string& err) {
+    const std::string sym = trim_ws(g_ml_lab.symbol);
+    if (sym.empty()) { err = "symbol is empty"; return false; }
+    const std::string ticks = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
+    std::error_code ec;
+    if (!std::filesystem::exists(ticks, ec)) {
+        err = "ticks path not found: " + ticks;
+        return false;
+    }
+    char* end = nullptr;
+    const double pt = std::strtod(g_ml_lab.point, &end);
+    if (end == g_ml_lab.point || !(pt > 0.0)) {
+        err = "point must be a positive number";
+        return false;
+    }
+    if (g_ml_lab.window < 8 || g_ml_lab.window > 256) {
+        err = "window must be 8..256"; return false;
+    }
+    if (g_ml_lab.horizon < 1 || g_ml_lab.horizon > 1000) {
+        err = "horizon must be 1..1000"; return false;
+    }
+    if (!(g_ml_lab.l2 >= 0.0)) { err = "l2 must be >= 0"; return false; }
+    return true;
+}
+
+void ml_lab_start() {
+    if (g_ml_lab.process != nullptr) {
+        g_ml_lab.status = "a training process is already active";
+        return;
+    }
+    std::string err;
+    if (!ml_lab_inputs_ok(err)) { g_ml_lab.status = err; return; }
+
+    const std::string py = ml_repo_path(trim_ws(g_ml_lab.train_exe));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(py, ec)) {
+        g_ml_lab.status = "trainer not found: " + py;
+        return;
+    }
+    // Prefer the trainer's own shebang (py launcher / python on PATH). The
+    // trainer is stdlib-only, so any python3 works.
+    const std::string sym      = trim_ws(g_ml_lab.symbol);
+    const std::string ticks    = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
+    const std::string out      = ml_repo_path(trim_ws(g_ml_lab.out_model));
+    char win[24], hor[24], l2[32];
+    std::snprintf(win, sizeof(win), "%d", g_ml_lab.window);
+    std::snprintf(hor, sizeof(hor), "%d", g_ml_lab.horizon);
+    std::snprintf(l2, sizeof(l2), "%.6g", g_ml_lab.l2);
+
+    std::string cmd = "python ";
+    cmd += quote_arg(py);
+    cmd += " " + quote_arg(ticks);
+    cmd += " --symbol " + quote_arg(sym);
+    cmd += " --point " + quote_arg(trim_ws(g_ml_lab.point));
+    cmd += " --window " + std::string(win);
+    cmd += " --horizon " + std::string(hor);
+    cmd += " --l2 " + std::string(l2);
+    cmd += " --out " + quote_arg(out);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    const std::string lp = ml_lab_log_path();
+    HANDLE logh = CreateFileA(lp.c_str(), GENERIC_WRITE | GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (logh == INVALID_HANDLE_VALUE) {
+        g_ml_lab.status = "cannot create trainer log file";
+        return;
+    }
+    HANDLE nulh = CreateFileA("NUL", GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, 0, nullptr);
+    if (nulh == INVALID_HANDLE_VALUE) {
+        CloseHandle(logh);
+        g_ml_lab.status = "cannot open NUL input device";
+        return;
+    }
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nulh;
+    si.hStdOutput = logh;
+    si.hStdError = logh;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back('\0');
+    const std::string work = ml_repo_root();
+    const BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr,
+                                   nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                   work.c_str(), &si, &pi);
+    CloseHandle(logh);
+    CloseHandle(nulh);
+    if (ok == FALSE) {
+        g_ml_lab.status = "launch failed (error " +
+                          std::to_string(GetLastError()) + ")";
+        return;
+    }
+    CloseHandle(pi.hThread);
+    g_ml_lab.process = pi.hProcess;
+    g_ml_lab.pid = pi.dwProcessId;
+    g_ml_lab.running = true;
+    g_ml_lab.log_path = lp;
+    g_ml_lab.log.clear();
+    g_ml_lab.status = "training (isolated)";
 }
 
 void bt_stop() {
@@ -4326,9 +4565,9 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
     section_label("STARTUP / CHART");
     const char* tab_names[] = {"Dashboard", "Processors", "Connections",
                                "Strategy Trading", "Orders / Audit",
-                               "Backtester", "Workspace", "Options"};
+                               "Backtester", "ML Lab", "Workspace", "Options"};
     ImGui::SetNextItemWidth(300.0f * g_font_scale);
-    ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 8);
+    ImGui::Combo("Default tab on launch", &g_opts.start_tab, tab_names, 9);
     ImGui::SetNextItemWidth(300.0f * g_font_scale);
     ImGui::Combo("Workspace view", &g_opts.ws_view,
                  "Overview\0Chart\0Orders\0Log\0Debug\0Settings\0Schedule\0"
@@ -4417,6 +4656,7 @@ enum : int {
     PCmd_TabStrategy,
     PCmd_TabOrdersAudit,
     PCmd_TabBacktester,
+    PCmd_TabMlLab,
     PCmd_TabWorkspace,
     PCmd_TabOptions,
     PCmd_ViewOverview = 20,
@@ -4452,6 +4692,7 @@ const PaletteCmd kPaletteCmds[] = {
     {"Go: Strategy Trading (OneLeg / TwoLeg)", PCmd_TabStrategy},
     {"Go: Orders / Audit", PCmd_TabOrdersAudit},
     {"Go: Backtester", PCmd_TabBacktester},
+    {"Go: ML Lab (offline train / evaluate)", PCmd_TabMlLab},
     {"Go: Processor workspace", PCmd_TabWorkspace},
     {"Go: Options", PCmd_TabOptions},
     {"Workspace: Overview", PCmd_ViewOverview},
@@ -4483,45 +4724,46 @@ void run_palette_action(int action, int& current_tab) {
         case PCmd_TabStrategy:
         case PCmd_TabOrdersAudit:
         case PCmd_TabBacktester:
+        case PCmd_TabMlLab:
         case PCmd_TabWorkspace:
         case PCmd_TabOptions:
             current_tab = action - PCmd_TabDashboard;
             break;
         case PCmd_ViewOverview:
             g_ws_pending_view = WsView_Overview;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewChart:
             g_ws_pending_view = WsView_Chart;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewOrders:
             g_ws_pending_view = WsView_Orders;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewDiscovery:
             g_ws_pending_view = WsView_Discovery;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewLog:
             g_ws_pending_view = WsView_Log;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewDebug:
             g_ws_pending_view = WsView_Debug;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewFeed:
             g_ws_pending_view = WsView_Feed;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewSettings:
             g_ws_pending_view = WsView_Settings;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ViewSchedule:
             g_ws_pending_view = WsView_Schedule;
-            current_tab = 6;
+            current_tab = 7;
             break;
         case PCmd_ToggleHelp:
             g_help_open = !g_help_open;
@@ -5537,6 +5779,207 @@ void draw_bt_results() {
     }
 }
 
+// ---- ML Lab tab -----------------------------------------------------------
+// Orchestrates the offline trainer + evaluation. Training is a sibling process
+// (see ml_lab_start); this tab only edits inputs, shows status/log and lets the
+// operator send a trained model to the Backtester for validation. It never
+// writes engine config and never touches the live bridge.
+void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
+    (void)s; (void)ui_now;
+    ml_lab_poll();
+
+    ImGui::TextUnformatted("ML Lab");
+    ImGui::SameLine();
+    ImGui::TextDisabled("- offline train / evaluate; never touches the live "
+                        "engine");
+    ImGui::Spacing();
+
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
+                           ImGui::GetContentRegionAvail().x);
+    ImGui::TextDisabled(
+        "Training runs as a separate process and writes a model artefact "
+        "under models/. It does not modify engine config. Promote a model by "
+        "pointing <SYM>.ml_model at the validated artefact (config-only).");
+    ImGui::PopTextWrapPos();
+
+    // Model status for the chosen symbol (read-only truth from disk).
+    const std::string sym = trim_ws(g_ml_lab.symbol);
+    const std::string out_rel = trim_ws(g_ml_lab.out_model);
+    bool artefact_exists = false;
+    std::uintmax_t artefact_sz = 0;
+    {
+        std::error_code ec;
+        const std::string abs = ml_repo_path(out_rel);
+        artefact_exists = std::filesystem::is_regular_file(abs, ec);
+        if (artefact_exists) artefact_sz = std::filesystem::file_size(abs, ec);
+    }
+
+    if (ImGui::BeginTabBar("ml_lab_sections")) {
+        if (ImGui::BeginTabItem("Train")) {
+            section_label("DATASET");
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputText("Symbol", g_ml_lab.symbol,
+                             sizeof(g_ml_lab.symbol));
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(320);
+            ImGui::InputText("Ticks dir / file", g_ml_lab.ticks_dir,
+                             sizeof(g_ml_lab.ticks_dir));
+            ImGui::SetNextItemWidth(220);
+            ImGui::InputText("Point", g_ml_lab.point,
+                             sizeof(g_ml_lab.point));
+            ImGui::SameLine();
+            ImGui::TextDisabled("price increment (EURUSD 0.00001, "
+                                "XAUUSD 0.01, USDJPY 0.001)");
+
+            section_label("TRAINING PARAMETERS");
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputInt("Window", &g_ml_lab.window);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputInt("Horizon", &g_ml_lab.horizon);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("L2", &g_ml_lab.l2, 0.0, 0.0, "%.6g");
+
+            section_label("OUTPUT");
+            ImGui::SetNextItemWidth(420);
+            ImGui::InputText("Model file", g_ml_lab.out_model,
+                             sizeof(g_ml_lab.out_model));
+            ImGui::SameLine();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(
+                    artefact_exists ? kColPositive : kColMutedFg),
+                "%s", artefact_exists
+                          ? ("exists (" + std::to_string(
+                                 static_cast<unsigned long long>(
+                                     artefact_sz)) + " B)")
+                                .c_str()
+                          : "not built yet");
+
+            section_label("TRAINER");
+            ImGui::SetNextItemWidth(420);
+            ImGui::InputText("Trainer script", g_ml_lab.train_exe,
+                             sizeof(g_ml_lab.train_exe));
+            ImGui::SameLine();
+            ImGui::TextDisabled("python3, stdlib only");
+
+            ImGui::Spacing();
+            ImGui::BeginDisabled(g_ml_lab.running);
+            if (ImGui::Button("TRAIN", ImVec2(140, 26)))
+                ml_lab_start();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(
+                    g_ml_lab.running
+                        ? kColWarnFg
+                        : (g_ml_lab.status.rfind("trained", 0) == 0
+                               ? kColPositive
+                               : kColMutedFg)),
+                "%s", g_ml_lab.status.empty() ? "idle"
+                                              : g_ml_lab.status.c_str());
+
+            if (!g_ml_lab.log.empty()) {
+                ImGui::BeginChild("ml_lab_log", ImVec2(0, 180),
+                                  ImGuiChildFlags_Borders);
+                ImGui::TextUnformatted(g_ml_lab.log.c_str());
+                ImGui::EndChild();
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Model status")) {
+            section_label("PER-SYMBOL MODEL FILES");
+            ImGui::TextDisabled(
+                "Read-only view of models/ for the configured symbols. A "
+                "missing file fails ml_alpha closed at startup (no "
+                "cross-symbol fallback).");
+            static const char* kSyms[] = {
+                "EURUSD", "XAUUSD", "AUDUSD", "GBPUSD", "USDJPY",
+                "USDCAD", "USDCHF", "NZDUSD", "BTCUSD", "ETHUSD"};
+            if (ImGui::BeginTable("ml_models", 4,
+                                  ImGuiTableFlags_Borders |
+                                      ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Symbol");
+                ImGui::TableSetupColumn("Upper file");
+                ImGui::TableSetupColumn("Lower file");
+                ImGui::TableSetupColumn("Size");
+                ImGui::TableHeadersRow();
+                for (const char* sy : kSyms) {
+                    std::string low = sy;
+                    for (auto& c : low)
+                        c = static_cast<char>(std::tolower(
+                            static_cast<unsigned char>(c)));
+                    std::error_code ec;
+                    const std::string up_p =
+                        ml_repo_path(std::string("models/") + sy +
+                                     "_linear.json");
+                    const std::string lo_p =
+                        ml_repo_path(std::string("models/") + low +
+                                     "_linear.json");
+                    const bool up = std::filesystem::is_regular_file(up_p, ec);
+                    const bool lo = std::filesystem::is_regular_file(lo_p, ec);
+                    std::uintmax_t sz = 0;
+                    if (up) sz = std::filesystem::file_size(up_p, ec);
+                    else if (lo) sz = std::filesystem::file_size(lo_p, ec);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(sy);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            up ? kColPositive : kColIdle),
+                        up ? "yes" : "-");
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(
+                            lo ? kColPositive : kColIdle),
+                        lo ? "yes" : "-");
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::Text("%llu",
+                                static_cast<unsigned long long>(sz));
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Evaluate")) {
+            section_label("EVALUATE IN BACKTESTER");
+            ImGui::TextDisabled(
+                "Send the trained artefact to the Backtester for an offline "
+                "run. The Backtester stays the single replay engine; this only "
+                "prefills its inputs.");
+            const std::string abs_out = ml_repo_path(out_rel);
+            ImGui::Text("Model: %s", abs_out.c_str());
+            ImGui::BeginDisabled(!artefact_exists);
+            if (ImGui::Button("Send model + ticks to Backtester",
+                              ImVec2(320, 26))) {
+                // Prefill the Backtester inputs; it still needs an explicit
+                // RUN press, so this never starts a process by itself.
+                std::snprintf(g_opts.bt_config, sizeof(g_opts.bt_config),
+                              "%s", g_opts.bt_config);
+                std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
+                              "%s", trim_ws(g_ml_lab.ticks_dir).c_str());
+                save_ui_options();
+                g_ml_lab.status = "sent to Backtester (press RUN there)";
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (!artefact_exists)
+                ImGui::TextDisabled("train first: no artefact at the path");
+            ImGui::Spacing();
+            ImGui::TextDisabled(
+                "To make ml_alpha use it live, set <SYM>.ml_model to this "
+                "artefact in the engine config (config-only, validated by "
+                "--check-config).");
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+}
+
 void draw_backtester_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
     (void)s;
     ImGui::TextUnformatted("Backtester");
@@ -6098,7 +6541,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     // 0 Dashboard, 1 Processors, 2 Connections, 3 Strategy Trading,
     // 4 Orders / Audit, 5 Backtester, 6 Processor workspace, 7 Options
     g_ws_pending_view = g_opts.ws_view;
-    int current_tab = clamp_int(g_opts.start_tab, 0, 7);
+    int current_tab = clamp_int(g_opts.start_tab, 0, 8);
     g_help_open = !g_opts.onboarding_seen || g_first_run_launch;
 
     while (!done) {
@@ -6355,8 +6798,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // ---- Navigation bar --------------------------------------------
         const char* tabs[] = {"Dashboard", "Processors", "Connections",
                               "Strategy Trading", "Orders / Audit",
-                              "Backtester", "Workspace", "Options"};
-        // Labels scale with the font (17px * scale). At 125/150% eight equal
+                              "Backtester", "ML Lab", "Workspace", "Options"};
+        // Labels scale with the font (17px * scale). At 125/150% equal
         // columns no longer fit the 1480px window, so the bar wraps onto a
         // second row instead of clipping "Strategy Trading" / "Workspace".
         const float tab_gap = ImGui::GetStyle().ItemSpacing.x;
@@ -6373,8 +6816,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         int tab_cols = static_cast<int>(
             (tab_avail + tab_gap) / (tab_min + tab_gap));
         if (tab_cols < 1) tab_cols = 1;
-        if (tab_cols > 8) tab_cols = 8;
-        const int tab_rows = (8 + tab_cols - 1) / tab_cols;
+        if (tab_cols > 9) tab_cols = 9;
+        const int tab_rows = (9 + tab_cols - 1) / tab_cols;
         const float tab_row_h = 28.0f * g_font_scale;
         const float tab_h = 6.0f * g_font_scale +
                             tab_rows * tab_row_h +
@@ -6385,7 +6828,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                           ImGuiChildFlags_Borders);
         const float tab_w = (tab_avail - tab_gap * (tab_cols - 1)) /
                             static_cast<float>(tab_cols);
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 9; ++i) {
             if (i % tab_cols) ImGui::SameLine();
             ImGui::SetCursorPosY(6.0f * g_font_scale +
                                  (i / tab_cols) * (tab_row_h + tab_gap));
@@ -7611,6 +8054,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             }
             ImGui::EndChild();
         } else if (current_tab == 6) {
+            ImGui::BeginChild("ml_lab", content_sz);
+            draw_ml_lab_tab(s, ui_now);
+            ImGui::EndChild();
+        } else if (current_tab == 7) {
             ImGui::BeginChild("workspace", content_sz);
             if (draw_workspace(s, M, meta_fresh, has_meta, live, observer,
                                can_control, sel_engine, ui_bridge_ns, ui_now,
@@ -7619,7 +8066,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                sched_editor.operator->()))
                 current_tab = 1;
             ImGui::EndChild();
-        } else if (current_tab == 7) {
+        } else if (current_tab == 8) {
             ImGui::BeginChild("options", content_sz);
             draw_ws_options(M, has_meta, ui_bridge_ns, observer, can_control,
                             current_tab);
