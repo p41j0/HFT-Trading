@@ -636,6 +636,28 @@ std::string trim_space(std::string s) {
     return s;
 }
 
+// Resolve the default ml_alpha model path for a symbol: an explicit
+// <SYM>.ml_model wins; otherwise models/<SYM>_linear.json, falling back to the
+// all-lowercase models/<sym>_linear.json if only that exists (portable to
+// case-sensitive filesystems; the tracked EURUSD model is lowercase).
+std::string resolve_ml_model_path(const std::string& cfg_text,
+                                  const std::string& sym) {
+    const std::string key = sym + ".ml_model";
+    const std::string upper = "models/" + sym + "_linear.json";
+    if (lookup_str(cfg_text, key, "\x01") != "\x01")
+        return lookup_str(cfg_text, key, upper);
+    std::string lower_sym = sym;
+    for (auto& ch : lower_sym)
+        ch = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ch)));
+    const std::string lower = "models/" + lower_sym + "_linear.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(upper, ec) &&
+        std::filesystem::exists(lower, ec))
+        return lower;
+    return upper;
+}
+
 // S13 PairSpec numeric keys are money/risk floors: an explicit malformed value
 // must fail startup, never silently fall back to the lookup_num default (which
 // would disable a stop or a confirmation). A missing key still takes `def`.
@@ -2203,17 +2225,14 @@ int main(int argc, char** argv) {
                 if (st == "ml_alpha") { wants_ml = true; break; }
             if (wants_ml) {
                 const std::string model_key = pf + "ml_model";
-                const std::string own_default =
-                    "models/" + nm + "_linear.json";
-                const std::string model_path = lookup_str(
-                    cfg.raw, model_key, own_default);
+                const std::string model_path =
+                    resolve_ml_model_path(cfg.raw, nm);
                 std::error_code mec;
-                const bool exist = std::filesystem::exists(model_path, mec);
-                if (!exist) {
+                if (!std::filesystem::exists(model_path, mec)) {
                     std::printf(
-                        "FATAL config: %s uses ml_alpha but has no %s and the "
-                        "per-symbol default '%s' does not exist; set %s "
-                        "explicitly (no cross-symbol model fallback)\n",
+                        "FATAL config: %s uses ml_alpha but has no %s and no "
+                        "per-symbol default '%s' exists; set %s explicitly "
+                        "(no cross-symbol model fallback)\n",
                         nm.c_str(), model_key.c_str(), model_path.c_str(),
                         model_key.c_str());
                     return 2;
@@ -3346,8 +3365,7 @@ int main(int argc, char** argv) {
 
 
             if (stype == "ml_alpha") {
-                const std::string model_path = lookup_str(
-                    cfg.raw, pf + "ml_model", "models/" + nm + "_linear.json");
+                const std::string model_path = resolve_ml_model_path(cfg.raw, nm);
                 OnnxStatus onnx{};
                 const MlModel model = load_model(model_path, &onnx);
                 if (onnx.fell_back)
@@ -3787,8 +3805,7 @@ int main(int argc, char** argv) {
             ip.commission_points = lookup_num(
                 cfg.raw, pf + "commission_points", cfg.commission_points);
             if (stype == "ml_alpha") {
-                ip.model_path = lookup_str(
-                    cfg.raw, pf + "ml_model", "models/" + nm + "_linear.json");
+                ip.model_path = resolve_ml_model_path(cfg.raw, nm);
                 ip.window = static_cast<std::size_t>(std::llround(
                     lookup_num(cfg.raw, pf + "window", 32)));
             } else if (stype == "meanrev") {

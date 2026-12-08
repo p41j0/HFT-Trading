@@ -820,9 +820,21 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                 // M0: ML alpha is backtestable. Load the same model the engine
                 // uses (<SYM>.ml_model, default models/<SYM>_linear.json — never
                 // another symbol's model) so a trained artefact can be evaluated
-                // offline before live.
-                const std::string model_path = cfg_str(
+                // offline before live. Falls back to the lowercase file too.
+                std::string model_path = cfg_str(
                     cfg, nm + ".ml_model", "models/" + nm + "_linear.json");
+                if (cfg_str(cfg, nm + ".ml_model", "").empty()) {
+                    std::string lower_sym = nm;
+                    for (auto& ch : lower_sym)
+                        ch = static_cast<char>(std::tolower(
+                            static_cast<unsigned char>(ch)));
+                    const std::string lower =
+                        "models/" + lower_sym + "_linear.json";
+                    std::error_code mec;
+                    if (!std::filesystem::exists(model_path, mec) &&
+                        std::filesystem::exists(lower, mec))
+                        model_path = lower;
+                }
                 OnnxStatus onnx{};
                 const MlModel model = load_model(model_path, &onnx);
                 if (!model.valid()) {
