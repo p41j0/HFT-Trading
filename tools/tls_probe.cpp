@@ -91,7 +91,11 @@ int main(int argc, char** argv) {
     {
         const std::time_t t = std::time(nullptr);
         std::tm g{};
+#if defined(_WIN32)
         gmtime_s(&g, &t);
+#else
+        gmtime_r(&t, &g); // POSIX; gmtime_s is MSVC-only (arg order differs)
+#endif
         std::snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d:%02d:%02d",
                       g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour,
                       g.tm_min, g.tm_sec);
