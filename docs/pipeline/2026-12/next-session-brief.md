@@ -4,11 +4,11 @@
 
 | Item | Nilai |
 |---|---|
-| Status terakhir | M5 selesai (Kalman scalar); Treelite ditunda |
-| Sesi selesai | S-A, S-B, S-C, S-D (1–7), M1, M2 (a,b), Fix #1/#2, M3, M4, M5 |
-| Artefak terakhir | commit edb5c21 (M5) |
-| Commit terakhir yang diperiksa | edb5c21 |
-| Catatan | M5 edb5c21: `include/hft/kalman_scalar.hpp` (scalar, tanpa Eigen) di-wire ke MlAlphaStrategy; `<SYM>.kalman_q`+`kalman_r` (point^2) opsional >0 → mid dihaluskan sebelum FeatureStore; default 0 = off (raw, perilaku lama). Per-simbol, key di schema, divalidasi exit-2 (finite, 0..1e18). Test: off/passthrough, seed, konvergen, varians turun, smoothing p2p; runtime log q/r; negatif exit-2. **Treelite sengaja ditunda**: butuh dependency build baru + backend non-linear, melanggar kontrak MlModel linear; ONNX tetap host non-linear. Build 0 err, ctest 8/8, 14/14 config valid, model utuh. |
+| Status terakhir | Selesai: batch 1–7 + M0–M5 + seed model; di-push |
+| Sesi selesai | S-A, S-B, S-C, S-D (1–7), M1, M2 (a,b), Fix #1/#2, M3, M4, M5, seed-models |
+| Artefak terakhir | commit a9c484b (docs) / a3382bb (seed model) — pushed ke origin/main |
+| Commit terakhir yang diperiksa | a9c484b |
+| Catatan | Semua rencana tertutup. Terakhir: M5 edb5c21 (Kalman scalar, Treelite ditunda), a3382bb seed model per-simbol + resolver portabel (Linux lowercase), a9c484b docs. Audit akhir: build_release di-relink (0 error, warning hanya kelas pre-existing), ctest 8/8, 14/14 config valid, semua key ML baru (`ml_model/ml_gap_*/kalman_*/ou_theta`) per-simbol & terdaftar di schema. **Backlog**: ml_alpha di Tab (jalur preset abaikan M1/M5) — bahas sesi siguiente. |
 
 Aturan pembaruan: setiap sesi WAJIB mengubah baris tabel di atas sebelum
 ditutup (status, sesi selesai, artefak, commit, catatan). Jika sesi gagal di
