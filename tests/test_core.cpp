@@ -39,6 +39,7 @@
 #include "hft/hold_policy.hpp"
 #include "hft/ou_horizon.hpp"
 #include "hft/kalman_scalar.hpp"
+#include "hft/pair_scorer.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/config_schema.hpp"
@@ -5113,6 +5114,55 @@ int main() {
             }
             CHECK((hi - lo) < 100.0); // far below the raw 100 swing
         }
+    }
+
+    // 48b. PairScorer (C): feature layout matches the trainer (11 features,
+    //      timing at 6..8, momentum at 9..10) and the verdict follows the
+    //      model score vs threshold. A layout mismatch must fail safe (false).
+    {
+        using namespace hft;
+        // Synthetic 11-weight model: w10 (d(gap_ba)) strongly negative so a
+        // widening B-cheap gap pushes the score below threshold.
+        MlModel m;
+        m.w.assign(11, 0.0);
+        m.mean.assign(11, 0.0);
+        m.std.assign(11, 1.0);
+        m.b = 0.0;
+        m.threshold = 1.0;
+        m.w[10] = 5.0; // leans on d(gap_ba)
+
+        PairScorerState st;
+        st.reset(1000, 96); // point 0.001
+
+        // Feed a converging gap_ba so momentum (w10) is positive and growing.
+        // gap_ba = (bid_a - ask_b)/pt; raise bid_a over the window.
+        bool verdict = false;
+        for (int i = 0; i < 12; ++i) {
+            Px bid_a = 1000000 + i * 500; // rises
+            Px ask_a = bid_a + 100;
+            Px bid_b = 1000000;
+            Px ask_b = bid_b + 100;
+            std::vector<double> x;
+            CHECK(build_pair_features(st, 2, bid_a, ask_a, 3, bid_b, ask_b,
+                                      1000000000LL + i * 1000000000LL,
+                                      true, m, x));
+            CHECK(x.size() == kPairFeatureCount);
+            if (!x.empty()) {
+                // timing live at 6..8, momentum at 9,10
+                CHECK(x[9] != 0.0 || i < 10); // momentum appears after 10 rows
+            }
+            verdict = pair_verdict(st, bid_a, ask_a, bid_b, ask_b,
+                                   1000000000LL + i * 1000000000LL, true, m);
+        }
+        CHECK(verdict); // strong positive momentum -> score >= threshold
+
+        // Layout mismatch (10 weights) must fail safe.
+        MlModel wrong;
+        wrong.w.assign(10, 1.0);
+        PairScorerState st2;
+        st2.reset(1000, 96);
+        CHECK(!pair_verdict(st2, 1000000, 1000100, 1000000, 1000100,
+                            1000000000LL, true, wrong));
     }
 
     // cFIX symbols override parser (UI editor -> engine --cfix-symbols).

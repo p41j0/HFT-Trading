@@ -53,6 +53,7 @@
 #include "hft/volume.hpp"
 #include "hft/trace.hpp"
 #include "hft/ml_strategy.hpp"
+#include "hft/pair_scorer.hpp"
 #include "hft/online_learner.hpp"
 
 #include <algorithm>
@@ -162,6 +163,13 @@ struct SymbolEngine {
     bool          pair_locked     = false; // both hedge legs filled + journaled
     SymbolEngine* pair_partner    = nullptr; // S14: dynamic hedge sibling
     bool          multi_leg       = false; // S14: strategy came from multileg_venues
+    // C: cross-venue ML gate (opt-in). When ml_gate_model is valid, the engine
+    // scores the two legs each candidate tick and forwards a verdict to the
+    // TwoLeg strategy. Default inactive (invalid model = gate never engaged).
+    bool             ml_gate_on = false;
+    hft::MlModel     ml_gate_model;
+    hft::PairScorerState ml_scorer;
+    std::uint32_t    ml_legb_venue = 0; // B leg venue for the pair scorer
     // S15 OneLegHidden state (per engine). hidden_hedge is the leg that is
     // closed at hidden_release_ns; hidden_primary is the surviving one.
     bool          hidden_mode     = false;
@@ -3454,6 +3462,35 @@ int main(int argc, char** argv) {
                     // DrawdownPerSlot book (points from the entry gap).
                     e->pair_slots      = pair_cfg.slots;
                     e->pair_slot_dd_x  = pair_cfg.slot_dd_points;
+                    // C: optional cross-venue ML gate. Opt-in per symbol via
+                    // <SYM>.ml_gate_model (a layout="pair" model). Default off:
+                    // missing key leaves the gate inactive.
+                    {
+                        const std::string gate_path = lookup_str(
+                            cfg.raw, pf + "ml_gate_model", "");
+                        if (!gate_path.empty()) {
+                            OnnxStatus gonnx{};
+                            e->ml_gate_model = load_model(gate_path, &gonnx);
+                            if (!e->ml_gate_model.valid() ||
+                                e->ml_gate_model.w.size() !=
+                                    hft::kPairFeatureCount) {
+                                std::printf(
+                                    "WARN %s.ml_gate_model '%s' invalid or not "
+                                    "a pair model (%zu weights, need %zu); gate "
+                                    "OFF\n", nm.c_str(), gate_path.c_str(),
+                                    e->ml_gate_model.w.size(),
+                                    hft::kPairFeatureCount);
+                                e->ml_gate_on = false;
+                            } else {
+                                e->ml_gate_on = true;
+                                e->ml_scorer.reset(sym_point_px, 96);
+                                e->ml_legb_venue = cfg.legb_venue_id;
+                                std::printf("strategy [%s] twoleg ML gate ON "
+                                            "model=%s\n", e->name.c_str(),
+                                            gate_path.c_str());
+                            }
+                        }
+                    }
                 }
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
                                           "combined_gap");
@@ -9010,6 +9047,31 @@ int main(int argc, char** argv) {
                                                ? eng->keeper.avg_entry()
                                                : 0);
             }
+            // C: cross-venue ML gate. If enabled for this twoleg engine, score
+            // the CURRENT two-leg quotes and forward a verdict before the
+            // strategy evaluates. Default off (ml_gate_on false) -> no-op.
+            if (eng->ml_gate_on && eng->ml_gate_model.valid() &&
+                eng->stg_type == "twoleg") {
+                auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                    eng->strat.get());
+                if (tl != nullptr) {
+                    const auto qa = venue_quotes.find(eng->trade_venue);
+                    const auto qb = venue_quotes.find(eng->ml_legb_venue);
+                    if (qa != venue_quotes.end() &&
+                        qb != venue_quotes.end()) {
+                        const bool b_changed =
+                            qb->second.ts_ns == tick.receive_ts_ns &&
+                            tick.venue_id == eng->ml_legb_venue;
+                        const bool allow = hft::pair_verdict(
+                            eng->ml_scorer, qa->second.bid, qa->second.ask,
+                            qb->second.bid, qb->second.ask, tick.receive_ts_ns,
+                            b_changed, eng->ml_gate_model);
+                        tl->set_ml_gate(true);
+                        tl->set_ml_verdict(allow);
+                    }
+                }
+            }
+
             eng->strat->on_tick(tick);
 
             // M1: apply gap-convergence labels the strategy resolved on this
