@@ -2237,6 +2237,21 @@ int main() {
             CHECK(std::fabs(snap.features[0] - ml.features()[0]) > 1e-9);
     }
 
+    // 25f. The score reported is exactly what the model computes from the
+    // features() vector (so the vector fed to learning is the one scored).
+    {
+        const MlModel m = MlModel::load_file("models/eurusd_linear.json");
+        CHECK(m.valid());
+        MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 32);
+        const Px base = 108455000;
+        for (int i = 0; i < 12; ++i)
+            ml.on_tick(make_tick(2, base + (i % 3) * 500,
+                                 base + (i % 3) * 500 + 1000));
+        CHECK(!ml.features().empty());
+        CHECK(std::fabs(ml.last_score() - m.compute(ml.features())) < 1e-9);
+        CHECK(ml.features().size() == 6); // canonical FeatureStore layout
+    }
+
     // 25c. M1 gap-convergence label: a signal whose deviation from the mean
     // contracts by >= gap_label_points within the horizon labels +1; one whose
     // deviation stays/widens labels -1. Labels resolve from on_tick only.
