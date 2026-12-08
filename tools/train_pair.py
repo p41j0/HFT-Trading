@@ -62,17 +62,21 @@ def load_pair(path):
     return rows
 
 
-def build_features(rows, point, z_window):
-    """Return (feature_rows, mid_gaps). Features per row; mid_gaps for labels."""
+def build_features(rows, point, z_window, fee_points=0.0):
+    """Return feature rows. Features per row.
+
+    Net-of-cost: the executable gaps are reduced by the round-trip cost of the
+    two-leg trade (both legs' spread is already implicit in using bid/ask, but
+    commission/swap is not). fee_points is charged once per side-pair.
+    """
     xs = []
-    mid_gaps = []
-    # running sums for a simple rolling mean/std of mid_gap (window z_window)
     win = []
     for (bid_a, ask_a, bid_b, ask_b) in rows:
         mid_a = (bid_a + ask_a) / 2.0
         mid_b = (bid_b + ask_b) / 2.0
-        gap_ab = (bid_b - ask_a) / point
-        gap_ba = (bid_a - ask_b) / point
+        # Executable gap net of the two-leg cost.
+        gap_ab = (bid_b - ask_a) / point - fee_points
+        gap_ba = (bid_a - ask_b) / point - fee_points
         mid_gap = (mid_a - mid_b) / point
         win.append(mid_gap)
         if len(win) > z_window:
@@ -81,32 +85,36 @@ def build_features(rows, point, z_window):
         var = sum((v - mean) ** 2 for v in win) / len(win)
         sd = math.sqrt(var) if var > 0 else 0.0
         z = (mid_gap - mean) / sd if sd > 0 else 0.0
-        spread_a = (ask_a - bid_a) / point
-        spread_b = (ask_b - bid_b) / point
-        xs.append([gap_ab, gap_ba, mid_gap, z, spread_a, spread_b])
-        mid_gaps.append(mid_gap)
-    return xs, mid_gaps
+        # Rate of change of the gap over the last few rows (convergence speed).
+        xs.append([gap_ab, gap_ba, mid_gap, z,
+                   (ask_a - bid_a) / point, (ask_b - bid_b) / point])
+    # Add gap momentum: change in the best directional gap over 10 rows.
+    for i in range(len(xs)):
+        j = i - 10
+        if j >= 0:
+            xs[i].append(xs[i][0] - xs[j][0])  # d(gap_ab)
+            xs[i].append(xs[i][1] - xs[j][1])  # d(gap_ba)
+        else:
+            xs[i].append(0.0)
+            xs[i].append(0.0)
+    return xs
 
 
-def build_labels(xs, horizon, min_converge):
-    """+1 if the best executable gap at entry closes by >= min_converge
-    points within `horizon` rows; -1 otherwise. Drops the tail with no horizon."""
+def build_labels(xs, horizon, min_converge, fee_points=0.0):
+    """+1 if the best executable gap at entry closes by >= min_converge points
+    (NET of cost) within `horizon` rows; -1 otherwise."""
     ys = []
     n = len(xs)
     for i in range(n - horizon):
         gap_ab = xs[i][0]
         gap_ba = xs[i][1]
-        best_dir = 0  # 0 = A->B (gap_ab), 1 = B->A (gap_ba)
-        entry = gap_ab
-        if gap_ba > gap_ab:
-            best_dir = 1
-            entry = gap_ba
-        # The gap closes if, within the horizon, the SAME directional gap drops
-        # by min_converge from entry.
+        use_ab = gap_ab >= gap_ba
+        entry = gap_ab if use_ab else gap_ba
+        k = 0 if use_ab else 1
         closed = False
         for j in range(i + 1, i + 1 + horizon):
-            g = xs[j][best_dir]
-            if entry - g >= min_converge:
+            g = xs[j][k]
+            if entry - g >= min_converge:  # net-of-cost convergence
                 closed = True
                 break
         ys.append(1.0 if closed else -1.0)
@@ -159,6 +167,8 @@ def main():
     ap.add_argument("--min-converge-points", type=float, default=5.0,
                     help="gap must shrink by this many points to label +1")
     ap.add_argument("--z-window", type=int, default=64)
+    ap.add_argument("--fee-points", type=float, default=0.0,
+                    help="round-trip cost per leg-pair, subtracted from gaps")
     ap.add_argument("--l2", type=float, default=1e-3)
     ap.add_argument("--out", default="pair_model.json")
     a = ap.parse_args()
@@ -166,11 +176,12 @@ def main():
     rows = load_pair(a.pair_csv)
     if len(rows) < a.horizon + 50:
         raise SystemExit(f"pair CSV too short ({len(rows)} rows)")
-    xs, _ = build_features(rows, a.point, a.z_window)
-    ys = build_labels(xs, a.horizon, a.min_converge_points)
+    xs = build_features(rows, a.point, a.z_window, a.fee_points)
+    ys = build_labels(xs, a.horizon, a.min_converge_points, a.fee_points)
     xs = xs[:len(ys)]  # drop the tail without a label
     pos = sum(1 for y in ys if y > 0)
-    print(f"rows {len(xs)}, label +1 {pos} / -1 {len(ys)-pos}")
+    print(f"rows {len(xs)}, label +1 {pos} / -1 {len(ys)-pos}, "
+          f"feat {len(xs[0])}")
 
     means, stds = fit_standardizer(xs)
     xs_z = [standardize(x, means, stds) for x in xs]
