@@ -1091,6 +1091,9 @@ struct MlLabState {
     std::string status;
     std::string log_path;
     std::string log;
+    // Dataset validation result of the chosen CSV (Import / validate button).
+    std::string dataset_report;
+    bool        dataset_ok = false;
 };
 MlLabState g_ml_lab;
 
@@ -1608,6 +1611,79 @@ bool ml_lab_inputs_ok(std::string& err) {
     }
     if (!(g_ml_lab.l2 >= 0.0)) { err = "l2 must be >= 0"; return false; }
     return true;
+}
+
+// Validate the chosen tick CSV before training: header, row count, symbol
+// match, and the time span. Reports provenance honestly — a tick CSV exported
+// from MT5 CopyTicksRange contains only what the broker actually stored; a
+// tiny file means little real history, not an error to paper over.
+void ml_lab_validate_dataset() {
+    g_ml_lab.dataset_report.clear();
+    g_ml_lab.dataset_ok = false;
+    const std::string path = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
+    std::ifstream in(path);
+    if (!in) {
+        g_ml_lab.dataset_report = "cannot open: " + path;
+        return;
+    }
+    std::string header;
+    std::getline(in, header);
+    if (header.rfind("receive_ns", 0) != 0) {
+        g_ml_lab.dataset_report =
+            "bad header (expected receive_ns,symbol,bid,ask): " + header;
+        return;
+    }
+    const std::string want_sym = trim_ws(g_ml_lab.symbol);
+    std::string line;
+    std::uint64_t rows = 0, bad = 0, other_sym = 0;
+    double first_ns = -1.0, last_ns = -1.0;
+    bool monotonic = true;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        // receive_ns,symbol,bid,ask
+        const std::size_t c1 = line.find(',');
+        if (c1 == std::string::npos) { ++bad; continue; }
+        const std::size_t c2 = line.find(',', c1 + 1);
+        const std::size_t c3 = (c2 == std::string::npos)
+                                   ? std::string::npos
+                                   : line.find(',', c2 + 1);
+        if (c2 == std::string::npos || c3 == std::string::npos) {
+            ++bad;
+            continue;
+        }
+        const std::string ns = line.substr(0, c1);
+        const std::string sy = line.substr(c1 + 1, c2 - c1 - 1);
+        char* e = nullptr;
+        const double t = std::strtod(ns.c_str(), &e);
+        if (e == ns.c_str() || *e != '\0') { ++bad; continue; }
+        if (!want_sym.empty() && sy != want_sym) { ++other_sym; continue; }
+        if (first_ns < 0.0) first_ns = t;
+        if (last_ns >= 0.0 && t < last_ns) monotonic = false;
+        last_ns = t;
+        ++rows;
+    }
+    if (rows == 0) {
+        g_ml_lab.dataset_report =
+            "no usable rows for symbol " + want_sym +
+            (bad ? " (" + std::to_string(bad) + " malformed)" : "");
+        return;
+    }
+    const double span_s = (last_ns - first_ns) / 1e9;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "%llu rows, span %.1f h%s%s%s",
+                  static_cast<unsigned long long>(rows),
+                  span_s / 3600.0,
+                  bad ? ", some malformed skipped" : "",
+                  other_sym ? ", other-symbol rows ignored" : "",
+                  monotonic ? "" : ", WARNING time not monotonic");
+    g_ml_lab.dataset_report = buf;
+    if (rows < 500) {
+        g_ml_lab.dataset_report +=
+            "  [few rows: broker likely stored little REAL tick history; "
+            "CopyTicksRange does not fabricate ticks]";
+    }
+    g_ml_lab.dataset_ok = (rows >= 500);
 }
 
 void ml_lab_start() {
@@ -5830,6 +5906,19 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
             ImGui::SameLine();
             ImGui::TextDisabled("price increment (EURUSD 0.00001, "
                                 "XAUUSD 0.01, USDJPY 0.001)");
+
+            ImGui::Spacing();
+            if (ImGui::Button("Validate dataset", ImVec2(150, 24)))
+                ml_lab_validate_dataset();
+            ImGui::SameLine();
+            ImGui::TextDisabled(
+                "expects ticks/<SYM>.csv from connectors/mt5/MqlTickExport.mq5");
+            if (!g_ml_lab.dataset_report.empty()) {
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(
+                        g_ml_lab.dataset_ok ? kColPositive : kColWarnFg),
+                    "%s", g_ml_lab.dataset_report.c_str());
+            }
 
             section_label("TRAINING PARAMETERS");
             ImGui::SetNextItemWidth(120);

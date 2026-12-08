@@ -20,12 +20,16 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
 
 ## Backlog (belum dikerjakan)
 
-- **Data training per simbol belum ada.** `tools/train_linear_alpha.py` (Ridge
-  + standardisasi, offline) siap, dan tab UI **ML Lab** (commit de68a64) sudah
-  menyediakan Train/Model-status/Evaluate. Yang belum: CSV tick per simbol
-  (EURUSD, XAUUSD, AUDUSD, GBPUSD, USDJPY, USDCAD, USDCHF, NZDUSD, BTCUSD,
-  ETHUSD). Tanpa data, model yang ada = seed netral. Menunggu data / keputusan
-  sumber tick.
+- **Data training per simbol.** `tools/train_linear_alpha.py` (Ridge
+  + standardisasi, offline) siap; tab UI **ML Lab** punya Train (dengan
+  **Validate dataset**), Model-status, Evaluate. **Eksportir tick MT5**
+  `connectors/mt5/MqlTickExport.mq5` (CopyTicksRange → CSV `receive_ns,symbol,
+  bid,ask`) sudah dibuat & terkompilasi 0 error; jalankan di terminal MT5 untuk
+  menghasilkan `ticks/<SYM>.csv`, lalu **Validate dataset** di ML Lab sebelum
+  Train. Cache `.tkc/ticks.dat` MT5 **tidak** di-parse langsung (proprietary).
+  cTrader: ekspor lewat Data Export. Catatan: CopyTicksRange hanya mengembalikan
+  tick NYATA yang tersimpan broker — file kecil = history tick real minim, bukan
+  dipalsukan.
 - **ml_alpha di Tab/instance (dibahas sesi berikutnya).** Jalur tab
   (`build_preset_engine`, `preset.strategy=="ml_alpha"`) saat ini membangun
   `MlAlphaStrategy` **hanya** dengan `(venue, symbol, point, model, lot, window)`
