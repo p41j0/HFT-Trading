@@ -58,7 +58,9 @@ def load_pair(path):
                 continue
             if bid_a <= 0 or bid_b <= 0:
                 continue
-            rows.append((bid_a, ask_a, bid_b, ask_b))
+            dta = float(row[6]) if len(row) > 6 else 0.0
+            dtb = float(row[7]) if len(row) > 7 else 0.0
+            rows.append((bid_a, ask_a, bid_b, ask_b, dta, dtb))
     return rows
 
 
@@ -71,12 +73,11 @@ def build_features(rows, point, z_window, fee_points=0.0):
     """
     xs = []
     win = []
-    for (bid_a, ask_a, bid_b, ask_b) in rows:
+    for (bid_a, ask_a, bid_b, ask_b, dta, dtb) in rows:
         mid_a = (bid_a + ask_a) / 2.0
         mid_b = (bid_b + ask_b) / 2.0
-        # Executable gap net of the two-leg cost.
-        gap_ab = (bid_b - ask_a) / point - fee_points
-        gap_ba = (bid_a - ask_b) / point - fee_points
+        gap_ab = (bid_b - ask_a) / point
+        gap_ba = (bid_a - ask_b) / point
         mid_gap = (mid_a - mid_b) / point
         win.append(mid_gap)
         if len(win) > z_window:
@@ -85,9 +86,11 @@ def build_features(rows, point, z_window, fee_points=0.0):
         var = sum((v - mean) ** 2 for v in win) / len(win)
         sd = math.sqrt(var) if var > 0 else 0.0
         z = (mid_gap - mean) / sd if sd > 0 else 0.0
-        # Rate of change of the gap over the last few rows (convergence speed).
+        # Sub-tick/timing features (proved to lift AUC): latency of A vs B and
+        # B tick velocity. dta/dt_b are microseconds in the pair CSV.
         xs.append([gap_ab, gap_ba, mid_gap, z,
-                   (ask_a - bid_a) / point, (ask_b - bid_b) / point])
+                   (ask_a - bid_a) / point, (ask_b - bid_b) / point,
+                   dta / 1000.0, math.log1p(abs(dta) / 1000.0), dtb / 1000.0])
     # Add gap momentum: change in the best directional gap over 10 rows.
     for i in range(len(xs)):
         j = i - 10
@@ -176,8 +179,11 @@ def main():
     rows = load_pair(a.pair_csv)
     if len(rows) < a.horizon + 50:
         raise SystemExit(f"pair CSV too short ({len(rows)} rows)")
-    xs = build_features(rows, a.point, a.z_window, a.fee_points)
-    ys = build_labels(xs, a.horizon, a.min_converge_points, a.fee_points)
+    xs = build_features(rows, a.point, a.z_window, 0.0)
+    # Net-of-cost must be encoded in the threshold (a plain fee subtraction
+    # cancels out of labels): require convergence >= fee + margin points.
+    net_mc = a.min_converge_points + a.fee_points
+    ys = build_labels(xs, a.horizon, net_mc, 0.0)
     xs = xs[:len(ys)]  # drop the tail without a label
     pos = sum(1 for y in ys if y > 0)
     print(f"rows {len(xs)}, label +1 {pos} / -1 {len(ys)-pos}, "

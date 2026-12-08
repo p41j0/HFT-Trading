@@ -429,6 +429,18 @@ public:
 
     double        last_gap_points() const noexcept { return last_gap_points_; }
     std::uint64_t ticks_seen() const noexcept { return ticks_seen_; }
+
+    // C (cross-venue ML gate): when enabled, a candidate gap signal is only
+    // emitted if an external scorer's verdict (for the CURRENT candidate)
+    // returns true. The scorer keyed by tick would be heavy; instead the
+    // engine sets the latest verdict per call via set_ml_verdict() right
+    // before the strategy evaluates on the tick that can fire. Default off.
+    void set_ml_gate(bool on) noexcept { ml_gate_on_ = on; }
+    bool ml_gate_enabled() const noexcept { return ml_gate_on_; }
+    void set_ml_verdict(bool allow) noexcept { ml_verdict_ = allow; }
+    // True when a gap candidate exists but the last verdict blocked it (so the
+    // engine/UI can count vetoes). Built for observability, not trading.
+    bool last_candidate_vetoed() const noexcept { return ml_vetoed_; }
     // Use venue depth microprice instead of the simple mid when available.
     void set_microprice(bool v) noexcept { use_microprice_ = v; }
     bool uses_microprice() const noexcept { return use_microprice_; }
@@ -577,6 +589,12 @@ private:
     Nanos        eval_ns_        = 0;
     Nanos        cand_since_ns_  = 0;
     int          cand_kind_      = -1; // 0 = A cheap, 1 = B cheap
+
+    // C: cross-venue ML gate (opt-in). When on, a confirmed candidate is only
+    // emitted if ml_verdict_ is true for this evaluation.
+    bool         ml_gate_on_ = false;
+    bool         ml_verdict_ = true;
+    bool         ml_vetoed_  = false;
 };
 
 // Mean reversion on a single venue stream: rolling window of mid prices;

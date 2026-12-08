@@ -165,14 +165,20 @@ def merge(a, b, offset_s, out_path, symbol):
     with open(out_path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["receive_ns", "symbol", "bid_a", "ask_a",
-                    "bid_b", "ask_b"])
+                    "bid_b", "ask_b", "dt_a_us", "dt_b_us"])
         n = merge_into(a, b, offset_s, w, symbol)
     return n
 
 
 def merge_into(a, b, offset_s, w, symbol):
     """Pair rows of a and b (a shifted by offset_s onto b's clock) and write
-    to the existing csv writer `w`. Returns the number of paired rows."""
+    to the existing csv writer `w`. Returns the number of paired rows.
+
+    Emits two timing columns after the quotes so downstream sub-tick features
+    can be built:
+      dt_a_us : t_b - (t_a+shift), i.e. how much newer B is than A (us, signed)
+      dt_b_us : next B tick interval at this row (us), a tick-velocity proxy
+    """
     shift = offset_s * 1_000_000_000
     bts = [x[0] for x in b]
     n = 0
@@ -191,7 +197,9 @@ def merge_into(a, b, offset_s, w, symbol):
             j -= 1
         A = a[ai]
         B = b[j]
-        w.writerow([B[0], symbol, A[2], A[3], B[2], B[3]])
+        dt_a_us = int((B[0] - ta) // 1000)  # signed us, B minus A
+        dt_b_us = int((bts[j + 1] - bts[j]) // 1000) if j + 1 < lb else 0
+        w.writerow([B[0], symbol, A[2], A[3], B[2], B[3], dt_a_us, dt_b_us])
         n += 1
         ai += 1
     return n
@@ -254,7 +262,7 @@ def main():
         with open(a.out, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["receive_ns", "symbol", "bid_a", "ask_a",
-                        "bid_b", "ask_b"])
+                        "bid_b", "ask_b", "dt_a_us", "dt_b_us"])
             for d in range(a.days):
                 lo = base + d * DAY_NS
                 hi = lo + DAY_NS

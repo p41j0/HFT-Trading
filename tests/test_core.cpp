@@ -2962,7 +2962,29 @@ int main() {
         CHECK(!tl.poll_signal().has_value());
     }
 
-    // 38. TwoLeg combined-profit exit (FH_RegPipe semantics): dev_metric =
+    // 37b. Cross-venue ML gate (C): default off = unchanged; when on, a
+    //      candidate is suppressed iff the verdict is false, and the veto is
+    //      observable. Re-arming the verdict lets the same gap through.
+    {
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 25 /*gap*/, 20 /*spr*/, 1);
+        CHECK(!tl.ml_gate_enabled()); // default off
+        tl.on_tick(make_tick(2, 108450000, 108452000));
+        tl.on_tick(make_tick(3, 108450000, 108452000));
+
+        // Enable the gate and veto: a real gap must NOT produce a signal.
+        tl.set_ml_gate(true);
+        tl.set_ml_verdict(false);
+        tl.on_tick(make_tick(3, 108530000, 108532000)); // 78pt gap
+        CHECK(!tl.poll_signal().has_value());
+        CHECK(tl.last_candidate_vetoed());
+
+        // Allow: the same gap now emits, and the veto flag clears.
+        tl.set_ml_verdict(true);
+        tl.on_tick(make_tick(3, 108530000, 108532000));
+        CHECK(tl.poll_signal().has_value());
+        CHECK(!tl.last_candidate_vetoed());
+    }
+
     //     entry gap minus current unwind cost, positive on gap narrowing.
     {
         TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 25 /*gap*/, 20 /*spr*/, 1);

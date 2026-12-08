@@ -32,9 +32,11 @@ def load(f):
                 t = int(row[0])
                 ba = float(row[2]); aa = float(row[3])
                 bb = float(row[4]); ab = float(row[5])
+                dta = float(row[6]) if len(row) > 6 else 0.0
+                dtb = float(row[7]) if len(row) > 7 else 0.0
             except ValueError:
                 continue
-            rows.append((t, ba, aa, bb, ab))
+            rows.append((t, ba, aa, bb, ab, dta, dtb))
     return rows
 
 
@@ -47,7 +49,7 @@ def build(rows, point, Z, fee):
     win = deque()
     mg_hist = []
     gaps = []  # (gab, gba) per row for momentum
-    for (t, ba, aa, bb, ab) in rows:
+    for (t, ba, aa, bb, ab, dta, dtb) in rows:
         ma = (ba + aa) * 0.5
         mb = (bb + ab) * 0.5
         # Raw executable gaps. A constant fee subtracts equally from both and
@@ -69,7 +71,10 @@ def build(rows, point, Z, fee):
             var += d * d
         sd = math.sqrt(var / len(win))
         z = (mg - m) / sd if sd > 0 else 0.0
-        X.append([gab, gba, mg, z, (aa - ba) / point, (ab - bb) / point])
+        X.append([gab, gba, mg, z, (aa - ba) / point, (ab - bb) / point,
+                  dta / 1000.0,            # latency A stale vs B, ms (signed)
+                  math.log1p(abs(dta) / 1000.0),  # log latency, bounded
+                  dtb / 1000.0])           # B tick interval, ms (velocity)
         gaps.append((gab, gba))
         sec = t // 1_000_000_000
         day.append(sec // 86400)

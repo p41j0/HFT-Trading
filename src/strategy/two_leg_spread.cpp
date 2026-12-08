@@ -107,6 +107,16 @@ void TwoLegSpreadStrategy::evaluate() {
     cand_since_ns_ = 0;
     cand_kind_     = -1;
 
+    // C: cross-venue ML gate. The engine computes a verdict for this candidate
+    // (from cross-venue features) and sets it just before evaluation; if the
+    // gate is on and the verdict is false, suppress this entry. Default off, so
+    // behaviour is unchanged unless the operator enables it.
+    if (ml_gate_on_ && !ml_verdict_) {
+        ml_vetoed_ = true;
+        return;
+    }
+    ml_vetoed_ = false;
+
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
     sig.qty = lot_micro_;
