@@ -144,6 +144,14 @@ public:
     // Actual feature vector used for the latest score, so the engine's online
     // feedback updates from REAL features (not a fabricated stand-in).
     const std::vector<double>& features() const noexcept { return last_features_; }
+    // M3: a (score, features) snapshot taken the moment a signal is emitted, so
+    // the engine stores the SIGNAL-TIME vector for the eventual fill instead of
+    // whatever the feature ring holds when the fill report arrives several ticks
+    // later.
+    struct SignalSnapshot { double score = 0.0; std::vector<double> features; };
+    SignalSnapshot snapshot() const {
+        return SignalSnapshot{last_score_, last_features_};
+    }
     double dev_metric() const override { return 0.0; }
     const char* symbol_name() const override { return symbol_; }
 

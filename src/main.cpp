@@ -3957,6 +3957,10 @@ int main(int argc, char** argv) {
     // and multi-position safe.
     struct MlEntry { double score = 0.0; std::vector<double> features; };
     std::unordered_map<std::uint64_t, MlEntry> ml_entries; // position_id -> entry
+    // M3 (Batch 3): signal-time snapshot keyed by client_order_id, captured when
+    // the signal is dispatched and moved into ml_entries when the entry fill
+    // reports the position_id. Removed on any terminal report for that order.
+    std::unordered_map<std::uint64_t, MlEntry> ml_pending_signal;
     std::map<std::string, double> engine_pnl_history;      // engine name -> running PnL for promotion
     std::map<std::string, double> engine_win_rate;         // engine name -> win rate approximation
 
@@ -7119,6 +7123,7 @@ int main(int argc, char** argv) {
                 // the terminal report. order_owner_ is NOT erased here: the ML
                 // entry capture below still resolves the owner via it.
                 order_is_exit.erase(rep->client_order_id);
+                ml_pending_signal.erase(rep->client_order_id);
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
@@ -7377,18 +7382,33 @@ int main(int argc, char** argv) {
                                 MlAlphaStrategy* ml_stg =
                                     dynamic_cast<MlAlphaStrategy*>(
                                         owner_eng->strat.get());
-                                if (ml_stg && !ml_stg->features().empty()) {
+                                if (ml_stg) {
+                                    // M3: prefer the SIGNAL-TIME snapshot taken
+                                    // at dispatch (keyed by client_order_id);
+                                    // fall back to the current features only if
+                                    // none was stashed.
                                     MlEntry e;
-                                    e.score = ml_stg->last_score();
-                                    e.features = ml_stg->features();
-                                    ml_entries[rep->position_id] = std::move(e);
-                                    std::printf(
-                                        "ML    captured entry pos=%llu score=%.4f "
-                                        "features=%zu\n",
-                                        static_cast<unsigned long long>(
-                                            rep->position_id),
-                                        ml_stg->last_score(),
-                                        ml_stg->features().size());
+                                    const auto pit = ml_pending_signal.find(
+                                        rep->client_order_id);
+                                    if (pit != ml_pending_signal.end()) {
+                                        e = std::move(pit->second);
+                                        ml_pending_signal.erase(pit);
+                                    } else if (!ml_stg->features().empty()) {
+                                        e.score = ml_stg->last_score();
+                                        e.features = ml_stg->features();
+                                    }
+                                    if (!e.features.empty()) {
+                                        ml_entries[rep->position_id] =
+                                            std::move(e);
+                                        std::printf(
+                                            "ML    captured entry pos=%llu "
+                                            "score=%.4f features=%zu\n",
+                                            static_cast<unsigned long long>(
+                                                rep->position_id),
+                                            ml_stg->last_score(),
+                                            ml_entries[rep->position_id]
+                                                .features.size());
+                                    }
                                 }
                             }
                         }
@@ -9557,6 +9577,14 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         bind_order(sorid, eng);
+                        if (eng->stg_type == "ml_alpha") {
+                            if (auto* ms = dynamic_cast<MlAlphaStrategy*>(
+                                    eng->strat.get())) {
+                                const auto sn = ms->snapshot();
+                                ml_pending_signal[sorid] = MlEntry{
+                                    sn.score, sn.features};
+                            }
+                        }
                         order_edge[sorid] = sig_edge_pts;
                         eng->keeper.register_order(sorid, false, so.side, so.qty, so.limit_price);
                         std::printf("OPEN  SOR [%s] venue=%u %s %s id=%llu | ",
@@ -9673,6 +9701,14 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     bind_order(id, eng);
+                    if (eng->stg_type == "ml_alpha") {
+                        if (auto* ms = dynamic_cast<MlAlphaStrategy*>(
+                                eng->strat.get())) {
+                            const auto sn = ms->snapshot();
+                            ml_pending_signal[id] = MlEntry{sn.score,
+                                                             sn.features};
+                        }
+                    }
                     order_edge[id] = sig_edge_pts;
                     eng->keeper.register_order(id, /*is_exit=*/false,
                                                sig->side, o.qty,

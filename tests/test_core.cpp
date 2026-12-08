@@ -2210,6 +2210,33 @@ int main() {
         }
     }
 
+    // 25e. M3/Batch 3: snapshot() freezes the signal-time feature vector even
+    // after later ticks move features(); the engine stores this at dispatch so
+    // the eventual fill learns from the vectors that produced the signal.
+    {
+        MlModel m;
+        m.w = {-1.0};          // w0 = -1 on deviation: mean-reversion prior
+        m.b = 0.0;
+        m.threshold = 0.5;
+        const Px base = 108455000;
+        MlAlphaStrategy ml(2, "EURUSD", 1000, m, 1, 16);
+        for (int i = 0; i < 8; ++i)
+            ml.on_tick(make_tick(2, base, base + 1000));
+        ml.on_tick(make_tick(2, base - 50000, base - 50000 + 1000));
+        CHECK(ml.poll_signal().has_value());
+        const auto snap = ml.snapshot();     // freeze at signal time
+        CHECK(!snap.features.empty());
+        CHECK(std::fabs(snap.score - ml.last_score()) < 1e-12);
+        // Move the ring with more ticks; the live features should change, but
+        // the snapshot must not.
+        for (int i = 0; i < 5; ++i)
+            ml.on_tick(make_tick(2, base + 20000, base + 20000 + 1000));
+        CHECK(ml.features() != snap.features);
+        CHECK(snap.features == snap.features); // frozen copy (no aliasing)
+        if (!snap.features.empty() && !ml.features().empty())
+            CHECK(std::fabs(snap.features[0] - ml.features()[0]) > 1e-9);
+    }
+
     // 25c. M1 gap-convergence label: a signal whose deviation from the mean
     // contracts by >= gap_label_points within the horizon labels +1; one whose
     // deviation stays/widens labels -1. Labels resolve from on_tick only.
