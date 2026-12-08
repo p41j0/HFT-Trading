@@ -106,6 +106,10 @@ struct SymbolEngine {
     std::string  wire_symbol;
     std::string  group;
     std::string  stg_type;
+    // ML-05: one-time latch so a venue that reports entry fills without a
+    // position_id logs "learning disabled" once instead of silently never
+    // learning (and instead of spamming once per fill).
+    bool         ml_no_posid_warned = false;
     std::string  exit_mode = "tpsl";
     bool         hedge_mirror = false; // twoleg: mirror opposite leg on sibling venue
     bool         stopped = false;      // UI control: stop entries (exits continue)
@@ -7347,27 +7351,45 @@ int main(int argc, char** argv) {
                     std::strcmp(otype_label, "sell-open") == 0;
                 if (ml_entry_fill &&
                     (std::strcmp(rep->status, "FILLED") == 0 ||
-                     std::strcmp(rep->status, "PARTIAL_FILL") == 0) &&
-                    rep->position_id != 0) {
-                    const auto it = order_owner_.find(rep->client_order_id);
-                    if (it != order_owner_.end()) {
-                        SymbolEngine* owner_eng = it->second;
-                        if (owner_eng && owner_eng->stg_type == "ml_alpha") {
-                            MlAlphaStrategy* ml_stg =
-                                dynamic_cast<MlAlphaStrategy*>(
-                                    owner_eng->strat.get());
-                            if (ml_stg && !ml_stg->features().empty()) {
-                                MlEntry e;
-                                e.score = ml_stg->last_score();
-                                e.features = ml_stg->features();
-                                ml_entries[rep->position_id] = std::move(e);
-                                std::printf(
-                                    "ML    captured entry pos=%llu score=%.4f "
-                                    "features=%zu\n",
-                                    static_cast<unsigned long long>(
-                                        rep->position_id),
-                                    ml_stg->last_score(),
-                                    ml_stg->features().size());
+                     std::strcmp(rep->status, "PARTIAL_FILL") == 0)) {
+                    if (rep->position_id == 0) {
+                        // ML-05: some venues (e.g. cFIX tag 721) may report an
+                        // entry fill with no position id. Without one the entry
+                        // cannot be keyed and the close cannot match it, so ML
+                        // learning would silently never happen. Fail visible
+                        // once per engine instead of going quiet.
+                        const auto ow = order_owner_.find(rep->client_order_id);
+                        if (ow != order_owner_.end() && ow->second &&
+                            ow->second->stg_type == "ml_alpha" &&
+                            !ow->second->ml_no_posid_warned) {
+                            ow->second->ml_no_posid_warned = true;
+                            std::printf(
+                                "ML    WARN [%s] ml_alpha entry fill has no "
+                                "position_id; online learning disabled for this "
+                                "venue (key the entry by client_order_id to "
+                                "enable)\n", ow->second->name.c_str());
+                        }
+                    } else {
+                        const auto it = order_owner_.find(rep->client_order_id);
+                        if (it != order_owner_.end()) {
+                            SymbolEngine* owner_eng = it->second;
+                            if (owner_eng && owner_eng->stg_type == "ml_alpha") {
+                                MlAlphaStrategy* ml_stg =
+                                    dynamic_cast<MlAlphaStrategy*>(
+                                        owner_eng->strat.get());
+                                if (ml_stg && !ml_stg->features().empty()) {
+                                    MlEntry e;
+                                    e.score = ml_stg->last_score();
+                                    e.features = ml_stg->features();
+                                    ml_entries[rep->position_id] = std::move(e);
+                                    std::printf(
+                                        "ML    captured entry pos=%llu score=%.4f "
+                                        "features=%zu\n",
+                                        static_cast<unsigned long long>(
+                                            rep->position_id),
+                                        ml_stg->last_score(),
+                                        ml_stg->features().size());
+                                }
                             }
                         }
                     }
