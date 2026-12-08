@@ -41,7 +41,6 @@ struct MetricsSnap {
 
     // ML Online Learning metrics
     std::atomic<std::uint64_t> ml_online_updates_total{0};      // total online weight updates
-    std::atomic<int>           ml_online_updates_pending{0};    // pending update flag
     std::atomic<std::uint64_t> ml_auto_promotions_total{0};     // total A/B promotions
     std::atomic<std::uint64_t> ml_checkpoint_saves_total{0};    // total model checkpoints
 
@@ -97,7 +96,6 @@ struct MetricsSnap {
             sym_active[i].store(0, std::memory_order_relaxed);
         }
         ml_online_updates_total.store(0, std::memory_order_relaxed);
-        ml_online_updates_pending.store(0, std::memory_order_relaxed);
         ml_auto_promotions_total.store(0, std::memory_order_relaxed);
         ml_checkpoint_saves_total.store(0, std::memory_order_relaxed);
         slip_sum_points.store(0, std::memory_order_relaxed);

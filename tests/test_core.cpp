@@ -2332,7 +2332,6 @@ int main() {
 
         // Test initial state: no updates available
         CHECK(!learner.has_updates());
-        CHECK(snap.ml_online_updates_pending.load() == 0);
 
         // Test update with positive prediction error (actual > predicted)
         // prediction_error = 1.0, features = {0.5, -0.5, 0.1, 1.0}
@@ -2344,8 +2343,6 @@ int main() {
 
         // Consume updates and verify weights changed
         MlModel updated = learner.consume_updates();
-        // Reset pending flag after consuming updates
-        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
         CHECK(updated.w.size() == 4);
         // w[0] = 1.0 - 1e-5 * (2 * 1.0 * 0.5 + 1e-4 * 1.0) = 1.0 - 1e-5 * 1.0001 ≈ 0.99999
         CHECK(updated.w[0] < 1.0); // weight decreased due to gradient descent
@@ -2356,8 +2353,6 @@ int main() {
         learner.update(model, -0.5, features);
         CHECK(learner.has_updates());
         updated = learner.consume_updates();
-        // Reset pending flag after consuming updates
-        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
         // Bias update: b -= lr * 2 * error = 0 - 1e-5 * 2 * (-0.5) = 0.00001
         CHECK(updated.b > 0.0);
     }
@@ -2378,8 +2373,6 @@ int main() {
 
         // Save to file
         MlModel updated = learner.consume_updates();
-        // Reset pending flag after consuming updates
-        snap.ml_online_updates_pending.store(0, std::memory_order_relaxed);
         bool saved = learner.save("test_model_save.json", updated);
         CHECK(saved);
 

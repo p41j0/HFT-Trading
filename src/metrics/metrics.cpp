@@ -151,8 +151,6 @@ void handle_scrape(int client, const MetricsSnap& snap,
     // ML Online Learning metrics
     gauge("hft_ml_online_updates_total", "total ML weight updates from PnL feedback",
           static_cast<double>(snap.ml_online_updates_total.load(std::memory_order_relaxed)));
-    gauge("hft_ml_online_updates_pending", "1 if pending ML update available, 0 otherwise",
-          static_cast<double>(snap.ml_online_updates_pending.load(std::memory_order_relaxed)));
     gauge("hft_ml_auto_promotions_total", "total A/B strategy promotions",
           static_cast<double>(snap.ml_auto_promotions_total.load(std::memory_order_relaxed)));
     gauge("hft_ml_checkpoint_saves_total", "total model checkpoint saves",
