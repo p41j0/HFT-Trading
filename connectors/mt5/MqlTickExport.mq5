@@ -40,7 +40,7 @@
 input string InpSymbol  = "EURUSD";      // Symbol to export (broker name, e.g. XAUUSDm)
 input string InpFrom    = "2026.01.01";  // Range start (server date)
 input string InpTo      = "2026.12.31";  // Range end (server date)
-input string InpOutPath = "";            // Output CSV ("" = MQL5/Files/<SYM>.csv)
+input string InpOutPath = "";            // Output CSV ("" = MQL5/Files/<SYM>_<SERVER>.csv)
 
 //+------------------------------------------------------------------+
 // Normalise a server-time millisecond stamp to UTC milliseconds.
@@ -72,7 +72,13 @@ int OnInit()
 
    string path = InpOutPath;
    if(path == "")
-      path = InpSymbol + ".csv";
+     {
+      // Default filename includes the broker server so two brokers with the
+      // same symbol name in one folder never overwrite each other.
+      string server = AccountInfoString(ACCOUNT_SERVER);
+      StringReplace(server, " ", "_");
+      path = InpSymbol + "_" + server + ".csv";
+     }
 
    MqlTick ticks[];
    ulong copied = CopyTicksRange(InpSymbol, ticks, COPY_TICKS_ALL,
