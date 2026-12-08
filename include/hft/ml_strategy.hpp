@@ -127,13 +127,11 @@ public:
     // The engine feeds each one to update_with_label(). Empty when M1 is off.
     std::vector<std::pair<std::vector<double>, double>> take_resolved_labels();
 
-    // Online learning feedback interface
-    void update_from_feedback(double realized_pnl, double predicted_return);
     // Update the model from an explicit (features, label) pair: one SGD step
     // toward `label` in a bounded space (tanh of the raw score, so label +/-1
     // and prediction share units). Returns true when a step was applied, false
     // on the empty-model/features no-op. Used by the engine with the REAL
-    // feature vector captured at entry (M0).
+    // feature vector captured at entry (M0). This is the single update entry.
     bool update_with_label(const std::vector<double>& x, double label);
     MlModel model() const { return model_; }
     MlModel& model_mut() { return model_; }

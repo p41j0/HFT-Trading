@@ -194,18 +194,6 @@ MlAlphaStrategy::take_resolved_labels() {
 
 // --- Online learning feedback ------------------------------------------------
 
-void MlAlphaStrategy::update_from_feedback(double realized_pnl, double predicted_return) {
-    if (last_features_.empty()) return;
-
-    // Prediction error: difference between realized PnL and predicted return scaled by threshold
-    // Scale predicted_return to PnL-equivalent: predicted_return * avg_position_value
-    // For simplicity, treat predicted_return as proxy for PnL direction/magnitude
-    double error = realized_pnl - (predicted_return * 1000.0); // scale factor
-
-    // Online gradient descent update
-    model_.update(last_features_, error, 1e-5, 1e-4);
-}
-
 bool MlAlphaStrategy::update_with_label(const std::vector<double>& x,
                                         double label) {
     if (x.empty() || model_.w.empty()) return false;

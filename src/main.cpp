@@ -3953,10 +3953,8 @@ int main(int argc, char** argv) {
     // and multi-position safe.
     struct MlEntry { double score = 0.0; std::vector<double> features; };
     std::unordered_map<std::uint64_t, MlEntry> ml_entries; // position_id -> entry
-    std::unordered_map<std::uint64_t, double> entry_pnls;            // position_id -> PnL at entry (for delta calc)
     std::map<std::string, double> engine_pnl_history;      // engine name -> running PnL for promotion
     std::map<std::string, double> engine_win_rate;         // engine name -> win rate approximation
-    std::unordered_map<std::string, double> engine_entry_pnls;       // engine name -> PnL at last entry
 
     // Online learning components (A/B promotion, checkpointing). Per-strategy
     // weight updates happen directly in MlAlphaStrategy::update_with_label (M0).
@@ -7112,6 +7110,11 @@ int main(int argc, char** argv) {
                 order_side.erase(rep->client_order_id);
                 order_type.erase(rep->client_order_id);
                 order_edge.erase(rep->client_order_id);
+                // ML-08: order_is_exit has done its job by now (it gated the
+                // entry-only ML capture) and is never read again, so drop it on
+                // the terminal report. order_owner_ is NOT erased here: the ML
+                // entry capture below still resolves the owner via it.
+                order_is_exit.erase(rep->client_order_id);
                 ojournal.append_report(rep->client_order_id, rep->status,
                                        rep->filled_qty, rep->avg_price,
                                        rep->position_id, now_ns());
@@ -7609,6 +7612,7 @@ int main(int argc, char** argv) {
                                 // Drop it instead of resending close for a
                                 // position that was already netted off.
                                 if (it != op.end()) op.erase(it);
+                                ml_entries.erase(rep->position_id); // ML-10
                                 journal.append_close(eng->symbol,
                                                      rep->position_id,
                                                      now_ns());
