@@ -2241,6 +2241,20 @@ int main(int argc, char** argv) {
             }
         }
 
+        // M5 Kalman q/r (per symbol, point^2; both 0 = off). A negative or
+        // non-finite noise variance is meaningless, so fail closed instead of
+        // silently disabling smoothing or clamping.
+        {
+            double kq = 0.0, kr = 0.0;
+            if (!strict_config_number(cfg.raw, pf + "kalman_q", 0.0, kq) ||
+                !strict_config_number(cfg.raw, pf + "kalman_r", 0.0, kr) ||
+                kq < 0.0 || kq > 1e18 || kr < 0.0 || kr > 1e18) {
+                std::printf("FATAL config: %skalman_q/kalman_r must be finite "
+                            "and 0..1e18 (0 = off)\n", pf.c_str());
+                return 2;
+            }
+        }
+
         double confirm_ms = 0.0;
         double tp_money   = 0.0;
         double sl_money   = 0.0;
@@ -3366,15 +3380,21 @@ int main(int argc, char** argv) {
                 const std::int64_t ml_gap_pts = static_cast<std::int64_t>(
                     std::llround(lookup_num(cfg.raw,
                                             pf + "ml_gap_label_points", 1.0)));
+                // M5: optional per-symbol Kalman smoothing of the mid feeding
+                // the features (q/r in point^2; both 0 = off, the default).
+                const double ml_kq = lookup_num(cfg.raw, pf + "kalman_q", 0.0);
+                const double ml_kr = lookup_num(cfg.raw, pf + "kalman_r", 0.0);
                 e->strat = std::make_unique<MlAlphaStrategy>(
                     cfg.slow_venue_id, nm.c_str(), sym_point_px, model, lot_i,
                     static_cast<std::size_t>(win_i > 0 ? win_i : 32),
-                    ml_horizon, ml_gap_pts);
+                    ml_horizon, ml_gap_pts, ml_kq, ml_kr);
                 std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s "
-                            "gap_label(horizon=%zu,pts=%lld)\n",
+                            "gap_label(horizon=%zu,pts=%lld) kalman(q=%.3g,"
+                            "r=%.3g)\n",
                             e->name.c_str(), static_cast<long long>(win_i),
                             lots_to_string(lot_i).c_str(), model_path.c_str(),
-                            ml_horizon, static_cast<long long>(ml_gap_pts));
+                            ml_horizon, static_cast<long long>(ml_gap_pts),
+                            ml_kq, ml_kr);
             } else if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->strat = std::make_unique<OneLegHiddenStrategy>(

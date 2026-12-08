@@ -38,6 +38,7 @@
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
 #include "hft/ou_horizon.hpp"
+#include "hft/kalman_scalar.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/config_schema.hpp"
@@ -5052,6 +5053,44 @@ int main() {
         CHECK(fix_username_from_sender("venue.acct").empty());
         CHECK(fix_username_from_sender("a.b.").empty());
         CHECK(fix_username_from_sender("").empty());
+    }
+
+    // 48. KalmanScalar (M5): off by default (passthrough), converges to a
+    // constant measurement, and smooths noise (variance drops).
+    {
+        using hft::KalmanScalar;
+        // off: q=r=0 -> passthrough, not enabled.
+        {
+            KalmanScalar k(0.0, 0.0);
+            CHECK(!k.enabled());
+            CHECK(k.update(42.0) == 42.0);
+        }
+        // first sample seeds the estimate (no transient from 0).
+        {
+            KalmanScalar k(1e-4, 1e-2);
+            CHECK(k.enabled());
+            CHECK(std::fabs(k.update(50.0) - 50.0) < 1e-12);
+        }
+        // constant input -> estimate converges to it.
+        {
+            KalmanScalar k(1e-2, 1e-1);
+            double est = 0.0;
+            for (int i = 0; i < 500; ++i) est = k.update(100.0);
+            CHECK(std::fabs(est - 100.0) < 1e-2);
+            CHECK(k.variance() < 1e-1); // uncertainty shrank
+        }
+        // smoothing: with a noisy square signal the filtered output has a
+        // smaller peak-to-peak swing than the raw input.
+        {
+            KalmanScalar k(1e-4, 1.0); // low q, high r -> heavy smoothing
+            double lo = 1e18, hi = -1e18, prev = 0.0;
+            for (int i = 0; i < 400; ++i) {
+                const double z = (i % 2 == 0) ? 100.0 : 0.0; // wild noise
+                if (i > 0) { lo = std::min(lo, prev); hi = std::max(hi, prev); }
+                prev = k.update(z);
+            }
+            CHECK((hi - lo) < 100.0); // far below the raw 100 swing
+        }
     }
 
     // cFIX symbols override parser (UI editor -> engine --cfix-symbols).

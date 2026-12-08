@@ -90,14 +90,17 @@ MlAlphaStrategy::MlAlphaStrategy(std::uint32_t venue, const char* symbol,
                                  std::int64_t point_px, const MlModel& model,
                                  Lots lot_micro, std::size_t window,
                                  std::size_t gap_label_horizon,
-                                 std::int64_t gap_label_points)
+                                 std::int64_t gap_label_points,
+                                 double kalman_q,
+                                 double kalman_r)
     : venue_(venue),
       point_px_(point_px),
       model_(model),
       lot_micro_(lot_micro),
       gap_label_horizon_(gap_label_horizon),
       gap_label_points_(gap_label_points > 0 ? gap_label_points : 1),
-      store_(window ? window : 32) {
+      store_(window ? window : 32),
+      mid_filter_(kalman_q, kalman_r) {
     std::strncpy(symbol_, symbol, sizeof(symbol_) - 1);
     symbol_[sizeof(symbol_) - 1] = '\0';
 }
@@ -109,7 +112,18 @@ void MlAlphaStrategy::on_tick(const TickData& tick) {
 
     // Single feature pipeline: the canonical FeatureStore owns the rolling
     // mean/momentum/spread/direction (no duplicate ring here).
-    store_.on_tick(tick.bid, tick.ask, point_px_);
+    if (mid_filter_.enabled()) {
+        // M5: smooth the mid (Kalman) before it enters the feature pipeline,
+        // preserving the half-spread. Off by default, so this is a no-op unless
+        // q/r were configured per symbol.
+        const Px half_spread = (tick.ask - tick.bid) / 2;
+        const double z = static_cast<double>((tick.bid + tick.ask) / 2);
+        const double filt = mid_filter_.update(z);
+        const Px mid = static_cast<Px>(std::llround(filt));
+        store_.on_tick(mid - half_spread, mid + half_spread, point_px_);
+    } else {
+        store_.on_tick(tick.bid, tick.ask, point_px_);
+    }
     evaluate();
 
     // M1: resolve any pending gap labels whose horizon elapsed at this tick.

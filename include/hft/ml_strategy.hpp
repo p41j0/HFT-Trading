@@ -29,6 +29,7 @@
 // w4/w5 = 0 (a neutral extension that keeps the same score).
 #include "strategy.hpp"
 #include "feature_store.hpp"
+#include "kalman_scalar.hpp"
 
 #include <string>
 #include <vector>
@@ -117,7 +118,12 @@ public:
                     // (callers fall back to the PnL label). Additive with
                     // defaults so existing call sites compile unchanged.
                     std::size_t   gap_label_horizon   = 0,
-                    std::int64_t  gap_label_points    = 1);
+                    std::int64_t  gap_label_points    = 1,
+                    // M5 Kalman smoothing of the mid feeding the features. q/r
+                    // are per-symbol noise variances in point^2; both 0 = OFF
+                    // (raw mid, default). Additive with defaults.
+                    double        kalman_q             = 0.0,
+                    double        kalman_r             = 0.0);
 
     void on_tick(const TickData& tick) override;
     std::optional<Signal> poll_signal() override;
@@ -180,6 +186,7 @@ private:
     std::int64_t gap_label_points_  = 1;
     std::uint64_t signal_seq_ = 0;     // number of signals emitted so far
     FeatureStore  store_;              // canonical 6-feature pipeline (M2)
+    KalmanScalar  mid_filter_;         // M5: optional mid smoothing (off = q/r 0)
 
     struct PendingLabel {
         std::uint64_t       resolve_at_tick = 0; // ticks_seen_ that resolves it

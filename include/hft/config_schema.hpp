@@ -106,7 +106,7 @@ inline constexpr std::string_view kPerSymbolSuffixes[] = {
     "pair_sl_money", "pair_slot_wait_ms", "pair_slot_dd_points", "window",
     "exit_dev_points", "entry_dev_points", "band_points", "min_div_points",
     "confirm_ticks", "imbalance_threshold", "ml_model", "momentum_position_aware",
-    "ml_gap_horizon_ticks", "ml_gap_label_points",
+    "ml_gap_horizon_ticks", "ml_gap_label_points", "kalman_q", "kalman_r",
     "commission_points", "signal_mode", "min_hold_sec",
     "random_close_from_sec", "random_close_to_sec", "exit_dev_points",
     "use_close_gap", "close_gap_points", "close_gap_start_delay_ms",
