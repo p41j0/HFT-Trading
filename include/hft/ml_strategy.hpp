@@ -36,27 +36,66 @@
 namespace hft {
 
 struct MlModel {
-    std::vector<double> w;      // feature weights [x0..xN-1]
+    std::vector<double> w;      // feature weights, in STANDARDISED space
     double b = 0.0;             // bias
     double threshold = 1.0;     // |score| gate for signal emission
+    // Optional per-feature standardisation (M3). The model was trained on
+    // z = (x - mean) / std, so the SAME transform must be applied at inference
+    // and online update; otherwise the gradient sees a different scale than the
+    // weights and fresh updates corrupt the model. Empty/short vectors = no
+    // standardisation (identity), so old models keep working unchanged.
+    std::vector<double> mean;   // per-feature mean (raw feature units)
+    std::vector<double> std;    // per-feature std  (>0; missing/0 => 1)
 
     static MlModel load_file(const std::string& path); // flat JSON
     bool valid() const noexcept { return !w.empty(); }
 
-    // Compute score: w·x + b
+    bool standardized() const noexcept {
+        return !mean.empty() || !std.empty();
+    }
+
+    // Floor for a feature's std (in raw feature units, ~points). A feature that
+    // barely varies (e.g. a constant spread) has std ~0; dividing by it would
+    // turn a 1-point move into a z of millions and dominate the score. Clamp to
+    // this floor. MUST match tools/train_linear_alpha.py kMinStd so training and
+    // inference standardise identically.
+    static constexpr double kMinStd = 1e-3;
+
+    // z_i = (x_i - mean_i) / std_i, with a sane fallback to the raw value.
+    double standardize(std::size_t i, double x) const noexcept {
+        if (i >= w.size()) return 0.0;
+        double mu = (i < mean.size()) ? mean[i] : 0.0;
+        double sd = (i < std.size()) ? std[i] : 1.0;
+        if (!(sd > kMinStd)) sd = (sd > 0.0 && sd < kMinStd)
+                                    ? kMinStd   // near-constant: clamp, don't
+                                    : 1.0;      // explode
+        return (x - mu) / sd;
+    }
+
+    // Raw feature vector -> standardised vector of length w.size().
+    std::vector<double> standardize_all(const std::vector<double>& x) const {
+        std::vector<double> z(w.size(), 0.0);
+        for (std::size_t i = 0; i < w.size(); ++i)
+            z[i] = standardize(i, i < x.size() ? x[i] : 0.0);
+        return z;
+    }
+
+    // Compute score: w·z + b, where z is the standardised feature vector.
     double compute(const std::vector<double>& x) const {
         double score = b;
-        for (std::size_t i = 0; i < w.size(); ++i) {
-            score += w[i] * (i < x.size() ? x[i] : 0.0);
-        }
+        for (std::size_t i = 0; i < w.size(); ++i)
+            score += w[i] * standardize(i, i < x.size() ? x[i] : 0.0);
         return score;
     }
 
-    // Gradient descent update: w <- w - lr * (2*error*x + reg*w)
+    // Gradient descent update: w <- w - lr * (2*error*z + reg*w), z = the
+    // standardised features. `x` is the RAW feature vector; standardisation is
+    // applied here so the gradient lives in the same space as the weights.
     void update(const std::vector<double>& x, double error,
                 double lr, double reg = 1e-4) {
         for (std::size_t i = 0; i < w.size() && i < x.size(); ++i) {
-            double grad = 2.0 * error * x[i] + reg * w[i];
+            const double z = standardize(i, x[i]);
+            double grad = 2.0 * error * z + reg * w[i];
             w[i] -= lr * grad;
         }
         b -= lr * 2.0 * error;

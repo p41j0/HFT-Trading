@@ -2130,6 +2130,85 @@ int main() {
         }
     }
 
+    // 25d. M3 standardisation: (a) a model without mean/std keeps the raw score
+    // (backward compatible); (b) with mean/std the SAME z is used by compute()
+    // and update(), so a fresh update from the neutral point z=0 leaves the
+    // intercept unchanged and moves w only through z.
+    {
+        // (a) identity: no mean/std -> score == w·x + b.
+        {
+            MlModel m;
+            m.w = {2.0, -3.0};
+            m.b = 1.0;
+            const double sc = m.compute({4.0, 5.0}); // 2*4 - 3*5 + 1 = -6
+            CHECK(std::fabs(sc - (-6.0)) < 1e-9);
+        }
+        // (b) standardisation: mean {10,0}, std {2,1}; x={14,1} -> z={2,1}.
+        {
+            MlModel m;
+            m.w = {0.0, 0.0};
+            m.b = 0.5;
+            m.mean = {10.0, 0.0};
+            m.std  = {2.0, 1.0};
+            m.threshold = 0.1;
+            const std::vector<double> z = m.standardize_all({14.0, 1.0});
+            CHECK(std::fabs(z[0] - 2.0) < 1e-9);
+            CHECK(std::fabs(z[1] - 1.0) < 1e-9);
+            // A raw vector that standardises to z=0 must score exactly the bias.
+            const double sc0 = m.compute({10.0, 0.0});
+            CHECK(std::fabs(sc0 - m.b) < 1e-9);
+        }
+        // (c) update() standardises: an update at a raw point whose z is 0 must
+        //     move NO weight (gradient 2*err*z = 0) even though raw x is large.
+        {
+            MlModel m;
+            m.w = {1.0};
+            m.b = 0.0;
+            m.mean = {50.0};
+            m.std  = {5.0};
+            const double before = m.w[0];
+            // reg=0 so only the data gradient acts; z = 0 -> grad 0 -> no move.
+            m.update({50.0}, /*error*/1.0, /*lr*/1e-3, /*reg*/0.0);
+            CHECK(std::fabs(m.w[0] - before) < 1e-12);
+        }
+        // (e) std floor: a near-zero std (near-constant feature) must not blow z
+        //     up; a 1-point move over std 1e-7 clamps to kMinStd, so z stays
+        //     bounded (1000), not millions.
+        {
+            MlModel m;
+            m.w = {1.0};
+            m.b = 0.0;
+            m.mean = {0.0};
+            m.std  = {1e-7};
+            const double z = m.standardize(0, 1.0);
+            CHECK(z > 0.0);
+            CHECK(z <= 1.0 / MlModel::kMinStd + 1e-6); // <= 1000
+        }
+        // (d) loader reads mean/std arrays from a model file.
+        {
+            const char* path = "test_m3_std_model.json";
+            std::FILE* f = std::fopen(path, "wb");
+            CHECK(f != nullptr);
+            if (f) {
+                std::fputs("{\"w0\":1.0,\"w1\":2.0,\"mean\":[10.0,20.0],"
+                           "\"std\":[2.0,4.0],\"b\":0.5,\"threshold\":1.0}\n", f);
+                std::fclose(f);
+            }
+            const MlModel m = MlModel::load_file(path);
+            std::remove(path);
+            CHECK(m.w.size() == 2);
+            CHECK(m.mean.size() == 2);
+            CHECK(m.std.size() == 2);
+            CHECK(m.standardized());
+            if (m.mean.size() == 2 && m.std.size() == 2) {
+                CHECK(std::fabs(m.mean[0] - 10.0) < 1e-9);
+                CHECK(std::fabs(m.std[1] - 4.0) < 1e-9);
+                // compute at the mean point -> exactly the bias.
+                CHECK(std::fabs(m.compute({10.0, 20.0}) - 0.5) < 1e-9);
+            }
+        }
+    }
+
     // 25c. M1 gap-convergence label: a signal whose deviation from the mean
     // contracts by >= gap_label_points within the horizon labels +1; one whose
     // deviation stays/widens labels -1. Labels resolve from on_tick only.

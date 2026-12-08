@@ -24,6 +24,31 @@ double json_num(const std::string& s, const std::string& key, double def) {
     return std::strtod(s.substr(v, e - v).c_str(), nullptr);
 }
 
+// Flat-JSON numeric array: "key":[a, b, c] (numbers only, no nesting).
+std::vector<double> json_num_array(const std::string& s,
+                                   const std::string& key) {
+    std::vector<double> out;
+    const std::string pat = "\"" + key + "\"";
+    const std::size_t p = s.find(pat);
+    if (p == std::string::npos) return out;
+    const std::size_t colon = s.find(':', p);
+    if (colon == std::string::npos) return out;
+    const std::size_t open = s.find('[', colon);
+    if (open == std::string::npos) return out;
+    const std::size_t close = s.find(']', open);
+    if (close == std::string::npos) return out;
+    const char* cur = s.c_str() + open + 1;
+    const char* end = s.c_str() + close;
+    while (cur < end) {
+        char* next = nullptr;
+        const double v = std::strtod(cur, &next);
+        if (next == cur) { ++cur; continue; } // skip separators / whitespace
+        out.push_back(v);
+        cur = next;
+    }
+    return out;
+}
+
 } // namespace
 
 // --- MlModel methods ----------------------------------------------------------
@@ -53,6 +78,9 @@ MlModel MlModel::load_file(const std::string& path) {
     }
     m.b         = json_num(s, "b", 0.0);
     m.threshold = json_num(s, "threshold", 1.0);
+    // M3: optional per-feature standardisation (trained on z = (x-mean)/std).
+    m.mean = json_num_array(s, "mean");
+    m.std  = json_num_array(s, "std");
     return m;
 }
 
@@ -116,10 +144,9 @@ void MlAlphaStrategy::evaluate() {
     const double f0 = f[0]; // deviation from mean, points (basis of M1 label)
     last_features_.assign(f, f + FeatureStore::kCount);
 
-    // --- score: w·x + b (pad with 0 if the model expects more features) ---
-    double score = model_.b;
-    for (std::size_t i = 0; i < model_.w.size(); ++i)
-        score += model_.w[i] * (i < last_features_.size() ? last_features_[i] : 0.0);
+    // --- score: w·z + b, standardisation applied inside compute() (M3). ---
+    // last_features_ stays RAW (M1 labels on raw points; update() standardises).
+    const double score = model_.compute(last_features_);
     last_score_ = score;
 
     // M1: register a pending gap-convergence label at every signed signal that
@@ -183,18 +210,19 @@ bool MlAlphaStrategy::update_with_label(const std::vector<double>& x,
                                         double label) {
     if (x.empty() || model_.w.empty()) return false;
     // Score the SAME feature vector, then take one SGD step toward the label.
-    // The raw score is in price-point units (features are Δ/point_px, so
-    // magnitudes reach tens), while `label` is +/-1 or a gap-convergence target
-    // in [-1, +1]. Squash the score with tanh so label and prediction share
-    // units; without this a correct large score is punished (score 20, label
-    // +1 -> error -19) and drives every weight toward zero. A small lr keeps it
-    // stable in tick time; regularization damps weight drift.
-    const double pred = model_.compute(x); // w·x + b, raw score
+    // With M3 standardisation the score is in z-units (dimensionless), still
+    // unbounded and generally not on the label's scale, while `label` is +/-1 or
+    // a gap-convergence target in [-1, +1]. Squash with tanh so label and
+    // prediction share units; without this a correct large score is punished
+    // (score 20, label +1 -> error -19) and drives every weight toward zero. A
+    // small lr keeps it stable in tick time; regularization damps weight drift.
+    const double pred = model_.compute(x); // w·z + b, z standardised inside
     const double p    = std::tanh(pred);   // bounded prediction in [-1, +1]
-    // MlModel::update() applies w -= lr*(2*error*x), i.e. descent on
-    // (error)^2. So `error` must be (prediction - label): a prediction below
-    // the label then pushes weights UP toward it. (The previous
-    // `label - pred` was gradient ASCENT and moved weights the wrong way.)
+    // MlModel::update() applies w -= lr*(2*error*z), i.e. descent on
+    // (error)^2 in standardised space. So `error` must be (prediction - label):
+    // a prediction below the label then pushes weights UP toward it. (The
+    // previous `label - pred` was gradient ASCENT and moved weights the wrong
+    // way.) `x` is RAW; update() standardises it with the model's own mean/std.
     double error      = p - label;
     if (error >  2.0) error =  2.0;        // clamp: |label|<=1, |p|<1
     if (error < -2.0) error = -2.0;
