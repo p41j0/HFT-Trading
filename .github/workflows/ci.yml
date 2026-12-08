@@ -4,6 +4,18 @@ on:
   push:
   pull_request:
 
+# Least privilege: every job only reads the repo. No workflow needs write
+# scopes, so cap the default token instead of inheriting a broad one.
+permissions:
+  contents: read
+
+# A new push supersedes queued/in-flight runs for the same ref. This bounds
+# concurrent runner consumption (important on metered private-repo minutes)
+# and avoids two runs racing on the same checkout.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-msvc:
     runs-on: windows-latest
