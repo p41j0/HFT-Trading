@@ -67,12 +67,16 @@ def scan(path, limit=None):
     return out
 
 
-def estimate_offset(a, b, max_offset_s, step_s, sample):
+def estimate_offset(a, b, max_offset_s, step_s, sample, tol_ns=2_000_000_000):
     """Return (offset_s, median_abs_mid_diff) minimising price disagreement.
 
-    The search only works where prices actually MOVE; in a dead hour every
-    offset matches equally and the minimum is arbitrary. Sample A from the
-    most-active window we can find.
+    Two guards make this robust:
+      * Only count an A-tick as matched if a B-tick exists WITHIN tol_ns of
+        t_a+offset. Without this, a wrong offset still "finds" some far-away
+        B tick with a coincidentally similar price, and the estimate is junk
+        (that is exactly how EURUSD first came out at a bogus -2130s).
+      * Score by the MEDIAN over matched pairs and require enough matches, so
+        a handful of lucky coincidences cannot win.
     """
     bts = [x[0] for x in b]
     sample_a = busiest_window(a, sample)
@@ -88,15 +92,20 @@ def estimate_offset(a, b, max_offset_s, step_s, sample):
             if 0 <= j < len(b):
                 if j > 0 and abs(bts[j - 1] - key) < abs(bts[j] - key):
                     j -= 1
-                d.append(abs(m - b[j][1]))
-        if d:
+                # HARD time tolerance: reject far-away "matches".
+                if abs(bts[j] - key) <= tol_ns:
+                    d.append(abs(m - b[j][1]))
+        # Require a meaningful fraction of the sample to match; otherwise this
+        # offset cannot be supported by the data.
+        if len(d) >= max(50, len(sample_a) // 5):
             d.sort()
             med = d[len(d) // 2]
             if best is None or med < best[1]:
                 best = (off, med)
         off += step_s
     if best is None:
-        raise SystemExit("no overlap between the two streams under any offset")
+        raise SystemExit("no offset produced enough time-matched pairs; the "
+                         "two streams may not overlap or are different symbols")
     return best
 
 
@@ -208,8 +217,12 @@ def main():
     if a.skip_estimate:
         off, med = a.offset_s, float("nan")
     else:
-        off, med = estimate_offset(a_win, b, a.max_offset_min * 60, a.step_s,
-                                   a.sample)
+        # Estimate ONLY within the window where B actually exists, so the
+        # busiest-window sampler cannot drift to A ticks outside B's range
+        # (that produced a bogus far offset on EURUSD).
+        a_est = [x for x in a_win if lo <= x[0] <= hi]
+        off, med = estimate_offset(a_est if a_est else a_win, b,
+                                   a.max_offset_min * 60, a.step_s, a.sample)
     print(f"symbol={sym} A={len(a_win)} B={len(b)} "
           f"estimated offset={off:+d}s (median |dmid|={med:.4f})")
     if not a.skip_estimate and med > 1.0:
