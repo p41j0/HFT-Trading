@@ -37,6 +37,7 @@
 #include "hft/trace.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/ou_horizon.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/config_schema.hpp"
@@ -4964,6 +4965,43 @@ int main() {
         CHECK(!symbol_variant_of("", "EURUSD"));            // empty base
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.123456789"));  // >8 tail
         CHECK(!symbol_variant_of("EURUSD", "EURUSD.ec-n")); // '-' inside tail
+    }
+
+    // 47. OU horizon (M4): half-life, delay clamp, AR(1) theta recovery.
+    {
+        using namespace hft;
+        // half-life: theta = ln2 -> 1ms.
+        CHECK(std::fabs(ou_half_life_ms(kLn2) - 1.0) < 1e-9);
+        // unusable theta -> 0 (caller falls back to configured delay).
+        CHECK(ou_half_life_ms(0.0) == 0.0);
+        CHECK(ou_half_life_ms(-1.0) == 0.0);
+        CHECK(ou_close_gap_delay_ms(0.0) == 0);
+        // delay clamps into [0, 600000].
+        CHECK(ou_close_gap_delay_ms(kLn2) == 1);       // 1 half-life ~ 1ms
+        CHECK(ou_close_gap_delay_ms(1e-9) == 600000);  // huge half-life clamps
+        // scale 2 -> 2 half-lives -> 2ms (rounded).
+        CHECK(ou_close_gap_delay_ms(kLn2, 2.0) == 2);
+        // AR(1) recovery: x[t] = b*x[t-1] with b=exp(-theta*dt).
+        {
+            const double dt = 2.0;          // ms
+            const double theta = 0.05;      // 1/ms
+            const double b = std::exp(-theta * dt);
+            double x[400];
+            x[0] = 10.0;
+            for (int i = 1; i < 400; ++i) x[i] = b * x[i - 1];
+            const double est = ou_theta_from_ar1(x, 400, dt);
+            CHECK(std::fabs(est - theta) < 1e-6);
+        }
+        // non-mean-reverting / constant input -> 0 theta.
+        {
+            double flat[10] = {};
+            CHECK(ou_theta_from_ar1(flat, 10, 1.0) == 0.0);
+            double grow[10];
+            grow[0] = 1.0;
+            for (int i = 1; i < 10; ++i) grow[i] = grow[i - 1] * 2.0; // b>1
+            CHECK(ou_theta_from_ar1(grow, 10, 1.0) == 0.0);
+            CHECK(ou_theta_from_ar1(nullptr, 10, 1.0) == 0.0);
+        }
     }
 
     // FIX 553 Username auto-derive from SenderCompID "<env>.<venue>.<account>".

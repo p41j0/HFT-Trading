@@ -39,6 +39,7 @@
 #include "hft/tick_writer.hpp"
 #include "hft/trade_guards.hpp"
 #include "hft/hold_policy.hpp"
+#include "hft/ou_horizon.hpp"
 #include "hft/exec_latency.hpp"
 #include "hft/cfix_symbols.hpp"
 #include "hft/execution_policy.hpp"
@@ -2725,6 +2726,8 @@ int main(int argc, char** argv) {
                 const bool use_cgap = lookup_num(
                     cfg.raw, nm + ".use_close_gap",
                     cfg.use_close_gap ? 1.0 : 0.0) != 0.0;
+                const double ou_theta = lookup_num(
+                    cfg.raw, nm + ".ou_theta", 0.0);
                 const std::string anchor = lookup_str(
                     cfg.raw, nm + ".tp_sl_anchor", cfg.tp_sl_anchor);
                 std::printf("  symbol exit: %-8s cgap=%s pts=%.1f delay=%.0f "
@@ -2737,6 +2740,12 @@ int main(int argc, char** argv) {
                     std::printf("  FATAL config: %s close_gap_points/"
                                 "close_gap_start_delay_ms out of range\n",
                                 nm.c_str());
+                    point_invalid = true;
+                }
+                if (!std::isfinite(ou_theta) || ou_theta < 0.0 ||
+                    ou_theta > 1e6) {
+                    std::printf("  FATAL config: %s.ou_theta must be "
+                                "0..1e6 (1/ms; 0 = off)\n", nm.c_str());
                     point_invalid = true;
                 }
                 if (anchor != "entry" && anchor != "signal") {
@@ -3251,6 +3260,16 @@ int main(int argc, char** argv) {
                             "close_gap_start_delay_ms 0..600000\n", nm.c_str());
                 return 2;
             }
+            {
+                const double ou_theta_chk =
+                    lookup_num(cfg.raw, pf + "ou_theta", 0.0);
+                if (!std::isfinite(ou_theta_chk) || ou_theta_chk < 0.0 ||
+                    ou_theta_chk > 1e6) {
+                    std::printf("FATAL config: %s ou_theta must be 0..1e6 "
+                                "(1/ms; 0 = off)\n", nm.c_str());
+                    return 2;
+                }
+            }
             if (sym_anchor != "entry" && sym_anchor != "signal") {
                 std::printf("FATAL config: %s.tp_sl_anchor must be entry or "
                             "signal\n", nm.c_str());
@@ -3266,6 +3285,33 @@ int main(int argc, char** argv) {
                 std::llround(sym_cgap_d));
             e->close_gap_start_delay_ms = static_cast<std::int64_t>(
                 std::llround(sym_cgap_delay_d));
+            // M4: if <SYM>.ou_theta is set (>0, 1/ms) and the operator did NOT
+            // pin an explicit delay, derive the delay from one OU half-life so
+            // the gap-convergence exit waits for the gap to half-close instead
+            // of a hand-tuned constant. An explicit close_gap_start_delay_ms
+            // always wins; theta=0 keeps current behaviour. Per symbol.
+            {
+                const double ou_theta = lookup_num(
+                    cfg.raw, pf + "ou_theta", 0.0);
+                const bool explicit_delay =
+                    lookup_str(cfg.raw, pf + "close_gap_start_delay_ms", "\x01")
+                        != "\x01";
+                if (ou_theta > 0.0) {
+                    const std::int64_t from_ou =
+                        hft::ou_close_gap_delay_ms(ou_theta);
+                    if (!explicit_delay && from_ou > 0) {
+                        e->close_gap_start_delay_ms = from_ou;
+                        std::printf("strategy [%s] ou_theta=%.6g -> "
+                                    "close_gap_start_delay_ms=%lld\n",
+                                    e->name.c_str(), ou_theta,
+                                    static_cast<long long>(from_ou));
+                    }
+                    if (!e->use_close_gap)
+                        std::printf("WARN %s.ou_theta set but use_close_gap is "
+                                    "off; the derived delay has no effect\n",
+                                    nm.c_str());
+                }
+            }
             e->tp_sl_anchor_signal = sym_anchor == "signal";
             // A4 safety, per symbol: a multi-slot TwoLeg close-gap would need a
             // per-slot ticket map; refuse it rather than close the wrong legs.
