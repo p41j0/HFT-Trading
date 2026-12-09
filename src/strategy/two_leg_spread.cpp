@@ -53,6 +53,24 @@ void TwoLegSpreadStrategy::on_tick(const TickData& tick) {
 }
 
 void TwoLegSpreadStrategy::evaluate() {
+    // Sample the executable gap for momentum FIRST, before any entry gate, so
+    // momentum keeps updating while a pair is already open (needed for the
+    // momentum EXIT). Requires both legs' latest quotes.
+    if (have_a_ && have_b_) {
+        const Px sb_gap = b_.bid - a_.ask; // A->B gap (A cheap when >=0)
+        last_gap_points_ = static_cast<double>(sb_gap) /
+                           static_cast<double>(point_px_);
+        if (momentum_window_ms_ > 0) {
+            const Nanos nowm = eval_ns_ != 0 ? eval_ns_ : now_ns();
+            gap_hist_.push_back({nowm, sb_gap});
+            const Nanos cut =
+                nowm - static_cast<Nanos>(momentum_window_ms_) * 1000000LL;
+            while (!gap_hist_.empty() && gap_hist_.front().ts < cut)
+                gap_hist_.erase(gap_hist_.begin());
+            if (gap_hist_.size() > 4096) gap_hist_.erase(gap_hist_.begin());
+        }
+    }
+
     // S13 slots: emit a new signal while slots remain; slots=1 keeps
     // the historical one-pair-per-engine gate exactly.
     if (!have_a_ || !have_b_ || pending_ ||
@@ -67,8 +85,7 @@ void TwoLegSpreadStrategy::evaluate() {
     // leg vs what the other leg bids. EXACT integers; floats display-only.
     const Px spread_b_gap = b_.bid - a_.ask; // BUY at A if >= gap
     const Px spread_a_gap = a_.bid - b_.ask; // BUY at B if >= gap
-    last_gap_points_ = static_cast<double>(spread_b_gap) /
-                       static_cast<double>(point_px_);
+    // last_gap_points_ was set by the momentum sampler above.
 
     const std::int64_t spread_a_points = (a_.ask - a_.bid) / point_px_;
     const std::int64_t spread_b_points = (b_.ask - b_.bid) / point_px_;
@@ -116,6 +133,17 @@ void TwoLegSpreadStrategy::evaluate() {
         return;
     }
     ml_vetoed_ = false;
+
+    // Momentum entry gate: the gap must be OPENING in this direction (fast
+    // divergence), not a static level. For kind 0 (A cheap) the A->B gap must
+    // be widening (positive momentum); kind 1 requires the mirror (the A->B gap
+    // narrowing, i.e. B becomes cheap).
+    if (momentum_entry_points_ > 0.0) {
+        const double gm = gap_momentum_points();
+        const bool ok = (kind == 0) ? (gm >= momentum_entry_points_)
+                                    : (gm <= -momentum_entry_points_);
+        if (!ok) return;
+    }
 
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
@@ -167,6 +195,33 @@ double TwoLegSpreadStrategy::dev_metric() const {
 
 std::optional<Signal> TwoLegSpreadStrategy::poll_signal() {
     return std::exchange(pending_, std::nullopt);
+}
+
+void TwoLegSpreadStrategy::set_momentum(double entry_points, int window_ms,
+                                        double exit_points) {
+    momentum_entry_points_ = entry_points > 0.0 ? entry_points : 0.0;
+    momentum_exit_points_  = exit_points > 0.0 ? exit_points : 0.0;
+    momentum_window_ms_    = window_ms > 0 ? window_ms : 1000;
+    if (momentum_entry_points_ <= 0.0 && momentum_exit_points_ <= 0.0)
+        gap_hist_.clear();
+}
+
+double TwoLegSpreadStrategy::gap_momentum_points() const noexcept {
+    if (gap_hist_.size() < 2) return 0.0;
+    const Px first = gap_hist_.front().gap;
+    const Px last  = gap_hist_.back().gap;
+    return static_cast<double>(last - first) / static_cast<double>(point_px_);
+}
+
+bool TwoLegSpreadStrategy::momentum_reversed(double exit_points) const noexcept {
+    if (exit_points <= 0.0 || slots_.empty()) return false;
+    const double gm = gap_momentum_points();
+    // The pair profits when the gap CLOSES. For kind 0 (long A/short B) profit
+    // is entry - unwind, which grows as the A->B gap shrinks => gap momentum
+    // turning negative means convergence started. Mirror for kind 1.
+    const int kind = slots_.back().kind;
+    if (kind == 0) return gm <= -exit_points;
+    return gm >= exit_points;
 }
 
 } // namespace hft

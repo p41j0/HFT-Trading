@@ -517,6 +517,15 @@ public:
                dev_metric() >= close_gap_points;
     }
 
+    // Momentum model over the GAP itself (TwoLeg). Entry requires the
+    // executable gap to be OPENING (fast divergence) by >= entry_points over
+    // window_ms; exit closes when the gap momentum REVERSES (gap starts closing)
+    // by >= exit_points, i.e. the convergence has begun — momentum exhaustion,
+    // not a TP/SL. 0 = off (legacy level/gap exit).
+    void set_momentum(double entry_points, int window_ms, double exit_points);
+    double gap_momentum_points() const noexcept;
+    bool momentum_reversed(double exit_points) const noexcept;
+
     // Hedge-pair lifecycle (called by main once the pair is live / closed).
     void begin_pair() { open_slot(0, 0, 0); }
     // R-01: restore a pair journaled before a restart, including its locked
@@ -633,6 +642,15 @@ private:
     bool         ml_gate_on_ = false;
     bool         ml_verdict_ = true;
     bool         ml_vetoed_  = false;
+
+    // Momentum model over the executable gap (signed: + = gap_a_gap widening
+    // toward "A cheap"). Rolling samples let entry require divergence and exit
+    // require reversal.
+    struct GapSample { Nanos ts; Px gap; };
+    std::vector<GapSample> gap_hist_;
+    double       momentum_entry_points_ = 0.0;
+    double       momentum_exit_points_  = 0.0;
+    int          momentum_window_ms_    = 1000;
 };
 
 // Mean reversion on a single venue stream: rolling window of mid prices;

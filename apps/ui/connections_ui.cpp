@@ -5149,10 +5149,6 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                  prefs.baseline.symbols.count(prefs.baseline.symbol) != 0)
                     ? prefs.baseline.symbols[prefs.baseline.symbol]
                     : fallback;
-            const char* modes[] = {"combined_gap", "at_mean", "tpsl", "momentum"};
-            int mode_index = 0;
-            for (int i = 0; i < 4; ++i)
-                if (cur.exit_mode == modes[i]) mode_index = i;
 
             // P4 source badge: append cfg/risk/override after a field label.
             const auto lit_cur = prefs.baseline.loaded_values.find(
@@ -5179,214 +5175,125 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                                    src);
             };
 
-            if (ImGui::BeginTable("##bl_grid", 4,
+            // Show only the parameters the selected symbol's strategy uses, so
+            // an operator cannot set (and be confused by) irrelevant fields.
+            const std::string eng = cur.engines; // "<SYM>.engines"
+            const auto has = [&](const char* name) {
+                return eng.find(name) != std::string::npos;
+            };
+            const bool show_twoleg = has("twoleg") || has("multileg");
+            const bool show_oneleg = has("momentum") || has("ml_alpha") ||
+                                     has("meanrev");
+
+            // Strategy-aware 2-column parameter table: only the fields the
+            // selected symbol's strategy uses are shown, so an operator cannot
+            // (mis)set an irrelevant parameter. Label column + value column.
+            if (ImGui::BeginTable("##bl_grid", 2,
                                   ImGuiTableFlags_SizingFixedFit |
                                       ImGuiTableFlags_PadOuterX)) {
                 ImGui::TableSetupColumn(
-                    "l1", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+                    "label", ImGuiTableColumnFlags_WidthFixed, 210.0f);
                 ImGui::TableSetupColumn(
-                    "v1", ImGuiTableColumnFlags_WidthFixed, 150.0f);
-                ImGui::TableSetupColumn(
-                    "l2", ImGuiTableColumnFlags_WidthFixed, 150.0f);
-                ImGui::TableSetupColumn(
-                    "v2", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+                    "value", ImGuiTableColumnFlags_WidthFixed, 190.0f);
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Min gap (pt)");
-                badge("min_gap_points", cur.min_gap_points,
-                      loaded_cur.min_gap_points);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_gap",
-                                   &cur.min_gap_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Max spread (pt)");
-                badge("max_spread_points", cur.max_spread_points,
-                      loaded_cur.max_spread_points);
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_spread",
-                                   &cur.max_spread_points,
-                                   0.0, 0.0, "%.2f");
+                const auto row_label = [&](const char* text,
+                                           const char* tip) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%s", text);
+                    if (tip != nullptr && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", tip);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::SetNextItemWidth(-1.0f);
+                };
+                const auto num = [&](const char* text, double* v,
+                                     const char* fmt, const char* tip) {
+                    row_label(text, tip);
+                    ImGui::InputDouble((std::string("##i") + text).c_str(),
+                                       v, 0.0, 0.0, fmt);
+                };
+                const auto integer = [&](const char* text, int* v,
+                                         const char* tip) {
+                    row_label(text, tip);
+                    ImGui::InputInt((std::string("##i") + text).c_str(), v, 0,
+                                    0);
+                };
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Lot");
-                badge("lot", cur.lot, loaded_cur.lot);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_lot", &cur.lot,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Combined target (pt)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_target",
-                                   &cur.combined_target_points,
-                                   0.0, 0.0, "%.2f");
+                // --- shared ---
+                num("Min gap (pt)", &cur.min_gap_points, "%.2f",
+                    "Entry threshold: minimum fast-vs-slow gap in points.");
+                num("Max spread (pt)", &cur.max_spread_points, "%.2f",
+                    "Skip entries when the leg spread exceeds this.");
+                num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).");
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Leg TP (pt)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_tp", &cur.leg_tp_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Leg SL (pt)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_sl", &cur.leg_sl_points,
-                                   0.0, 0.0, "%.2f");
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("TP (pt)");
-                badge("tp_points", cur.tp_points, loaded_cur.tp_points);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_tp_points", &cur.tp_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("SL (pt)");
-                badge("sl_points", cur.sl_points, loaded_cur.sl_points);
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_sl_points", &cur.sl_points,
-                                   0.0, 0.0, "%.2f");
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Commission (pt)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_commission", &cur.commission_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Signal price");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip(
-                        "mid/mid: signal from (bid+ask)/2 - stable when spread "
-                        "spikes; execution still uses the slow venue's real "
-                        "bid/ask. tradable: signal from fast bid / slow ask "
-                        "(executable). TwoLeg always uses executable bid/ask.");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::BeginCombo("##bl_sig_mode",
-                                      cur.signal_mode == 0
-                                          ? "0 mid/mid (recommended)"
-                                          : "1 tradable bid/ask")) {
-                    if (ImGui::Selectable("0 mid/mid (recommended)",
-                                          cur.signal_mode == 0)) {
-                        cur.signal_mode = 0;
-                        prefs.dirty = true;
-                    }
-                    if (ImGui::Selectable("1 tradable bid/ask",
-                                          cur.signal_mode == 1)) {
-                        cur.signal_mode = 1;
-                        prefs.dirty = true;
-                    }
-                    ImGui::EndCombo();
+                if (show_twoleg) {
+                    num("Combined target (pt)", &cur.combined_target_points,
+                        "%.2f", "TwoLeg pair exit target (combined gap).");
+                    num("Leg TP (pt)", &cur.leg_tp_points, "%.2f",
+                        "Per-leg TP that arms the combined exit.");
+                    num("Leg SL (pt)", &cur.leg_sl_points, "%.2f",
+                        "Per-leg SL that arms the combined exit.");
+                    num("Pair TP (money)", &cur.pair_tp_money, "%.2f",
+                        "Combined money take-profit for the pair.");
+                    num("Pair SL (money)", &cur.pair_sl_money, "%.2f",
+                        "Combined money stop for the pair.");
+                    integer("Pair slots", &cur.pair_slots,
+                            "Number of concurrent pairs (1..8).");
+                    num("Pair confirm (ms)", &cur.pair_confirm_ms, "%.0f",
+                        "Require the same cheap leg to persist this long "
+                        "before entry.");
                 }
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Min hold (s)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_min_hold", &cur.min_hold_sec,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Pair confirm (ms)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_pair_confirm", &cur.pair_confirm_ms,
-                                   0.0, 0.0, "%.2f");
+                if (show_oneleg) {
+                    num("TP (pt)", &cur.tp_points, "%.2f",
+                        "OneLeg take-profit in points (tpsl exit).");
+                    num("SL (pt)", &cur.sl_points, "%.2f",
+                        "OneLeg stop-loss in points (tpsl exit).");
+                    num("Commission (pt)", &cur.commission_points, "%.2f",
+                        "Round-trip commission added to the entry threshold.");
+                    // Signal price (mid vs tradable) is a OneLeg concept.
+                    row_label("Signal price",
+                              "mid/mid = stable signal on spread spikes; "
+                              "tradable = fast bid / slow ask. TwoLeg always "
+                              "uses executable bid/ask.");
+                    if (ImGui::BeginCombo("##bl_sig_mode",
+                                          cur.signal_mode == 0
+                                              ? "mid/mid (recommended)"
+                                              : "tradable bid/ask")) {
+                        if (ImGui::Selectable("mid/mid (recommended)",
+                                              cur.signal_mode == 0)) {
+                            cur.signal_mode = 0;
+                            prefs.dirty = true;
+                        }
+                        if (ImGui::Selectable("tradable bid/ask",
+                                              cur.signal_mode == 1)) {
+                            cur.signal_mode = 1;
+                            prefs.dirty = true;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    integer("Window", &cur.window,
+                            "Rolling lookback for ml_alpha / meanrev.");
+                    num("Exit dev (pt)", &cur.exit_dev_points, "%.2f",
+                        "at_mean exit band (mean-reversion).");
+                    num("Gap widen SL (pt)", &cur.exit_gap_widen_points, "%.2f",
+                        "Cut when the fast-slow gap widens this many points "
+                        "against the position (gap-based stop; 0 = off).");
+                }
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Rand close from (s)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_rand_from",
-                                   &cur.random_close_from_sec,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Rand close to (s)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_rand_to", &cur.random_close_to_sec,
-                                   0.0, 0.0, "%.2f");
+                // --- shared governance ---
+                num("Min hold (s)", &cur.min_hold_sec, "%.2f",
+                    "Minimum time before a TP-style exit may fire.");
+                num("Rand close from (s)", &cur.random_close_from_sec, "%.2f",
+                    "Randomised-close window lower bound.");
+                num("Rand close to (s)", &cur.random_close_to_sec, "%.2f",
+                    "Randomised-close window upper bound.");
+                num("Entry limit off (pt)", &cur.entry_limit_offset_points,
+                    "%.2f", "Limit order offset from the reference price.");
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Pair TP (money)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_pair_tp", &cur.pair_tp_money,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Pair SL (money)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_pair_sl", &cur.pair_sl_money,
-                                   0.0, 0.0, "%.2f");
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Exit dev (pt)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_exit_dev", &cur.exit_dev_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Window");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputInt("##bl_window", &cur.window, 0, 0);
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Pair slots");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputInt("##bl_pair_slots", &cur.pair_slots, 0, 0);
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Entry limit off (pt)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_entry_off",
-                                   &cur.entry_limit_offset_points,
-                                   0.0, 0.0, "%.2f");
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Entry order type");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
+                row_label("Entry order type",
+                          "market | limit | stop | postonly");
                 if (ImGui::BeginCombo("##bl_entry_type",
                                       cur.entry_order_type.c_str())) {
                     const char* types[] = {"market", "limit", "stop",
@@ -5402,82 +5309,27 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     ImGui::EndCombo();
                 }
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Close gap");
-                ImGui::TableSetColumnIndex(1);
+                // Gap-convergence exit (both strategies).
+                row_label("Close gap",
+                          "Active gap-convergence exit (A4).");
                 if (ImGui::Checkbox("##bl_use_cgap", &cur.use_close_gap))
                     prefs.dirty = true;
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Close gap (pt)");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_cgap_pts", &cur.close_gap_points,
-                                   0.0, 0.0, "%.2f");
+                num("Close gap (pt)", &cur.close_gap_points, "%.2f",
+                    "Close when the gap converges to this many points.");
+                num("Close gap delay (ms)", &cur.close_gap_start_delay_ms,
+                    "%.0f", "Wait this long after entry before the gap exit.");
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Close gap delay (ms)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_cgap_delay",
-                                   &cur.close_gap_start_delay_ms,
-                                   0.0, 0.0, "%.0f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Gap widen SL (pt)");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("OneLeg: cut when the fast-slow gap "
-                                      "widens by this many points against the "
-                                      "position (gap-based stop; 0 = off).");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_gap_widen",
-                                   &cur.exit_gap_widen_points,
-                                   0.0, 0.0, "%.2f");
+                // Momentum model (both strategies now support it).
+                num("Momentum entry (pt)", &cur.momentum_entry_points, "%.2f",
+                    "Require the fast/impulse (gap) to move >= this many points "
+                    "in the trade direction before entry (impulse; 0 = off).");
+                num("Momentum exit (pt)", &cur.momentum_exit_points, "%.2f",
+                    "Close when momentum reverses against the position by this "
+                    "many points (momentum exhaustion; 0 = off).");
+                integer("Momentum window (ms)", &cur.momentum_window_ms,
+                        "Momentum measurement window in milliseconds.");
 
-                // Momentum model (OneLeg): entry impulse / exit reversal (pt).
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Momentum entry (pt)");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Require fast to move >= this many points "
-                                      "in the trade direction before entry "
-                                      "(impulse; 0 = off).");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_mom_entry",
-                                   &cur.momentum_entry_points,
-                                   0.0, 0.0, "%.2f");
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Momentum exit (pt)");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Close when fast momentum reverses against "
-                                      "the position by this many points (exit "
-                                      "because momentum ended; 0 = off).");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputDouble("##bl_mom_exit",
-                                   &cur.momentum_exit_points,
-                                   0.0, 0.0, "%.2f");
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Momentum window (ms)");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputInt("##bl_mom_win", &cur.momentum_window_ms, 0, 0);
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Exit anchor");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
+                row_label("Exit anchor", "entry | signal");
                 if (ImGui::BeginCombo("##bl_anchor", cur.tp_sl_anchor.c_str())) {
                     const char* anchors[] = {"entry", "signal"};
                     for (int i = 0; i < 2; ++i) {
@@ -5491,68 +5343,46 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     ImGui::EndCombo();
                 }
 
-                // Adaptive spread-spike guard (ratio vs rolling avg spread;
-                // 0 = off). Scale-free, so one value fits any symbol/point size.
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Fast spread spike x");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Block entry when fast spread >= N x its "
-                                      "rolling average (0 = off). Adaptive to "
-                                      "any symbol/point size.");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::InputDouble("##bl_fsratio",
-                                       &cur.max_fast_spread_ratio,
-                                       0.0, 0.0, "%.2f"))
-                    prefs.dirty = true;
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Slow spread spike x");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::InputDouble("##bl_ssratio",
-                                       &cur.max_slow_spread_ratio,
-                                       0.0, 0.0, "%.2f"))
-                    prefs.dirty = true;
+                // Adaptive spread-spike guard: applies to both strategies.
+                num("Fast spread spike x", &cur.max_fast_spread_ratio, "%.2f",
+                    "Block entry when fast spread >= N x its rolling average "
+                    "(0 = off). Scale-free across symbols.");
+                num("Slow spread spike x", &cur.max_slow_spread_ratio, "%.2f",
+                    "Block entry when slow spread >= N x its rolling average.");
+                num("Exit fast spike x", &cur.exit_max_fast_spread_ratio,
+                    "%.2f", "Hold exit while fast spread >= N x its average.");
+                num("Exit slow spike x", &cur.exit_max_slow_spread_ratio,
+                    "%.2f", "Hold exit while slow spread >= N x its average.");
 
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Exit fast spike x");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::InputDouble("##bl_xfsratio",
-                                       &cur.exit_max_fast_spread_ratio,
-                                       0.0, 0.0, "%.2f"))
-                    prefs.dirty = true;
-                ImGui::TableSetColumnIndex(2);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Exit slow spike x");
-                ImGui::TableSetColumnIndex(3);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::InputDouble("##bl_xssratio",
-                                       &cur.exit_max_slow_spread_ratio,
-                                       0.0, 0.0, "%.2f"))
-                    prefs.dirty = true;
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Exit mode");
-                ImGui::TableSetColumnIndex(1);
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::BeginCombo("##bl_exit", modes[mode_index])) {
-                    for (int i = 0; i < 3; ++i) {
-                        const bool active = mode_index == i;
-                        if (ImGui::Selectable(modes[i], active)) {
-                            cur.exit_mode = modes[i];
-                            prefs.dirty = true;
+                // Exit mode: list only the modes valid for this strategy so an
+                // operator cannot pick a TwoLeg-only mode on a OneLeg book.
+                row_label("Exit mode",
+                          show_twoleg
+                              ? "tpsl | at_mean | combined_gap | momentum"
+                              : "tpsl | at_mean | momentum");
+                {
+                    // Build the applicable list.
+                    const char* all_modes[] = {"combined_gap", "at_mean",
+                                               "tpsl", "momentum"};
+                    const char* oneleg_modes[] = {"at_mean", "tpsl",
+                                                  "momentum"};
+                    const char* const* list = show_twoleg ? all_modes
+                                                          : oneleg_modes;
+                    const int count = show_twoleg ? 4 : 3;
+                    int idx = 0;
+                    for (int i = 0; i < count; ++i)
+                        if (cur.exit_mode == list[i]) idx = i;
+                    if (ImGui::BeginCombo("##bl_exit", list[idx])) {
+                        for (int i = 0; i < count; ++i) {
+                            const bool active = idx == i;
+                            if (ImGui::Selectable(list[i], active)) {
+                                cur.exit_mode = list[i];
+                                prefs.dirty = true;
+                            }
+                            if (active) ImGui::SetItemDefaultFocus();
                         }
-                        if (active) ImGui::SetItemDefaultFocus();
+                        ImGui::EndCombo();
                     }
-                    ImGui::EndCombo();
                 }
                 ImGui::EndTable();
             }

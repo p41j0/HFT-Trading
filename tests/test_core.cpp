@@ -453,6 +453,27 @@ int main() {
         CHECK(!tl.close_gap_hit(5.0)); // no positive convergence yet
     }
 
+    // 3c-ter.0 TwoLeg momentum: entry needs the gap to be OPENING; exit fires
+    // when gap momentum reverses (convergence begun), not on a TP/SL level.
+    {
+        TwoLegSpreadStrategy tl(2, 3, "EURUSD", 1000, 5, 500, 1);
+        tl.set_momentum(/*entry*/5.0, /*window_ms*/100000, /*exit*/4.0);
+        // Base gap small; then a widening A->B gap over successive ticks.
+        tl.on_tick(make_tick(2, 108450000, 108452000)); // A
+        tl.on_tick(make_tick(3, 108452000, 108454000)); // B
+        tl.on_tick(make_tick(3, 108470000, 108472000)); // gap opens (B above A)
+        const auto sig = tl.poll_signal();
+        CHECK(sig.has_value());
+        CHECK(tl.gap_momentum_points() > 5.0);
+        tl.begin_pair(); // open pair kind 0 (pending already consumed)
+        // Fresh momentum window, then a pure closing move = reversal.
+        tl.set_momentum(0.0, 100000, 0.0);
+        tl.set_momentum(5.0, 100000, 4.0);
+        tl.on_tick(make_tick(3, 108490000, 108492000)); // start of window (wide)
+        tl.on_tick(make_tick(3, 108460000, 108462000)); // closing ~30 pt
+        CHECK(tl.momentum_reversed(4.0));
+    }
+
     // 3c-ter.1 S14 GapConfirmation is timed by the tick that evaluates the
     // spread, not by the (older) cheap quote that carries the price.
     {

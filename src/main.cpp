@@ -3494,6 +3494,14 @@ int main(int argc, char** argv) {
                     // DrawdownPerSlot book (points from the entry gap).
                     e->pair_slots      = pair_cfg.slots;
                     e->pair_slot_dd_x  = pair_cfg.slot_dd_points;
+                    if (e->momentum_entry_points > 0.0 ||
+                        e->momentum_exit_points > 0.0) {
+                        if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                e->strat.get()))
+                            tl->set_momentum(e->momentum_entry_points,
+                                             e->momentum_window_ms,
+                                             e->momentum_exit_points);
+                    }
                     // C: optional cross-venue ML gate. Opt-in per symbol via
                     // <SYM>.ml_gate_model (a layout="pair" model). Default off:
                     // missing key leaves the gate inactive.
@@ -8925,6 +8933,17 @@ int main(int argc, char** argv) {
                         if (rev &&
                             mo->live_gap_convergence_points() < 0.0)
                             is_sl_exit = true; // adverse => bypass hold
+                        momentum_exit_handled = true;
+                    } else if (auto* tl = dynamic_cast<TwoLegSpreadStrategy*>(
+                                   eng->strat.get())) {
+                        // TwoLeg momentum exit: the pair profits as the gap
+                        // closes; close when gap momentum reverses (convergence
+                        // begun). dev_metric() > 0 would also be a TP; here we
+                        // act on momentum, not on a price level.
+                        pts = static_cast<std::int64_t>(
+                            std::llround(tl->dev_metric()));
+                        exit_now = tl->momentum_reversed(
+                            eng->momentum_exit_points);
                         momentum_exit_handled = true;
                     }
                 }
