@@ -7658,6 +7658,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                          tgt);
             }
             ImGui::EndDisabled();
+            // Fase 2 preflight: when START/STOP is disabled, say WHY next to it
+            // (never a bare grey button). This mirrors the Setup preflight.
+            if (!present || !can_control) {
+                const char* why = !present
+                    ? "engine not present on this bridge"
+                    : "read-only (observer / no control)";
+                ImGui::SameLine();
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                    "START disabled: %s", why);
+            }
             // A pair is one position: the button reaches every leg of the
             // symbol, and the label says so before it is pressed.
             if (hedge_sel) {

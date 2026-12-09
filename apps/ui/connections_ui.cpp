@@ -5641,6 +5641,35 @@ void draw_strategy_tab(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         text_colored(kInfo, g_notice);
     }
 
+    // Fase 2 preflight (read-only): a compact readiness line so the operator
+    // knows whether START will actually take effect, before pressing it. It
+    // reflects live truth only (no invented values, no gate duplication).
+    {
+        ImGui::Spacing();
+        section_label("PREFLIGHT");
+        const bool snap_ok = meta_fresh;
+        const bool syms_ok = symbols_fresh;
+        const bool ctrl_ok = can_control && !observer;
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(snap_ok ? kPositive : kWarn),
+            "engine snapshot %s", snap_ok ? "OK" : "MISSING");
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(syms_ok ? kPositive : kWarn),
+            "symbol catalogue %s", syms_ok ? "OK" : "MISSING");
+        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(ctrl_ok ? kPositive : kWarn),
+            "control %s", ctrl_ok ? "OK" : "READ-ONLY");
+        ImGui::TextColored(
+            ImGui::ColorConvertU32ToFloat4(
+                (snap_ok && syms_ok && ctrl_ok) ? kPositive : kWarn),
+            (snap_ok && syms_ok && ctrl_ok)
+                ? "READY - one symbol per leg; START applies on the next launch."
+                : "START may be a no-op until MISSING items are resolved "
+                  "(start the engine / fix feed & catalogue).");
+    }
+
     ImGui::Spacing();
     if (ImGui::BeginTabBar("strategy_tabs",
                            ImGuiTabBarFlags_FittingPolicyScroll)) {
