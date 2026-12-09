@@ -1,5 +1,7 @@
 #include "connections_ui.hpp"
 
+#include "ui_common.hpp"
+
 #include "hft/config.hpp"
 #include "hft/config_schema.hpp"
 #include "hft/config_export.hpp"
@@ -45,14 +47,8 @@
 namespace hft::ui {
 namespace {
 
-constexpr ImU32 kAccent = IM_COL32(0x22, 0xC5, 0x5E, 255);
-constexpr ImU32 kPositive = IM_COL32(0x22, 0xC5, 0x5E, 255);
-constexpr ImU32 kNegative = IM_COL32(0xF8, 0x71, 0x71, 255);
-constexpr ImU32 kWarn = IM_COL32(0xF5, 0x9E, 0x0B, 255);
-constexpr ImU32 kInfo = IM_COL32(0x38, 0xBD, 0xF8, 255);
-constexpr ImU32 kMuted = IM_COL32(0x94, 0xA3, 0xB8, 255);
-constexpr ImU32 kForeground = IM_COL32(0xF8, 0xFA, 0xFC, 255);
-constexpr ImU32 kBackground = IM_COL32(0x02, 0x06, 0x17, 255);
+// Shared neon-cyberpunk tokens + section_label (Fase 0.5): no local copies.
+using namespace hft::ui::theme;
 
 struct Mt5Editor {
     Mt5Profile  p{};
@@ -1003,10 +999,6 @@ void poll_fix_logon_probe() {
     g_fixlog_done = false;
 }
 
-
-void section_label(const char* text) {
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s", text);
-}
 
 void poll_child() {
     if (g_child.process == nullptr) {

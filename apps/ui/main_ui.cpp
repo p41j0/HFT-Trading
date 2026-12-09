@@ -22,6 +22,7 @@
 #include <imgui_stdlib.h>
 
 #include "hft/ui_bridge.hpp"
+#include "ui_common.hpp"
 #include "hft/ui_bridge_v3.hpp"
 #include "hft/ui_meta.hpp"
 #include "hft/ui_schedule.hpp"
@@ -211,27 +212,43 @@ void CleanupRenderTarget() {
 namespace {
 // Neon-cyberpunk palette (from reference: deep indigo-black base, magenta/cyan
 // neon accents, hot pink highlights). Contrast kept >= 4.5:1 on the dark base.
-constexpr ImU32 kColBackground = IM_COL32(0x07, 0x05, 0x12, 255); // near-black indigo
-constexpr ImU32 kColPrimary = IM_COL32(0x11, 0x0A, 0x22, 255);    // panel base
-constexpr ImU32 kColSecondary = IM_COL32(0x1C, 0x11, 0x33, 255);  // raised
-constexpr ImU32 kColCard = IM_COL32(0x14, 0x0C, 0x26, 255);       // cards
-constexpr ImU32 kColMuted = IM_COL32(0x24, 0x18, 0x40, 255);      // frames
-constexpr ImU32 kColMutedFg = IM_COL32(0x9A, 0xA6, 0xC8, 255);    // muted text
-constexpr ImU32 kColForeground = IM_COL32(0xEC, 0xF0, 0xFF, 255); // body text
-constexpr ImU32 kColAccent = IM_COL32(0x21, 0xE6, 0xC1, 255);     // cyan neon
+// Fase 0.5: single source of truth is apps/ui/ui_common.hpp; kCol* here are
+// thin aliases so the rest of this 8k-line file is untouched.
+using hft::ui::theme::kAccent;
+using hft::ui::theme::kBackground;
+using hft::ui::theme::kBorder;
+using hft::ui::theme::kCard;
+using hft::ui::theme::kCyanGlow;
+using hft::ui::theme::kForeground;
+using hft::ui::theme::kInfo;
+using hft::ui::theme::kMagenta;
+using hft::ui::theme::kMuted;
+using hft::ui::theme::kMutedFg;
+using hft::ui::theme::kNegative;
+using hft::ui::theme::kPositive;
+using hft::ui::theme::kPrimary;
+using hft::ui::theme::kSecondary;
+using hft::ui::theme::kWarn;
+constexpr ImU32 kColBackground = kBackground;
+constexpr ImU32 kColPrimary = kPrimary;
+constexpr ImU32 kColSecondary = kSecondary;
+constexpr ImU32 kColCard = kCard;
+constexpr ImU32 kColMuted = kMuted;
+constexpr ImU32 kColMutedFg = kMutedFg;
+constexpr ImU32 kColForeground = kForeground;
+constexpr ImU32 kColAccent = kAccent;
 constexpr ImU32 kColDestructive = IM_COL32(0xFF, 0x2E, 0x88, 255); // hot pink
-constexpr ImU32 kColBorder = IM_COL32(0x3A, 0x2A, 0x66, 255);     // violet edge
-constexpr ImU32 kColWarn = IM_COL32(0xFF, 0xC8, 0x3A, 255);
-constexpr ImU32 kColPositive = IM_COL32(0x33, 0xFF, 0xB0, 255);   // neon mint
-constexpr ImU32 kColNegative = IM_COL32(0xFF, 0x4D, 0x8D, 255);   // neon pink
-constexpr ImU32 kColInfo = IM_COL32(0x39, 0xC6, 0xFF, 255);       // electric blue
-constexpr ImU32 kColWarnFg = IM_COL32(0xFF, 0xC8, 0x3A, 255);
+constexpr ImU32 kColBorder = kBorder;
+constexpr ImU32 kColWarn = kWarn;
+constexpr ImU32 kColPositive = kPositive;
+constexpr ImU32 kColNegative = kNegative;
+constexpr ImU32 kColInfo = kInfo;
+constexpr ImU32 kColWarnFg = kWarn;
 constexpr ImU32 kColIdle = IM_COL32(0x8A, 0x93, 0xB8, 255);
 constexpr ImU32 kColDangerSolid = IM_COL32(0xE6, 0x1E, 0x74, 255);
 constexpr ImU32 kColDangerHover = IM_COL32(0xC2, 0x16, 0x60, 255);
-// Extra neon accents for cyberpunk feel.
-constexpr ImU32 kColMagenta = IM_COL32(0xFF, 0x3B, 0xD4, 255);    // primary neon
-constexpr ImU32 kColCyanGlow = IM_COL32(0x00, 0xE5, 0xFF, 255);
+constexpr ImU32 kColMagenta = kMagenta;
+constexpr ImU32 kColCyanGlow = kCyanGlow;
 constexpr const char* kUiBuild = __DATE__ " " __TIME__;
 constexpr const char* kUiCopyright = "\xC2\xA9 2027 P41j0"; // © 2027 P41j0
 
@@ -240,6 +257,8 @@ constexpr std::size_t kLatencyRing = 600; // 100 ms snapshots = 60 s window
 
 ImFont* g_font_mono = nullptr;  // numerics, timestamps
 ImFont* g_font_label = nullptr; // labels, buttons, prose
+ImFont* g_font_caption = nullptr; // small muted captions (section labels)
+ImFont* g_font_kpi = nullptr;     // large mono KPI numerals
 float   g_font_scale = 1.0f;
 float   g_font_scale_pending = 1.0f;
 bool    g_ui_high_contrast = false;
@@ -278,6 +297,23 @@ void build_ui_fonts(float scale) {
         "C:\\Windows\\Fonts\\segoeui.ttf", label_px);
     if (g_font_label == nullptr) g_font_label = io.Fonts->AddFontDefault();
     if (g_font_mono == nullptr) g_font_mono = g_font_label;
+    // Semantic type scale (Fase 7): a smaller caption and a larger KPI numeral,
+    // built from the SAME atlas pass and assets (no new font files). Fall back
+    // to the base faces if a size can't load.
+    const float caption_px = 13.0f * scale;
+    const float kpi_px = 24.0f * scale;
+    g_font_caption = io.Fonts->AddFontFromFileTTF(
+        "assets/fonts/JetBrainsMono-Regular.ttf", caption_px);
+    if (g_font_caption == nullptr)
+        g_font_caption = io.Fonts->AddFontFromFileTTF(
+            "C:\\Windows\\Fonts\\segoeui.ttf", caption_px);
+    if (g_font_caption == nullptr) g_font_caption = g_font_label;
+    g_font_kpi = io.Fonts->AddFontFromFileTTF(
+        "assets/fonts/JetBrainsMono-Regular.ttf", kpi_px);
+    if (g_font_kpi == nullptr)
+        g_font_kpi = io.Fonts->AddFontFromFileTTF(
+            "C:\\Windows\\Fonts\\consola.ttf", kpi_px);
+    if (g_font_kpi == nullptr) g_font_kpi = g_font_mono;
     io.FontDefault = g_font_mono;
 }
 
@@ -585,8 +621,11 @@ void right_text(const char* fmt, ...) {
 }
 
 void section_label(const char* text) {
-    ImGui::Spacing();
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColMutedFg), "%s", text);
+    // Fase 7: captions render in the smaller semantic font so section headers
+    // have visual hierarchy vs 17px body text.
+    if (g_font_caption != nullptr) ImGui::PushFont(g_font_caption);
+    hft::ui::theme::section_label(text, kColMutedFg);
+    if (g_font_caption != nullptr) ImGui::PopFont();
 }
 
 bool contains_ci(const char* hay, const char* needle) {
@@ -5594,7 +5633,10 @@ void draw_bt_equity(const BtReport& rep) {
                   "curve max DD %.2f",
                   rep.equity.size(), rep.equity.back(), max_v,
                   rep.equity_max_dd);
+    // Fase 7: the summary line is the headline KPI -> larger mono font.
+    if (g_font_kpi != nullptr) ImGui::PushFont(g_font_kpi);
     ImGui::TextDisabled("%s", info);
+    if (g_font_kpi != nullptr) ImGui::PopFont();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
