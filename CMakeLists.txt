@@ -148,7 +148,8 @@ if(WIN32)
         apps/ui/schedule_ui.cpp)
     target_include_directories(hft_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/apps/ui)
-    target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi iphlpapi)
+    target_link_libraries(hft_ui PRIVATE hft_core imgui d3d11 dxgi iphlpapi
+        windowscodecs)
     # The UI loads bundled fonts relative to its working directory.
     add_custom_command(TARGET hft_ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory

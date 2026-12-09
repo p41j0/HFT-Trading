@@ -13,6 +13,8 @@
 #include <d3d11.h>
 #include <tchar.h>
 #include <windows.h>
+#include <wincodec.h> // WIC: decode the PNG logo (no stb_image dependency)
+#include <wrl/client.h>
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -56,6 +58,8 @@ static ID3D11Device* g_pd3dDevice = nullptr;
 static ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 static IDXGISwapChain* g_pSwapChain = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+static ID3D11ShaderResourceView* g_logo_srv = nullptr; // title-bar logo
+static int g_logo_w = 0, g_logo_h = 0;
 
 bool CreateDeviceD3D(HWND hWnd);
 void CleanupDeviceD3D();
@@ -69,6 +73,63 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace {
 bool g_app_done = false;
 } // namespace
+
+// Decode a PNG via WIC and upload it as a D3D11 SRV for the title-bar logo.
+// Returns false (and leaves g_logo_srv null) if anything fails, so the UI
+// degrades to no-logo rather than crashing.
+static bool LoadLogoTexture(const wchar_t* path) {
+    if (g_pd3dDevice == nullptr) return false;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))))
+        return false;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(
+            path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+            &decoder)))
+        return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(factory->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeCustom)))
+        return false;
+    UINT w = 0, h = 0;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    const UINT stride = w * 4;
+    std::vector<unsigned char> px(static_cast<size_t>(stride) * h);
+    if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(px.size()),
+                                px.data())))
+        return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sub{};
+    sub.pSysMem = px.data();
+    sub.SysMemPitch = stride;
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(g_pd3dDevice->CreateTexture2D(&desc, &sub, &tex))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = desc.Format;
+    srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    if (FAILED(g_pd3dDevice->CreateShaderResourceView(tex.Get(), &srv,
+                                                      &g_logo_srv)))
+        return false;
+    g_logo_w = static_cast<int>(w);
+    g_logo_h = static_cast<int>(h);
+    return true;
+}
 
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
@@ -148,25 +209,31 @@ void CleanupRenderTarget() {
 // OLED token palette (prompt table — single source of truth)
 // ----------------------------------------------------------------------------
 namespace {
-constexpr ImU32 kColBackground = IM_COL32(0x02, 0x06, 0x17, 255);
-constexpr ImU32 kColPrimary = IM_COL32(0x0F, 0x17, 0x2A, 255);
-constexpr ImU32 kColSecondary = IM_COL32(0x1E, 0x29, 0x3B, 255);
-constexpr ImU32 kColCard = IM_COL32(0x0E, 0x12, 0x23, 255);
-constexpr ImU32 kColMuted = IM_COL32(0x1A, 0x1E, 0x2F, 255);
-constexpr ImU32 kColMutedFg = IM_COL32(0x94, 0xA3, 0xB8, 255);
-constexpr ImU32 kColForeground = IM_COL32(0xF8, 0xFA, 0xFC, 255);
-constexpr ImU32 kColAccent = IM_COL32(0x22, 0xC5, 0x5E, 255);
-constexpr ImU32 kColDestructive = IM_COL32(0xF2, 0x63, 0x63, 255);
-constexpr ImU32 kColBorder = IM_COL32(0x33, 0x41, 0x55, 255);
-constexpr ImU32 kColWarn = IM_COL32(0xE6, 0xB8, 0x00, 255);
-constexpr ImU32 kColPositive = IM_COL32(0x22, 0xC5, 0x5E, 255);
-constexpr ImU32 kColNegative = IM_COL32(0xF8, 0x71, 0x71, 255);
-constexpr ImU32 kColInfo = IM_COL32(0x38, 0xBD, 0xF8, 255);
-constexpr ImU32 kColWarnFg = IM_COL32(0xF5, 0x9E, 0x0B, 255);
-constexpr ImU32 kColIdle = IM_COL32(0x84, 0x94, 0xAC, 255);
-constexpr ImU32 kColDangerSolid = IM_COL32(0xDC, 0x26, 0x26, 255);
-constexpr ImU32 kColDangerHover = IM_COL32(0xB9, 0x1C, 0x1C, 255);
+// Neon-cyberpunk palette (from reference: deep indigo-black base, magenta/cyan
+// neon accents, hot pink highlights). Contrast kept >= 4.5:1 on the dark base.
+constexpr ImU32 kColBackground = IM_COL32(0x07, 0x05, 0x12, 255); // near-black indigo
+constexpr ImU32 kColPrimary = IM_COL32(0x11, 0x0A, 0x22, 255);    // panel base
+constexpr ImU32 kColSecondary = IM_COL32(0x1C, 0x11, 0x33, 255);  // raised
+constexpr ImU32 kColCard = IM_COL32(0x14, 0x0C, 0x26, 255);       // cards
+constexpr ImU32 kColMuted = IM_COL32(0x24, 0x18, 0x40, 255);      // frames
+constexpr ImU32 kColMutedFg = IM_COL32(0x9A, 0xA6, 0xC8, 255);    // muted text
+constexpr ImU32 kColForeground = IM_COL32(0xEC, 0xF0, 0xFF, 255); // body text
+constexpr ImU32 kColAccent = IM_COL32(0x21, 0xE6, 0xC1, 255);     // cyan neon
+constexpr ImU32 kColDestructive = IM_COL32(0xFF, 0x2E, 0x88, 255); // hot pink
+constexpr ImU32 kColBorder = IM_COL32(0x3A, 0x2A, 0x66, 255);     // violet edge
+constexpr ImU32 kColWarn = IM_COL32(0xFF, 0xC8, 0x3A, 255);
+constexpr ImU32 kColPositive = IM_COL32(0x33, 0xFF, 0xB0, 255);   // neon mint
+constexpr ImU32 kColNegative = IM_COL32(0xFF, 0x4D, 0x8D, 255);   // neon pink
+constexpr ImU32 kColInfo = IM_COL32(0x39, 0xC6, 0xFF, 255);       // electric blue
+constexpr ImU32 kColWarnFg = IM_COL32(0xFF, 0xC8, 0x3A, 255);
+constexpr ImU32 kColIdle = IM_COL32(0x8A, 0x93, 0xB8, 255);
+constexpr ImU32 kColDangerSolid = IM_COL32(0xE6, 0x1E, 0x74, 255);
+constexpr ImU32 kColDangerHover = IM_COL32(0xC2, 0x16, 0x60, 255);
+// Extra neon accents for cyberpunk feel.
+constexpr ImU32 kColMagenta = IM_COL32(0xFF, 0x3B, 0xD4, 255);    // primary neon
+constexpr ImU32 kColCyanGlow = IM_COL32(0x00, 0xE5, 0xFF, 255);
 constexpr const char* kUiBuild = __DATE__ " " __TIME__;
+constexpr const char* kUiCopyright = "\xC2\xA9 2027 P41j0"; // © 2027 P41j0
 
 constexpr float kRowHeight = 26.0f;
 constexpr std::size_t kLatencyRing = 600; // 100 ms snapshots = 60 s window
@@ -260,8 +327,17 @@ void apply_oled_theme() {
     c[ImGuiCol_ScrollbarGrab] = ImGui::ColorConvertU32ToFloat4(kColBorder);
     c[ImGuiCol_ScrollbarGrabHovered] = ImGui::ColorConvertU32ToFloat4(kColMutedFg);
     c[ImGuiCol_Tab] = ImGui::ColorConvertU32ToFloat4(kColSecondary);
-    c[ImGuiCol_TabSelected] = ImGui::ColorConvertU32ToFloat4(kColMuted);
+    c[ImGuiCol_TabSelected] = ImGui::ColorConvertU32ToFloat4(kColSecondary);
     c[ImGuiCol_TabHovered] = ImGui::ColorConvertU32ToFloat4(kColMuted);
+    // Cyberpunk neon selection: magenta underline, cyan hover glow.
+    c[ImGuiCol_TabSelectedOverline] =
+        ImGui::ColorConvertU32ToFloat4(kColMagenta);
+    c[ImGuiCol_TabDimmedSelectedOverline] =
+        ImGui::ColorConvertU32ToFloat4(kColMagenta);
+    c[ImGuiCol_TextLink] = ImGui::ColorConvertU32ToFloat4(kColCyanGlow);
+    c[ImGuiCol_SliderGrab] = ImGui::ColorConvertU32ToFloat4(kColMagenta);
+    c[ImGuiCol_SliderGrabActive] = ImGui::ColorConvertU32ToFloat4(kColCyanGlow);
+    c[ImGuiCol_ResizeGrip] = ImGui::ColorConvertU32ToFloat4(kColMagenta);
     // keyboard focus ring: 2px white outline (prompt: ring/focus #FFFFFF)
     c[ImGuiCol_NavCursor] = ImGui::ColorConvertU32ToFloat4(kColForeground);
     c[ImGuiCol_NavWindowingHighlight] = ImVec4(1.0f, 1.0f, 1.0f, 0.70f);
@@ -5415,12 +5491,33 @@ void draw_bt_orders(const BtReport& rep) {
                                  ImGuiTableColumnFlags_WidthFixed, 92.0f);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
-        std::uint32_t shown = 0;
-        for (int i = static_cast<int>(rep.trades.size()) - 1; i >= 0; --i) {
-            const BtTradeRow& r = rep.trades[i];
-            if (!bt_order_matches(r)) continue;
-            ++shown;
-            ImGui::TableNextRow();
+        // Cache the filtered row indices (reversed newest-first) so the
+        // per-frame cost is O(visible rows), not O(all trades). Rebuild only
+        // when the report identity or the filter text changes.
+        static std::vector<int> s_bt_idx;
+        static std::size_t s_bt_src_size = static_cast<std::size_t>(-1);
+        static const void* s_bt_src = nullptr;
+        static std::string s_bt_filter_sig;
+        const std::string filter_sig(g_bt_filter);
+        if (s_bt_src != static_cast<const void*>(&rep) ||
+            s_bt_src_size != rep.trades.size() ||
+            s_bt_filter_sig != filter_sig) {
+            s_bt_src = &rep;
+            s_bt_src_size = rep.trades.size();
+            s_bt_filter_sig = filter_sig;
+            s_bt_idx.clear();
+            s_bt_idx.reserve(rep.trades.size());
+            for (int i = static_cast<int>(rep.trades.size()) - 1; i >= 0; --i)
+                if (bt_order_matches(rep.trades[i])) s_bt_idx.push_back(i);
+        }
+        const std::uint32_t shown =
+            static_cast<std::uint32_t>(s_bt_idx.size());
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(s_bt_idx.size()));
+        while (clip.Step()) {
+            for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
+                const BtTradeRow& r = rep.trades[s_bt_idx[vi]];
+                ImGui::TableNextRow();
             ImGui::TableNextColumn();
             char ts[16];
             format_utc_short(r.exit_ns, ts, sizeof(ts));
@@ -5464,6 +5561,7 @@ void draw_bt_orders(const BtReport& rep) {
             ImGui::TextUnformatted(r.leg.c_str());
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(r.reason.c_str());
+            }
         }
         if (shown == 0) {
             ImGui::TableNextRow();
@@ -6639,6 +6737,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (!CreateDeviceD3D(hwnd)) { CleanupDeviceD3D(); return 1; }
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
+    // COM for WIC (logo decode). Reused by any future WIC work; balanced by
+    // CoUninitialize at shutdown.
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    {
+        // Prefer assets/logo.png next to the exe, fall back to the CWD copy.
+        if (!LoadLogoTexture(L"assets\\logo.png"))
+            LoadLogoTexture(L"logo.png");
+    }
 
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -6875,7 +6981,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                            true);
         const float title_line_y =
             (36.0f * g_font_scale - ImGui::GetTextLineHeight()) * 0.5f;
-        ImGui::SetCursorPosX(12);
+        // Logo at the far left (left of the env badge). Square, scaled to the
+        // bar height; skipped gracefully if the texture failed to load.
+        float left_x = 12.0f;
+        if (g_logo_srv != nullptr && g_logo_h > 0) {
+            const float logo_h = 26.0f * g_font_scale;
+            const float logo_w = logo_h *
+                (static_cast<float>(g_logo_w) / static_cast<float>(g_logo_h));
+            const float logo_y = (36.0f * g_font_scale - logo_h) * 0.5f;
+            ImGui::SetCursorPos(ImVec2(8.0f, logo_y));
+            ImGui::Image(static_cast<ImTextureID>(
+                             reinterpret_cast<uintptr_t>(g_logo_srv)),
+                         ImVec2(logo_w, logo_h));
+            left_x = 8.0f + logo_w + 12.0f;
+        }
+        ImGui::SetCursorPosX(left_x);
         ImGui::SetCursorPosY(title_line_y);
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(env_color(env_txt)),
                            "%s", env_txt);
@@ -8230,6 +8350,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::SetCursorPosX(12);
         ImGui::SetCursorPosY(status_y);
         ImGui::TextUnformatted(status1);
+        // Copyright, bottom-right of the status bar (right-aligned, muted).
+        if (g_font_label != nullptr) ImGui::PushFont(g_font_label);
+        const float cr_w = ImGui::CalcTextSize(kUiCopyright).x;
+        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - cr_w - 12.0f);
+        ImGui::SetCursorPosY(status_y);
+        ImGui::TextDisabled("%s", kUiCopyright);
+        if (g_font_label != nullptr) ImGui::PopFont();
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
@@ -8315,6 +8442,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+    if (g_logo_srv != nullptr) { g_logo_srv->Release(); g_logo_srv = nullptr; }
+    CoUninitialize();
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
