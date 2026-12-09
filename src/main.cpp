@@ -2554,6 +2554,32 @@ int main(int argc, char** argv) {
         const auto venues = split_list(
             lookup_str(cfg.raw, nm + ".engine_venues", ""));
         for (std::size_t j = 0; j < stypes.size(); ++j) {
+            // Reject retired / non-cross-venue strategy types at config
+            // validation time so --check-config catches them (previously this
+            // only failed when the engine built the strategy at start).
+            const std::string& st = stypes[j];
+            if (st == "meanrev" || st == "rangefade" || st == "microrev" ||
+                st == "vwaprev" || st == "imbalance" || st == "hidden") {
+                std::printf("FATAL config: %s.engines='%s' is retired (does "
+                            "not exploit a cross-venue price difference). Use "
+                            "'momentum' (fast vs slow) or 'twoleg' (A vs B).\n",
+                            nm.c_str(), st.c_str());
+                return 2;
+            }
+            if (st == "ml_alpha") {
+                std::printf("FATAL config: %s.engines='ml_alpha' is retired as "
+                            "an entry strategy. Use momentum/twoleg and attach "
+                            "ML via %s.ml_gate_model.\n",
+                            nm.c_str(), nm.c_str());
+                return 2;
+            }
+            if (st != "momentum" && st != "twoleg" && st != "multileg" &&
+                st != "leadlag") {
+                std::printf("FATAL config: %s.engines='%s' is not a known "
+                            "strategy (use momentum|twoleg|multileg|leadlag).\n",
+                            nm.c_str(), st.c_str());
+                return 2;
+            }
             std::uint32_t trade_venue = cfg.slow_venue_id;
             if (j < venues.size()) {
                 char* end = nullptr;
