@@ -3391,7 +3391,12 @@ int main(int argc, char** argv) {
             e->close_gap_start_delay_ms = static_cast<std::int64_t>(
                 std::llround(sym_cgap_delay_d));
             // OneLeg gap-based stop: cut when the fast-vs-slow gap widens by
-            // this many points against the position (per symbol; 0 = off).
+            // this many points against the position (per symbol).
+            //   > 0 : explicit gap stop
+            //   = 0 : AUTO — when exit_mode=momentum this defaults to
+            //         min_gap_points (prevents unbounded floating); other
+            //         modes leave it off.
+            //   < 0 : explicitly DISABLED (opt-out), even for momentum.
             e->exit_gap_widen_points = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "exit_gap_widen_points", 0.0)));
             e->momentum_entry_points =
@@ -3552,6 +3557,27 @@ int main(int argc, char** argv) {
                 }
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode",
                                           "combined_gap");
+                // Opsi A: momentum gap-stop auto-on. If the operator left
+                // exit_gap_widen_points unset (0) in momentum exit mode, use
+                // min_gap_points as a sensible default gap stop so a widening
+                // gap cannot float unbounded. A negative value is an explicit
+                // opt-out (gap-stop disabled). Non-momentum modes keep 0 = off.
+                if (e->exit_gap_widen_points == 0 &&
+                    e->exit_mode == "momentum" && stype == "momentum") {
+                    e->exit_gap_widen_points = gap_i > 0 ? gap_i : 0;
+                    if (e->exit_gap_widen_points > 0)
+                        std::printf(
+                            "strategy [%s] momentum gap-stop AUTO = %lld pt "
+                            "(set %sexit_gap_widen_points=-1 to disable)\n",
+                            e->name.c_str(),
+                            static_cast<long long>(e->exit_gap_widen_points),
+                            pf.c_str());
+                } else if (e->exit_gap_widen_points < 0) {
+                    e->exit_gap_widen_points = 0; // explicit opt-out
+                    std::printf(
+                        "strategy [%s] momentum gap-stop DISABLED by opt-out\n",
+                        e->name.c_str());
+                }
                 e->combined_target = static_cast<std::int64_t>(std::llround(
                     lookup_num(cfg.raw, pf + "combined_target_points", 30.0)));
                 e->leg_tp = static_cast<std::int64_t>(std::llround(
@@ -3675,6 +3701,30 @@ int main(int argc, char** argv) {
                     cfg.raw, pf + "signal_mode", cfg.signal_mode)));
                 const double commission_pts = lookup_num(
                     cfg.raw, pf + "commission_points", cfg.commission_points);
+                // exit_mode for engine-loop OneLeg was never read from config,
+                // so it stayed "tpsl". Honour <SYM>.exit_mode here so
+                // momentum/at_mean/gap exits actually apply.
+                e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode", "tpsl");
+                // Opsi A: momentum gap-stop auto-on. If exit_gap_widen_points
+                // is unset (0) and the exit is momentum, default it to the gap
+                // threshold so a widening gap cannot float unbounded. A
+                // negative value is an explicit opt-out.
+                if (e->exit_gap_widen_points == 0 &&
+                    e->exit_mode == "momentum") {
+                    e->exit_gap_widen_points = gap_i > 0 ? gap_i : 0;
+                    if (e->exit_gap_widen_points > 0)
+                        std::printf(
+                            "strategy [%s] momentum gap-stop AUTO = %lld pt "
+                            "(set %sexit_gap_widen_points=-1 to disable)\n",
+                            e->name.c_str(),
+                            static_cast<long long>(e->exit_gap_widen_points),
+                            pf.c_str());
+                } else if (e->exit_gap_widen_points < 0) {
+                    e->exit_gap_widen_points = 0;
+                    std::printf(
+                        "strategy [%s] momentum gap-stop DISABLED by opt-out\n",
+                        e->name.c_str());
+                }
                 e->strat = std::make_unique<MomentumArbitrageStrategy>(
                     cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), sym_point_px,
                     gap_i, spread_i, lot_i, sig_mode, commission_pts);
