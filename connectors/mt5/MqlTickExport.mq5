@@ -73,11 +73,22 @@ int OnInit()
    string path = InpOutPath;
    if(path == "")
      {
-      // Default filename includes the broker server so two brokers with the
-      // same symbol name in one folder never overwrite each other.
+      // Default filename = <SYMBOL>_<SERVER>_<YYYYMMDD-HHMMSS>.csv so that
+      // different brokers (same symbol name) AND repeated exports of the same
+      // symbol never overwrite each other when collected into one folder.
       string server = AccountInfoString(ACCOUNT_SERVER);
       StringReplace(server, " ", "_");
-      path = InpSymbol + "_" + server + ".csv";
+      StringReplace(server, "\\", "_");
+      StringReplace(server, "/", "_");
+      StringReplace(server, ":", "_");
+      MqlDateTime dt_now;
+      TimeToStruct(TimeLocal(), dt_now);
+      string stamp = StringFormat("%04d%02d%02d-%02d%02d%02d",
+                                  dt_now.year, dt_now.mon, dt_now.day,
+                                  dt_now.hour, dt_now.min, dt_now.sec);
+      string sym = InpSymbol;
+      StringReplace(sym, " ", "_");
+      path = sym + "_" + server + "_" + stamp + ".csv";
      }
 
    MqlTick ticks[];

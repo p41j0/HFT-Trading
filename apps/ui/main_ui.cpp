@@ -5980,12 +5980,9 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
         if (ImGui::BeginTabItem("Model status")) {
             section_label("PER-SYMBOL MODEL FILES");
             ImGui::TextDisabled(
-                "Read-only view of models/ for the configured symbols. A "
-                "missing file fails ml_alpha closed at startup (no "
-                "cross-symbol fallback).");
-            static const char* kSyms[] = {
-                "EURUSD", "XAUUSD", "AUDUSD", "GBPUSD", "USDJPY",
-                "USDCAD", "USDCHF", "NZDUSD", "BTCUSD", "ETHUSD"};
+                "Read-only view of models/ for the ACTIVE symbols in this "
+                "session (no hardcoded list). A missing file fails ml_alpha "
+                "closed at startup (no cross-symbol fallback).");
             if (ImGui::BeginTable("ml_models", 4,
                                   ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_RowBg |
@@ -5995,7 +5992,10 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                 ImGui::TableSetupColumn("Lower file");
                 ImGui::TableSetupColumn("Size");
                 ImGui::TableHeadersRow();
-                for (const char* sy : kSyms) {
+                for (int si = 0; si < hft::kUiSymSlots; ++si) {
+                    if (s.sym[si].active == 0 || s.sym[si].name[0] == '\0')
+                        continue;
+                    const std::string sy(s.sym[si].name);
                     std::string low = sy;
                     for (auto& c : low)
                         c = static_cast<char>(std::tolower(
@@ -6014,7 +6014,7 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                     else if (lo) sz = std::filesystem::file_size(lo_p, ec);
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
-                    ImGui::TextUnformatted(sy);
+                    ImGui::TextUnformatted(sy.c_str());
                     ImGui::TableSetColumnIndex(1);
                     ImGui::TextColored(
                         ImGui::ColorConvertU32ToFloat4(

@@ -4707,7 +4707,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         // The picker stays usable while the engine is live: it only edits the
         // UI prefs used by the NEXT START, never the running engine's wire.
         wire_symbol_picker(
-            "##wire_a", canonical.empty() ? "XAUUSD" : canonical.c_str(),
+            "##wire_a", canonical.c_str(),
             prefs.wire_a, canonical,
             hft::ui_symbols_find_venue(symbols, 2), symbols_fresh,
             &wire_a_out_of_list, observer);
@@ -4725,7 +4725,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             ImGui::EndDisabled();
             ImGui::TableNextColumn();
             wire_symbol_picker(
-                "##wire_b", canonical.empty() ? "XAUUSD" : canonical.c_str(),
+                "##wire_b", canonical.c_str(),
                 prefs.wire_b, canonical,
                 hft::ui_symbols_find_venue(symbols, 3), symbols_fresh,
                 &wire_b_out_of_list, observer);

@@ -4,11 +4,11 @@
 
 | Item | Nilai |
 |---|---|
-| Status terakhir | Selesai: batch 1–7 + M0–M5 + seed model; di-push |
-| Sesi selesai | S-A, S-B, S-C, S-D (1–7), M1, M2 (a,b), Fix #1/#2, M3, M4, M5, seed-models |
-| Artefak terakhir | commit a9c484b (docs) / a3382bb (seed model) — pushed ke origin/main |
-| Commit terakhir yang diperiksa | a9c484b |
-| Catatan | Semua rencana tertutup. Terakhir: M5 edb5c21 (Kalman scalar, Treelite ditunda), a3382bb seed model per-simbol + resolver portabel (Linux lowercase), a9c484b docs. Audit akhir: build_release di-relink (0 error, warning hanya kelas pre-existing), ctest 8/8, 14/14 config valid, semua key ML baru (`ml_model/ml_gap_*/kalman_*/ou_theta`) per-simbol & terdaftar di schema. **Backlog**: ml_alpha di Tab (jalur preset abaikan M1/M5) — bahas sesi siguiente. |
+| Status terakhir | P0-a/b/c selesai (gate NO-GO); audit hardcode + EA filename |
+| Sesi selesai | … P0-a, P0-b, P0-c (no-go), audit-adaptif |
+| Artefak terakhir | commit (audit adaptif + EA) — pushed origin/main |
+| Commit terakhir yang diperiksa | (lihat git log) |
+| Catatan | P0-c NO-GO (AUC 0.509, 4/26 hari); gate tetap OFF. Audit hardcode: UI Model-status kini baca `UiSnapshot.sym[]` (bukan `kSyms`), fallback `XAUUSD` di picker dihapus, `symbols.empty()→EURUSD` di main dihapus (memang sudah exit lebih awal), **validasi baru**: simbol kanonik >11 char / non-printable → exit 2 (`<SYM>.wire_symbol` untuk nama broker panjang). EA output = `<SYM>_<SERVER>_<stamp>.csv`. ctest 8/8, 14/14 config valid. |
 
 Aturan pembaruan: setiap sesi WAJIB mengubah baris tabel di atas sebelum
 ditutup (status, sesi selesai, artefak, commit, catatan). Jika sesi gagal di
@@ -20,16 +20,31 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
 
 ## Backlog (belum dikerjakan)
 
+- **P1/P2 ML gate — DITUNDA (menunggu model lulus gerbang).** P0-c (validasi
+  sampel besar) = **NO-GO** (mean AUC 0.509, lihat
+  `p0c-pair-validation-20261209.md`), jadi gate tetap OFF. Sisa pekerjaan yang
+  relevan hanya bila kelak ada pasangan/fitur yang lulus:
+  - **P1 staleness guard**: tolak verdict bila `VenueQuote.ts_ns` salah satu leg
+    lebih tua dari `<SYM>.ml_max_leg_age_ms` (config per simbol).
+  - **P1 konsistensi latensi**: definisikan satu definisi latensi (umur leg dari
+    `receive_ts_ns`) dipakai aligner+trainer+scorer; tambah test paritas.
+  - **P1 kalibrasi threshold**: sweep threshold di `eval_pair.py`, pilih
+    expectancy net-of-cost, tulis ke model (bukan 1.0 sembarang).
+  - **P2 reload + shadow mode**: reload model saat file berubah; hitung verdict
+    & catat TANPA memblokir sebelum veto nyata.
+  - **P2 dataset builder**: satu perintah export+align+train.
+  - **P3 docs**: dokumentasikan `ml_gate_model` & gerbang lulus.
 - **Data training per simbol.** `tools/train_linear_alpha.py` (Ridge
   + standardisasi, offline) siap; tab UI **ML Lab** punya Train (dengan
   **Validate dataset**), Model-status, Evaluate. **Eksportir tick MT5**
   `connectors/mt5/MqlTickExport.mq5` (CopyTicksRange → CSV `receive_ns,symbol,
-  bid,ask`) sudah dibuat & terkompilasi 0 error; jalankan di terminal MT5 untuk
-  menghasilkan `ticks/<SYM>.csv`, lalu **Validate dataset** di ML Lab sebelum
-  Train. Cache `.tkc/ticks.dat` MT5 **tidak** di-parse langsung (proprietary).
-  cTrader: ekspor lewat Data Export. Catatan: CopyTicksRange hanya mengembalikan
-  tick NYATA yang tersimpan broker — file kecil = history tick real minim, bukan
-  dipalsukan.
+  bid,ask`) sudah dibuat & terkompilasi 0 error; nama output kini
+  `<SYM>_<SERVER>_<YYYYMMDD-HHMMSS>.csv` (tak menimpa antar-broker/ekspor ulang);
+  jalankan di terminal MT5 untuk menghasilkan CSV, lalu **Validate dataset** di
+  ML Lab sebelum Train. Cache `.tkc/ticks.dat` MT5 **tidak** di-parse langsung
+  (proprietary). cTrader: ekspor lewat Data Export. Catatan: CopyTicksRange hanya
+  mengembalikan tick NYATA yang tersimpan broker — file kecil = history tick real
+  minim, bukan dipalsukan.
 - **ml_alpha di Tab/instance (dibahas sesi berikutnya).** Jalur tab
   (`build_preset_engine`, `preset.strategy=="ml_alpha"`) saat ini membangun
   `MlAlphaStrategy` **hanya** dengan `(venue, symbol, point, model, lot, window)`

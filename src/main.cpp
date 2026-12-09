@@ -1624,6 +1624,19 @@ int main(int argc, char** argv) {
         std::printf("error: config 'symbols' list is empty\n");
         return 1;
     }
+    // Every canonical symbol is stored in TickData/OrderRequest char[12]
+    // buffers, so it must fit 1..11 printable chars. Reject too-long or
+    // non-printable names up front instead of silently truncating (which would
+    // mis-route orders once many broker symbols are in play).
+    for (const auto& nm : symbol_names) {
+        if (!hft::valid_wire_symbol(nm)) {
+            std::printf("FATAL config: symbol '%s' is invalid: canonical "
+                        "symbols must be 1..11 chars of [A-Za-z0-9._#-] "
+                        "(map long broker names via <SYM>.wire_symbol)\n",
+                        nm.c_str());
+            return 2;
+        }
+    }
     // Index-mapping contract: cfix_symbol[i] is the SecurityID for symbols[i].
     // A count mismatch silently mis-maps ids (or falls back to the last id),
     // so reject it whenever the cFIX quote session is in use. Discovery walks
@@ -4249,7 +4262,7 @@ int main(int argc, char** argv) {
         fc.log_prefix        = fix_log_prefix("orderfix", cfg.orderfix_host);
         fc.sender_comp_id    = cfg.orderfix_sender_comp_id;
         fc.username          = cfg.orderfix_username;
-        fc.symbol            = symbol_names.empty() ? "EURUSD" : symbol_names[0];
+        fc.symbol            = symbol_names[0];
         if (const char* pw = std::getenv("FIXORDER_PASSWORD")) fc.password = pw;
         fix_venue = std::make_unique<FixOrderSession>(fc);
         venue     = fix_venue.get();
@@ -4260,9 +4273,7 @@ int main(int argc, char** argv) {
         // Venue 2 = broker A (:ea_port), venue 3 = broker B (:ea_port_b,
         // created in twoleg mode). Per-venue id spaces avoid collisions.
         ea_venue = std::make_unique<EaOrderVenue>(cfg.ea_port,
-                                                  symbol_names.empty()
-                                                      ? "EURUSD"
-                                                      : symbol_names[0],
+                                                  symbol_names[0],
                                                   1000000,
                                                   std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
         venue    = ea_venue.get();
@@ -4303,9 +4314,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned>(cfg.ea_port), cfg.slow_venue_id);
         if (cfg.mode == "twoleg") {
             ea_venue_b = std::make_unique<EaOrderVenue>(cfg.ea_port_b,
-                                                        symbol_names.empty()
-                                                            ? "EURUSD"
-                                                            : symbol_names[0],
+                                                        symbol_names[0],
                                                         2000000,
                                                         std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : "");
             multi.set_route(cfg.legb_venue_id, ea_venue_b.get());
@@ -4350,7 +4359,7 @@ int main(int argc, char** argv) {
             const auto vid = static_cast<std::uint32_t>(4 + i);
             extra_eas.push_back(std::make_unique<EaOrderVenue>(
                 static_cast<std::uint16_t>(port),
-                symbol_names.empty() ? "EURUSD" : symbol_names[0],
+                symbol_names[0],
                 3000000 + static_cast<std::uint64_t>(i) * 1000000,
                 std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             multi.set_route(vid, extra_eas.back().get());
@@ -4391,7 +4400,7 @@ int main(int argc, char** argv) {
             if (port <= 0) continue;
             fanout_venues.push_back(std::make_unique<EaOrderVenue>(
                 static_cast<std::uint16_t>(port),
-                symbol_names.empty() ? "EURUSD" : symbol_names[0],
+                symbol_names[0],
                 4000000 + static_cast<std::uint64_t>(i) * 1000000,
                 std::getenv("EA_AUTH_TOKEN") ? std::getenv("EA_AUTH_TOKEN") : ""));
             fanout_venues.back()->set_report_rate_limit(cfg.report_rate_limit_per_sec);
