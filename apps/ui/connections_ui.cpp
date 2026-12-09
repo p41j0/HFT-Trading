@@ -5241,6 +5241,36 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     "Skip entries when the leg spread exceeds this.");
                 num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).");
 
+                // Exit mode is chosen FIRST because it decides which exit
+                // fields are relevant below (e.g. TP/SL only for tpsl).
+                row_label("Exit mode",
+                          show_twoleg
+                              ? "tpsl | at_mean | combined_gap | momentum"
+                              : "tpsl | at_mean | momentum");
+                {
+                    const char* all_modes[] = {"combined_gap", "at_mean",
+                                               "tpsl", "momentum"};
+                    const char* oneleg_modes[] = {"at_mean", "tpsl",
+                                                  "momentum"};
+                    const char* const* list = show_twoleg ? all_modes
+                                                          : oneleg_modes;
+                    const int count = show_twoleg ? 4 : 3;
+                    int idx = 0;
+                    for (int i = 0; i < count; ++i)
+                        if (cur.exit_mode == list[i]) idx = i;
+                    if (ImGui::BeginCombo("##bl_exit", list[idx])) {
+                        for (int i = 0; i < count; ++i) {
+                            const bool active = idx == i;
+                            if (ImGui::Selectable(list[i], active)) {
+                                cur.exit_mode = list[i];
+                                prefs.dirty = true;
+                            }
+                            if (active) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+
                 if (show_twoleg) {
                     num("Combined target (pt)", &cur.combined_target_points,
                         "%.2f", "TwoLeg pair exit target (combined gap).");
@@ -5260,10 +5290,15 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 }
 
                 if (show_oneleg) {
-                    num("TP (pt)", &cur.tp_points, "%.2f",
-                        "OneLeg take-profit in points (tpsl exit).");
-                    num("SL (pt)", &cur.sl_points, "%.2f",
-                        "OneLeg stop-loss in points (tpsl exit).");
+                    // TP/SL are only used by the "tpsl" exit mode. Under
+                    // momentum/at_mean/combined_gap they are ignored, so only
+                    // show them when the operator picked tpsl.
+                    if (cur.exit_mode == "tpsl") {
+                        num("TP (pt)", &cur.tp_points, "%.2f",
+                            "OneLeg take-profit in points (tpsl exit only).");
+                        num("SL (pt)", &cur.sl_points, "%.2f",
+                            "OneLeg stop-loss in points (tpsl exit only).");
+                    }
                     num("Commission (pt)", &cur.commission_points, "%.2f",
                         "Round-trip commission added to the entry threshold.");
                     // Signal price (mid vs tradable) is a OneLeg concept.
@@ -5389,37 +5424,6 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 num("Exit slow spike x", &cur.exit_max_slow_spread_ratio,
                     "%.2f", "Hold exit while slow spread >= N x its average.");
                 } // bl_advanced
-
-                // Exit mode: list only the modes valid for this strategy so an
-                // operator cannot pick a TwoLeg-only mode on a OneLeg book.
-                row_label("Exit mode",
-                          show_twoleg
-                              ? "tpsl | at_mean | combined_gap | momentum"
-                              : "tpsl | at_mean | momentum");
-                {
-                    // Build the applicable list.
-                    const char* all_modes[] = {"combined_gap", "at_mean",
-                                               "tpsl", "momentum"};
-                    const char* oneleg_modes[] = {"at_mean", "tpsl",
-                                                  "momentum"};
-                    const char* const* list = show_twoleg ? all_modes
-                                                          : oneleg_modes;
-                    const int count = show_twoleg ? 4 : 3;
-                    int idx = 0;
-                    for (int i = 0; i < count; ++i)
-                        if (cur.exit_mode == list[i]) idx = i;
-                    if (ImGui::BeginCombo("##bl_exit", list[idx])) {
-                        for (int i = 0; i < count; ++i) {
-                            const bool active = idx == i;
-                            if (ImGui::Selectable(list[i], active)) {
-                                cur.exit_mode = list[i];
-                                prefs.dirty = true;
-                            }
-                            if (active) ImGui::SetItemDefaultFocus();
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
                 ImGui::EndTable();
             }
             ImGui::EndDisabled();
