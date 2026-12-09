@@ -168,6 +168,10 @@ public:
                           Lots total, int slices, int interval_ms, Nanos ts);
     bool append_algo_done(const std::string& engine, const char* reason,
                           Nanos ts);
+    // C: cross-venue ML gate decision (append-only "G|" record). Parsers ignore
+    // unknown types, so this never affects recovery. kind/gap are logs only.
+    bool append_ml_gate(const std::string& engine, bool allow, int kind,
+                        double gap_points, Nanos ts);
     std::vector<std::string> open_algo_plans() const;
     // R-05: ids with S| but no terminal R|/X| record (may still rest at venue).
     std::vector<std::uint64_t> pending_order_ids() const;

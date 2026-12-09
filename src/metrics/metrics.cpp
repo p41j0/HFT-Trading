@@ -155,6 +155,10 @@ void handle_scrape(int client, const MetricsSnap& snap,
           static_cast<double>(snap.ml_auto_promotions_total.load(std::memory_order_relaxed)));
     gauge("hft_ml_checkpoint_saves_total", "total model checkpoint saves",
           static_cast<double>(snap.ml_checkpoint_saves_total.load(std::memory_order_relaxed)));
+    gauge("hft_ml_gate_allows_total", "cross-venue ML gate allow decisions",
+          static_cast<double>(snap.ml_gate_allows_total.load(std::memory_order_relaxed)));
+    gauge("hft_ml_gate_vetoes_total", "cross-venue ML gate veto decisions",
+          static_cast<double>(snap.ml_gate_vetoes_total.load(std::memory_order_relaxed)));
 
     const double lat_avg =
         snap.latency_n.load(std::memory_order_relaxed)

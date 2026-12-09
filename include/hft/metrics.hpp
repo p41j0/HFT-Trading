@@ -43,6 +43,9 @@ struct MetricsSnap {
     std::atomic<std::uint64_t> ml_online_updates_total{0};      // total online weight updates
     std::atomic<std::uint64_t> ml_auto_promotions_total{0};     // total A/B promotions
     std::atomic<std::uint64_t> ml_checkpoint_saves_total{0};    // total model checkpoints
+    // C: cross-venue ML gate decisions (observability, not trading).
+    std::atomic<std::uint64_t> ml_gate_allows_total{0};
+    std::atomic<std::uint64_t> ml_gate_vetoes_total{0};
 
     // Execution quality / risk analytics (roadmap #14)
     std::atomic<std::int64_t>  slip_sum_points{0};   // adverse slippage sum (points)
@@ -97,6 +100,8 @@ struct MetricsSnap {
         }
         ml_online_updates_total.store(0, std::memory_order_relaxed);
         ml_auto_promotions_total.store(0, std::memory_order_relaxed);
+        ml_gate_allows_total.store(0, std::memory_order_relaxed);
+        ml_gate_vetoes_total.store(0, std::memory_order_relaxed);
         ml_checkpoint_saves_total.store(0, std::memory_order_relaxed);
         slip_sum_points.store(0, std::memory_order_relaxed);
         slip_n.store(0, std::memory_order_relaxed);

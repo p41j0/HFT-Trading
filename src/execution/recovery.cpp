@@ -65,6 +65,23 @@ bool OrderJournal::append_algo_done(const std::string& engine,
     return append_line(path_, line);
 }
 
+bool OrderJournal::append_ml_gate(const std::string& engine, bool allow,
+                                  int kind, double gap_points, Nanos ts) {
+    // "G|<engine>|<A|V>|<kind>|<gap_pts>|<ts>" — audit of the cross-venue ML
+    // gate. Not read by any recovery path (unknown type is skipped).
+    std::string line = "G|";
+    line += engine;
+    line += allow ? "|A|" : "|V|";
+    line += std::to_string(kind);
+    line += '|';
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", gap_points);
+    line += buf;
+    line += '|';
+    line += std::to_string(ts);
+    return append_line(path_, line);
+}
+
 std::vector<std::string> OrderJournal::open_algo_plans() const {
     std::vector<std::string> out;
     if (path_.empty()) return out;

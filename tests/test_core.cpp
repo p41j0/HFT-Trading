@@ -5165,6 +5165,26 @@ int main() {
                             1000000000LL, true, wrong));
     }
 
+    // 48c. ML gate observability: append_ml_gate writes a G| audit line that is
+    //      invisible to order recovery (pending ids, algo plans) — parsers skip
+    //      unknown types, so gate logging can never affect recovery.
+    {
+        using namespace hft;
+        const std::string path = "test_ml_gate_journal.log";
+        std::remove(path.c_str());
+        {
+            OrderJournal oj(path);
+            CHECK(oj.append_send(7, "EURUSD", Side::Buy, 1, 100, 2, 111));
+            CHECK(oj.append_ml_gate("EURUSD/A", false, 0, 12.5, 222));
+            CHECK(oj.append_ml_gate("EURUSD/A", true, 0, 3.0, 333));
+            // pending_order_ids must still see only the real S| (id 7).
+            const auto pend = oj.pending_order_ids();
+            CHECK(pend.size() == 1 && pend[0] == 7);
+            CHECK(oj.open_algo_plans().empty());
+        }
+        std::remove(path.c_str());
+    }
+
     // cFIX symbols override parser (UI editor -> engine --cfix-symbols).
     {
         std::vector<hft::CfixSymbolRow> rows;

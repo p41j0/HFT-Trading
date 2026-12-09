@@ -9068,6 +9068,24 @@ int main(int argc, char** argv) {
                             b_changed, eng->ml_gate_model);
                         tl->set_ml_gate(true);
                         tl->set_ml_verdict(allow);
+                        // Observability: count decisions and, when a real
+                        // candidate is vetoed, journal it (throttled so a busy
+                        // book cannot flood the file).
+                        if (allow) {
+                            metrics_snap.ml_gate_allows_total.fetch_add(
+                                1, std::memory_order_relaxed);
+                        } else {
+                            metrics_snap.ml_gate_vetoes_total.fetch_add(
+                                1, std::memory_order_relaxed);
+                            static Nanos last_veto_log = 0;
+                            const Nanos vnow = tick.receive_ts_ns;
+                            if (vnow - last_veto_log >= 1000000000LL) {
+                                last_veto_log = vnow;
+                                ojournal.append_ml_gate(
+                                    eng->name, false, 0,
+                                    tl->last_gap_points(), vnow);
+                            }
+                        }
                     }
                 }
             }
