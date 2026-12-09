@@ -29,7 +29,7 @@ struct SymbolBaseline {
     // P2: remaining engine-accepted per-symbol overrides. These are already in
     // the engine allow-list; the UI now surfaces and writes them too.
     double      commission_points = 0.0;
-    int         signal_mode = 1;              // 0 = price-only, 1 = ref price
+    int         signal_mode = 0;              // 0 = mid/mid (default), 1 = tradable bid/ask
     double      min_hold_sec = 0.0;
     double      random_close_from_sec = 0.0;
     double      random_close_to_sec = 0.0;
@@ -47,6 +47,12 @@ struct SymbolBaseline {
     double      close_gap_points = 0.0;
     double      close_gap_start_delay_ms = 0.0;
     std::string tp_sl_anchor = "entry";        // entry|signal
+    // Adaptive spread-spike guard (scale-free ratio vs rolling average spread).
+    // 0 = off. Entry 3x / exit 5x by default (engine defaults).
+    double      max_fast_spread_ratio = 3.0;
+    double      max_slow_spread_ratio = 3.0;
+    double      exit_max_fast_spread_ratio = 5.0;
+    double      exit_max_slow_spread_ratio = 5.0;
     // Read-only: the configured engine type(s) for this symbol (the
     // "<SYM>.engines" value, e.g. "momentum" / "ml_alpha"). Strategy TYPE is
     // config-only (never written to the override file), so the UI only shows it.

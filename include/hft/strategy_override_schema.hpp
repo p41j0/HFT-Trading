@@ -69,6 +69,15 @@ inline constexpr OverrideField kOverrideFields[] = {
     {"close_gap_start_delay_ms", OverrideKind::Number, 0.0, 600000.0, false,
      nullptr, 0},
     {"tp_sl_anchor", OverrideKind::Enum, 0.0, 0.0, false, kTpSlAnchorValues, 2},
+    // Adaptive spread-spike guard (ratio to rolling average spread; 0 = off).
+    {"max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+     nullptr, 0},
+    {"max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+     nullptr, 0},
+    {"exit_max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+     nullptr, 0},
+    {"exit_max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+     nullptr, 0},
 };
 
 inline constexpr std::size_t kOverrideFieldCount =

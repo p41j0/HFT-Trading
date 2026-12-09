@@ -282,6 +282,12 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "close_gap_points") return &s.close_gap_points;
         if (n == "close_gap_start_delay_ms")
             return &s.close_gap_start_delay_ms;
+        if (n == "max_fast_spread_ratio") return &s.max_fast_spread_ratio;
+        if (n == "max_slow_spread_ratio") return &s.max_slow_spread_ratio;
+        if (n == "exit_max_fast_spread_ratio")
+            return &s.exit_max_fast_spread_ratio;
+        if (n == "exit_max_slow_spread_ratio")
+            return &s.exit_max_slow_spread_ratio;
         return nullptr;
     };
     const auto integer = [&](const char* name) -> const int* {
@@ -501,6 +507,14 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
                        cfg.close_gap_start_delay_ms);
         sb.tp_sl_anchor = lookup_str(cfg.raw, prefix + "tp_sl_anchor",
                                      cfg.tp_sl_anchor);
+        sb.max_fast_spread_ratio = lookup_num(
+            cfg.raw, prefix + "gap_max_fast_spread_ratio", 3.0);
+        sb.max_slow_spread_ratio = lookup_num(
+            cfg.raw, prefix + "gap_max_slow_spread_ratio", 3.0);
+        sb.exit_max_fast_spread_ratio = lookup_num(
+            cfg.raw, prefix + "gap_exit_max_fast_spread_ratio", 5.0);
+        sb.exit_max_slow_spread_ratio = lookup_num(
+            cfg.raw, prefix + "gap_exit_max_slow_spread_ratio", 5.0);
     }
     b.loaded_values = b.symbols;
     b.loaded = true;
@@ -601,6 +615,14 @@ bool write_strategy_override(const std::string& cfg_path,
              << format_number(sb.close_gap_points) << "\n"
              << sym << ".close_gap_start_delay_ms="
              << format_number(sb.close_gap_start_delay_ms) << "\n"
+             << sym << ".gap_max_fast_spread_ratio="
+             << format_number(sb.max_fast_spread_ratio) << "\n"
+             << sym << ".gap_max_slow_spread_ratio="
+             << format_number(sb.max_slow_spread_ratio) << "\n"
+             << sym << ".gap_exit_max_fast_spread_ratio="
+             << format_number(sb.exit_max_fast_spread_ratio) << "\n"
+             << sym << ".gap_exit_max_slow_spread_ratio="
+             << format_number(sb.exit_max_slow_spread_ratio) << "\n"
              << sym << ".tp_sl_anchor=" << sb.tp_sl_anchor << "\n";
         ++written;
     }
@@ -5234,18 +5256,25 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                                    0.0, 0.0, "%.2f");
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Signal mode");
+                ImGui::TextDisabled("Signal price");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(
+                        "mid/mid: signal from (bid+ask)/2 - stable when spread "
+                        "spikes; execution still uses the slow venue's real "
+                        "bid/ask. tradable: signal from fast bid / slow ask "
+                        "(executable). TwoLeg always uses executable bid/ask.");
                 ImGui::TableSetColumnIndex(3);
                 ImGui::SetNextItemWidth(-1.0f);
                 if (ImGui::BeginCombo("##bl_sig_mode",
-                                      cur.signal_mode == 0 ? "0 mid/mid"
-                                                           : "1 tradable")) {
-                    if (ImGui::Selectable("0 mid/mid",
+                                      cur.signal_mode == 0
+                                          ? "0 mid/mid (recommended)"
+                                          : "1 tradable bid/ask")) {
+                    if (ImGui::Selectable("0 mid/mid (recommended)",
                                           cur.signal_mode == 0)) {
                         cur.signal_mode = 0;
                         prefs.dirty = true;
                     }
-                    if (ImGui::Selectable("1 tradable",
+                    if (ImGui::Selectable("1 tradable bid/ask",
                                           cur.signal_mode == 1)) {
                         cur.signal_mode = 1;
                         prefs.dirty = true;
@@ -5395,6 +5424,52 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     }
                     ImGui::EndCombo();
                 }
+
+                // Adaptive spread-spike guard (ratio vs rolling avg spread;
+                // 0 = off). Scale-free, so one value fits any symbol/point size.
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Fast spread spike x");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Block entry when fast spread >= N x its "
+                                      "rolling average (0 = off). Adaptive to "
+                                      "any symbol/point size.");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputDouble("##bl_fsratio",
+                                       &cur.max_fast_spread_ratio,
+                                       0.0, 0.0, "%.2f"))
+                    prefs.dirty = true;
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Slow spread spike x");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputDouble("##bl_ssratio",
+                                       &cur.max_slow_spread_ratio,
+                                       0.0, 0.0, "%.2f"))
+                    prefs.dirty = true;
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Exit fast spike x");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputDouble("##bl_xfsratio",
+                                       &cur.exit_max_fast_spread_ratio,
+                                       0.0, 0.0, "%.2f"))
+                    prefs.dirty = true;
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Exit slow spike x");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputDouble("##bl_xssratio",
+                                       &cur.exit_max_slow_spread_ratio,
+                                       0.0, 0.0, "%.2f"))
+                    prefs.dirty = true;
 
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
