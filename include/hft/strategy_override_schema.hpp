@@ -70,14 +70,16 @@ inline constexpr OverrideField kOverrideFields[] = {
      nullptr, 0},
     {"tp_sl_anchor", OverrideKind::Enum, 0.0, 0.0, false, kTpSlAnchorValues, 2},
     // Adaptive spread-spike guard (ratio to rolling average spread; 0 = off).
-    {"max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+    // NOTE: the override suffix includes the "gap_" prefix because the engine
+    // reads <SYM>.gap_max_fast_spread_ratio etc. via load_gap_engine_config.
+    {"gap_max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
      nullptr, 0},
-    {"max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
+    {"gap_max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
      nullptr, 0},
-    {"exit_max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
-     nullptr, 0},
-    {"exit_max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0, false,
-     nullptr, 0},
+    {"gap_exit_max_fast_spread_ratio", OverrideKind::Number, 0.0, 1000.0,
+     false, nullptr, 0},
+    {"gap_exit_max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0,
+     false, nullptr, 0},
 };
 
 inline constexpr std::size_t kOverrideFieldCount =

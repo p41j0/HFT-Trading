@@ -282,11 +282,11 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "close_gap_points") return &s.close_gap_points;
         if (n == "close_gap_start_delay_ms")
             return &s.close_gap_start_delay_ms;
-        if (n == "max_fast_spread_ratio") return &s.max_fast_spread_ratio;
-        if (n == "max_slow_spread_ratio") return &s.max_slow_spread_ratio;
-        if (n == "exit_max_fast_spread_ratio")
+        if (n == "gap_max_fast_spread_ratio") return &s.max_fast_spread_ratio;
+        if (n == "gap_max_slow_spread_ratio") return &s.max_slow_spread_ratio;
+        if (n == "gap_exit_max_fast_spread_ratio")
             return &s.exit_max_fast_spread_ratio;
-        if (n == "exit_max_slow_spread_ratio")
+        if (n == "gap_exit_max_slow_spread_ratio")
             return &s.exit_max_slow_spread_ratio;
         return nullptr;
     };
