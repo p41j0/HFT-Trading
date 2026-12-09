@@ -18,11 +18,19 @@ lulus, apa yang belum, dan utang yang diterima secara eksplisit.
 | G3 | CI 7 job hijau (msvc, gcc, asan, coverage, chaos, fuzz, onnx) | ✓ (repo) |
 | G4 | Money-path audit MP-01..MP-04 ditutup | ✓ |
 | G5 | **Uji end-to-end DEMO** (engine+UI+EA, order→fill nyata di demo) | ✗ **BELUM** |
-| G6 | **Uji restart/crash** saat order tertunda (idempotensi recovery) | ✗ **BELUM** |
-| G7 | Coverage money-path terukur (target ≥ 70%) | ✗ belum diukur |
+| G6 | **Uji restart/crash** saat order tertunda (idempotensi recovery) | ✗ **BELUM** — primitif journal/reaper/plan sudah di-unit-test; uji proses restart nyata belum |
+| G7 | Coverage money-path terukur (target ≥ 70%) | ✗ terukur **68.05%** total (`recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8%) |
 | G8 | Uji akun DEMO ≥ N hari sebelum live | ✗ BELUM |
 
 **Keputusan: gate G5–G8 wajib dilakukan operator sebelum uang nyata.**
+
+Catatan G7 (2026-12-10): diukur lokal lewat WSL Ubuntu 22.04 + gcov —
+`cmake -B build_cov -DCMAKE_BUILD_TYPE=Debug -DHFT_COVERAGE=ON`, `ctest`,
+`python3 tools/measure_coverage.py build_cov`. MSVC tidak menyediakan gcov, jadi
+sebelumnya angka hanya keluar di CI. Suite acceptance (`stop`/`pair_start`)
+di-skip di Linux (`if(WIN32)`), sehingga angka ini setara job coverage CI
+(floor 60). Gap terbesar ada di jalur wire/order: `ea_executor.cpp` dan
+`fix_order_session.cpp`.
 
 ## 3. Perbaikan yang sudah diterapkan (audit)
 | ID | Isi | Commit |

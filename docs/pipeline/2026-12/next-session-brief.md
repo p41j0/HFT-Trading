@@ -4,11 +4,11 @@
 
 | Item | Nilai |
 |---|---|
-| Status terakhir | P0-a/b/c selesai (gate NO-GO); audit hardcode + EA filename |
-| Sesi selesai | … P0-a, P0-b, P0-c (no-go), audit-adaptif |
-| Artefak terakhir | commit (audit adaptif + EA) — pushed origin/main |
-| Commit terakhir yang diperiksa | (lihat git log) |
-| Catatan | P0-c NO-GO (AUC 0.509, 4/26 hari); gate tetap OFF. Audit hardcode: UI Model-status kini baca `UiSnapshot.sym[]` (bukan `kSyms`), fallback `XAUUSD` di picker dihapus, `symbols.empty()→EURUSD` di main dihapus (memang sudah exit lebih awal), **validasi baru**: simbol kanonik >11 char / non-printable → exit 2 (`<SYM>.wire_symbol` untuk nama broker panjang). EA output = `<SYM>_<SERVER>_<stamp>.csv`. ctest 8/8, 14/14 config valid. |
+| Status terakhir | Crash-recovery money-path: unit test primitif + dedupe AUDIT; coverage terukur lokal (WSL/gcov) |
+| Sesi selesai | P0-a/b/c (no-go), audit, chunk 3–7, dist, recovery-test+coverage |
+| Artefak terakhir | commit `a320d1c` (fix recovery plan + test money-path; 8/8 ctest) + docs status ini |
+| Commit terakhir yang diperiksa | `a320d1c` |
+| Catatan | Build/ctest 8/8 hijau. Coverage diukur lokal via WSL Ubuntu 22.04 + gcov: **68.05%** total, `recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8% (lihat `PRODUCTION_READINESS.md` G7). `build_recovery_plan` kini dedupe ticket AUDIT (last wins) + abaikan ticket 0. **Gerbang go-live G5–G8 BELUM**: uji DEMO end-to-end, uji restart/crash proses nyata, coverage money-path ≥70%, demo N hari. ML gate NO-GO (gate OFF), ONNX OFF (model linear JSON). |
 
 Aturan pembaruan: setiap sesi WAJIB mengubah baris tabel di atas sebelum
 ditutup (status, sesi selesai, artefak, commit, catatan). Jika sesi gagal di
