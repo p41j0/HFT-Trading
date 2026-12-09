@@ -1121,6 +1121,8 @@ struct UiOptions {
     bool compact_density = false;
     bool hotkeys_enabled = true;
     bool sound_alerts = false;
+    // Fase 4: show the "WHY BLOCKED" one-liner under the engine strip.
+    bool debug_gate_summary = true;
     bool detach_chart = false;
     bool detach_orders = false;
     bool onboarding_seen = false;
@@ -1487,6 +1489,8 @@ void load_ui_options() {
             g_opts.hotkeys_enabled = std::atoi(val.c_str()) != 0;
         else if (key == "sound_alerts")
             g_opts.sound_alerts = std::atoi(val.c_str()) != 0;
+        else if (key == "debug_gate_summary")
+            g_opts.debug_gate_summary = std::atoi(val.c_str()) != 0;
         else if (key == "detach_chart")
             g_opts.detach_chart = std::atoi(val.c_str()) != 0;
         else if (key == "detach_orders")
@@ -1568,6 +1572,7 @@ bool save_ui_options() {
     out << "compact_density=" << (g_opts.compact_density ? 1 : 0) << "\n";
     out << "hotkeys_enabled=" << (g_opts.hotkeys_enabled ? 1 : 0) << "\n";
     out << "sound_alerts=" << (g_opts.sound_alerts ? 1 : 0) << "\n";
+    out << "debug_gate_summary=" << (g_opts.debug_gate_summary ? 1 : 0) << "\n";
     out << "detach_chart=" << (g_opts.detach_chart ? 1 : 0) << "\n";
     out << "detach_orders=" << (g_opts.detach_orders ? 1 : 0) << "\n";
     out << "onboarding_seen=" << (g_opts.onboarding_seen ? 1 : 0) << "\n";
@@ -4712,6 +4717,14 @@ void draw_ws_options(const hft::UiMetaBlob& m, bool has_meta, const char* ns,
         g_ui_compact = g_opts.compact_density;
         apply_oled_theme();
     }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Why-blocked line",
+                        &g_opts.debug_gate_summary)) {
+        save_ui_options();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Show the first gating reason under the engine "
+                          "strip on every tab (read-only).");
     ImGui::Spacing();
     section_label("CLOCK");
     ImGui::TextDisabled(
@@ -7176,6 +7189,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             }
             ImGui::EndChild();
             ImGui::PopStyleColor();
+            // Why-blocked one-liner (Fase 4): the single most useful live
+            // answer, surfaced on every tab without switching to Debug. Derived
+            // from meta v1 (read-only); the full matrix stays in Workspace.
+            if (g_opts.debug_gate_summary && meta_fresh &&
+                sel_engine >= 0 &&
+                sel_engine < static_cast<int>(M.engine_count)) {
+                const auto& se = M.engines[sel_engine];
+                const char* why = nullptr;
+                if (!M.entries_enabled) why = "entries disabled (cooldown/recovery)";
+                else if (se.entries_paused || se.stopped) why = "engine paused/stopped";
+                else if (se.exec_blocked) why = "execution guard blocked";
+                else if (se.slip_blocked) why = "slippage guard blocked";
+                else if (feed_state_code(se.fast, ui_now, M.stale_ms) != 2)
+                    why = "fast feed stale";
+                else if (feed_state_code(se.slow, ui_now, M.stale_ms) != 2)
+                    why = "slow feed stale";
+                if (why != nullptr) {
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                        "WHY BLOCKED \xE2\x96\xB8 %s [%s]", why, se.name);
+                } else {
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(kColPositive),
+                        "ENTRIES OPEN [%s]", se.name);
+                }
+            }
         }
         const float status_h = 28.0f * g_font_scale;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
