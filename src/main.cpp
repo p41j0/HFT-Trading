@@ -4522,6 +4522,33 @@ int main(int argc, char** argv) {
                 cfg.order_venue.c_str());
             return 2;
         }
+        // MP-03: the EA bridge authenticates inbound ORDER/REPORT with an AUTH
+        // token from the EA_AUTH_TOKEN env var. An EMPTY token makes
+        // EaOrderVenue accept any loopback client. The bind is 127.0.0.1, so the
+        // exposure is host-local, but a live EA venue without a token is still
+        // a real risk (any local process could drive orders). Fail closed on
+        // live+ea+no-token unless the operator explicitly opts out.
+        const bool ea_venue_used = (cfg.order_venue == "ea");
+        const char* ea_tok = std::getenv("EA_AUTH_TOKEN");
+        const bool tok_missing = (ea_tok == nullptr || ea_tok[0] == '\0');
+        const char* opt_out = std::getenv("EA_ALLOW_NO_AUTH");
+        const bool no_auth_ok = (opt_out != nullptr && opt_out[0] == '1');
+        if (live_env && ea_venue_used && tok_missing && !no_auth_ok) {
+            std::printf(
+                "FATAL config: LIVE EA venue with no EA_AUTH_TOKEN. The EA "
+                "bridge would accept ANY local client's orders. Set the "
+                "EA_AUTH_TOKEN env var (matching the EA), or set "
+                "EA_ALLOW_NO_AUTH=1 to override for a trusted single-host "
+                "setup.\n");
+            return 2;
+        }
+        if (!tok_missing && ea_venue_used) {
+            std::printf("EA auth: token present (length %zu)\n",
+                        std::strlen(ea_tok));
+        } else if (ea_venue_used) {
+            std::printf("WARN  EA auth: no EA_AUTH_TOKEN (loopback-only bind; "
+                        "any local client may connect)\n");
+        }
     }
 
     // Wrap executors: orders dispatch by venue_id (TwoLeg broker A/B), report
