@@ -354,11 +354,15 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
             mo->set_fast_venues(preset.fast_venues);
         if (!preset.signal_venues.empty())
             mo->set_signal_venues(preset.signal_venues);
+        hft::GapEngineConfig gap_base{};
+        gap_base.min_gap_fast_points = 3.0; // momentum impulse filter
+        gap_base.gap_fast_ticks      = 3;
+        gap_base.min_fast_coef       = 0.4; // fast must lead
         hft::GapEngineConfig gap_global{};
         hft::GapEngineConfig gap{};
         std::string gap_error;
         if (!hft::load_gap_engine_config(cfg.raw, std::string(),
-                                         hft::GapEngineConfig{}, gap_global,
+                                         gap_base, gap_global,
                                          &gap_error))
             return fail("gap config: " + gap_error);
         if (!hft::load_gap_engine_config(cfg.raw, preset.symbol + ".",
@@ -1879,10 +1883,18 @@ int main(int argc, char** argv) {
     // <SYMBOL>.gap_* overrides). Fail closed on malformed values.
     std::map<std::string, GapEngineConfig> gap_configs;
     {
+        // Momentum-quality defaults for the REAL config path (not the struct
+        // default, so unit tests keep raw behaviour). MinGapFast + FastCoef are
+        // O(1) and only ever SUPPRESS low-quality signals; they never add
+        // hot-path cost. Operators can still override or set 0 to disable.
+        GapEngineConfig gap_base{};
+        gap_base.min_gap_fast_points = 3.0; // fast must move >= 3 pt (impulse)
+        gap_base.gap_fast_ticks      = 3;
+        gap_base.min_fast_coef       = 0.4; // fast must lead the gap move
         GapEngineConfig global_gap{};
         std::string gap_error;
         if (!load_gap_engine_config(cfg.raw, std::string(),
-                                    GapEngineConfig{}, global_gap,
+                                    gap_base, global_gap,
                                     &gap_error)) {
             std::printf("FATAL gap config: %s\n", gap_error.c_str());
             return 2;

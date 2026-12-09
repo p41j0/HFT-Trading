@@ -51,6 +51,10 @@ struct SymbolBaseline {
     double      momentum_entry_points = 0.0;
     double      momentum_exit_points = 0.0;
     int         momentum_window_ms = 1000;
+    // OneLeg gap-engine momentum filters (O(1), raise signal quality).
+    double      min_gap_fast_points = 0.0;  // fast must move >= N pt (0=off)
+    int         gap_fast_ticks = 3;         // lookback ticks for MinGapFast
+    double      min_fast_coef = 0.0;        // fast share of gap move (0=off)
     std::string tp_sl_anchor = "entry";        // entry|signal
     // Adaptive spread-spike guard (scale-free ratio vs rolling average spread).
     // 0 = off. Entry 3x / exit 5x by default (engine defaults).

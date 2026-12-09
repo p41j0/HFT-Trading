@@ -86,6 +86,10 @@ inline constexpr OverrideField kOverrideFields[] = {
      false, nullptr, 0},
     {"gap_exit_max_slow_spread_ratio", OverrideKind::Number, 0.0, 1000.0,
      false, nullptr, 0},
+    {"gap_min_gap_fast_points", OverrideKind::Number, 0.0, 1e6, false, nullptr,
+     0},
+    {"gap_fast_ticks", OverrideKind::Number, 1.0, 4000.0, true, nullptr, 0},
+    {"gap_min_fast_coef", OverrideKind::Number, 0.0, 1.0, false, nullptr, 0},
 };
 
 inline constexpr std::size_t kOverrideFieldCount =

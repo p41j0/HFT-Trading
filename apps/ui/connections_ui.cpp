@@ -291,12 +291,15 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
             return &s.exit_max_fast_spread_ratio;
         if (n == "gap_exit_max_slow_spread_ratio")
             return &s.exit_max_slow_spread_ratio;
+        if (n == "gap_min_gap_fast_points") return &s.min_gap_fast_points;
+        if (n == "gap_min_fast_coef") return &s.min_fast_coef;
         return nullptr;
     };
     const auto integer = [&](const char* name) -> const int* {
         const std::string n(name);
         if (n == "signal_mode") return &s.signal_mode;
         if (n == "momentum_window_ms") return &s.momentum_window_ms;
+        if (n == "gap_fast_ticks") return &s.gap_fast_ticks;
         if (n == "window") return &s.window;
         if (n == "pair_slots") return &s.pair_slots;
         return nullptr;
@@ -527,6 +530,12 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             cfg.raw, prefix + "gap_exit_max_fast_spread_ratio", 5.0);
         sb.exit_max_slow_spread_ratio = lookup_num(
             cfg.raw, prefix + "gap_exit_max_slow_spread_ratio", 5.0);
+        sb.min_gap_fast_points =
+            lookup_num(cfg.raw, prefix + "gap_min_gap_fast_points", 0.0);
+        sb.gap_fast_ticks = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "gap_fast_ticks", 3.0)));
+        sb.min_fast_coef =
+            lookup_num(cfg.raw, prefix + "gap_min_fast_coef", 0.0);
     }
     b.loaded_values = b.symbols;
     b.loaded = true;
@@ -642,6 +651,11 @@ bool write_strategy_override(const std::string& cfg_path,
              << format_number(sb.exit_max_fast_spread_ratio) << "\n"
              << sym << ".gap_exit_max_slow_spread_ratio="
              << format_number(sb.exit_max_slow_spread_ratio) << "\n"
+             << sym << ".gap_min_gap_fast_points="
+             << format_number(sb.min_gap_fast_points) << "\n"
+             << sym << ".gap_fast_ticks=" << sb.gap_fast_ticks << "\n"
+             << sym << ".gap_min_fast_coef="
+             << format_number(sb.min_fast_coef) << "\n"
              << sym << ".tp_sl_anchor=" << sb.tp_sl_anchor << "\n";
         ++written;
     }
@@ -5280,6 +5294,18 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     num("Gap widen SL (pt)", &cur.exit_gap_widen_points, "%.2f",
                         "Cut when the fast-slow gap widens this many points "
                         "against the position (gap-based stop; 0 = off).");
+                    // Momentum-quality filters (GapEngine, O(1) cost).
+                    num("Min fast move (pt)", &cur.min_gap_fast_points, "%.2f",
+                        "MinGapFast: require the FAST venue to have moved >= "
+                        "this many points in the trade direction over the last "
+                        "Fast ticks (impulse confirmation; 0 = off). Strengthens "
+                        "momentum signals, negligible CPU.");
+                    integer("Fast ticks", &cur.gap_fast_ticks,
+                            "GapFastTicks: lookback (ticks) for Min fast move.");
+                    num("Min fast coef", &cur.min_fast_coef, "%.2f",
+                        "FastCoef: require the fast feed to be responsible for "
+                        ">= this share (0..1) of the gap move, so slow isn't "
+                        "leading (0 = off). O(1).");
                 }
 
                 // --- shared governance ---
