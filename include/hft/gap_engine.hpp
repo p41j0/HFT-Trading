@@ -70,6 +70,17 @@ struct GapEngineConfig {
     double exit_max_avg_fast_spread_points = 0.0; // exit, 0 = off
     double exit_max_avg_slow_spread_points = 0.0; // exit, 0 = off
 
+    // --- Spread-spike guard (ADAPTIVE, scale-free) -------------------------
+    // Block when the live spread spikes to >= ratio * its rolling average
+    // (news/open). A ratio is dimensionless, so ONE default works across
+    // EURUSD (~1pt), XAUUSD (~20pt), BTCUSD, etc. — unlike the absolute
+    // max_*_points above, which would need a different number per symbol.
+    // 0 = off. Entry defaults block at 3x; exit at 5x (never trap a position).
+    double max_fast_spread_ratio      = 3.0; // entry, 0 = off
+    double max_slow_spread_ratio      = 3.0; // entry, 0 = off
+    double exit_max_fast_spread_ratio = 5.0; // exit, 0 = off
+    double exit_max_slow_spread_ratio = 5.0; // exit, 0 = off
+
     // --- FastCoef / MinGapFast ---------------------------------------------
     int    fast_coef_period    = 50;  // FastCoefPeriod, paired samples
     double min_fast_coef       = 0.0; // MinFastCoef, 0 = off
@@ -103,6 +114,8 @@ struct GapEngineConfig {
                max_slow_spread_points > 0.0 ||
                max_avg_fast_spread_points > 0.0 ||
                max_avg_slow_spread_points > 0.0 ||
+               max_fast_spread_ratio > 0.0 ||
+               max_slow_spread_ratio > 0.0 ||
                min_fast_coef > 0.0 ||
                min_gap_fast_points > 0.0 ||
                min_tps > 0.0 ||

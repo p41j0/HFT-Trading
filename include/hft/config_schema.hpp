@@ -125,6 +125,10 @@ inline constexpr std::string_view kPerSymbolSuffixes[] = {
 // ("provider.<id>.<field>", "schedule.profile.<name>", ...).
 inline constexpr std::string_view kStructuredPrefixes[] = {
     "provider.", "schedule_profile.", "news_blackout.", "holiday.",
+    // Gap engine keys are read by load_gap_engine_config() as the open-ended
+    // "gap_<name>" family (global and <SYM>.gap_<name>); the schema cannot
+    // enumerate them individually, so treat the whole family as structured.
+    "gap_",
 };
 
 // --- typed scalar specs (Poin 1, step 1c) -----------------------------------
@@ -226,6 +230,10 @@ inline CfgKeyKind classify_cfg_key(std::string_view key,
         const std::string_view suffix = key.substr(sym.size() + 1);
         for (const auto s : kPerSymbolSuffixes)
             if (suffix == s) return CfgKeyKind::PerSymbol;
+        // <SYM>.gap_<name>: the per-symbol gap-engine family is open-ended
+        // (read by load_gap_engine_config with the "<SYM>." prefix).
+        if (suffix.size() > 4 && suffix.substr(0, 4) == "gap_")
+            return CfgKeyKind::PerSymbol;
     }
     return CfgKeyKind::Unknown;
 }

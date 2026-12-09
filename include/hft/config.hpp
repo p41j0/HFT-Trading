@@ -174,8 +174,10 @@ struct AppConfig {
     // feeds (plan Risk 2: market data gaps).
     double stale_limit_sec = 5.0;
     // WP7 cost model (Phase 0): gap formula and round-trip commission.
-    // signal_mode 0 = mid/mid, 1 = tradable (fast bid - slow ask for Buy).
-    int    signal_mode       = 1;
+    // signal_mode 0 = mid/mid (default for OneLeg: robust to spread spikes,
+    // execution still uses the slow venue's real bid/ask), 1 = tradable
+    // (fast bid - slow ask). TwoLeg ignores this (always executable bid/ask).
+    int    signal_mode       = 0;
     double commission_points = 0.0;
     // WP7 protective guards (own-trades mode). Disabled by default; the live
     // configs enable them per symbol.

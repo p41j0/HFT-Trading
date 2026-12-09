@@ -410,6 +410,15 @@ bool GapEngine::exit_allowed(const TickData& fast, const TickData& slow,
     if (config_.exit_max_avg_slow_spread_points > 0.0 &&
         avg_slow > config_.exit_max_avg_slow_spread_points)
         return false;
+    // Adaptive exit spike guard: allow exit while the spread is within
+    // exit_ratio * its rolling average (looser than entry so a position is
+    // never trapped, but still avoids dumping into a monstrous spike).
+    if (config_.exit_max_fast_spread_ratio > 0.0 && avg_fast > 0.0 &&
+        fast_spread > config_.exit_max_fast_spread_ratio * avg_fast)
+        return false;
+    if (config_.exit_max_slow_spread_ratio > 0.0 && avg_slow > 0.0 &&
+        slow_spread > config_.exit_max_slow_spread_ratio * avg_slow)
+        return false;
     return true;
 }
 
@@ -569,6 +578,21 @@ GapEval GapEngine::evaluate(const TickData& fast, const TickData& slow,
                  out.avg_slow_spread_points >
                      config_.max_avg_slow_spread_points)
             block = GapBlock::AvgSlowSpread;
+        // ADAPTIVE spike guard: current spread vs its own rolling average. A
+        // ratio is symbol-independent, so this catches news/open spikes on any
+        // instrument without per-symbol point tuning.
+        else if (config_.max_fast_spread_ratio > 0.0 &&
+                 out.avg_fast_spread_points > 0.0 &&
+                 out.fast_spread_points >
+                     config_.max_fast_spread_ratio *
+                         out.avg_fast_spread_points)
+            block = GapBlock::FastSpread;
+        else if (config_.max_slow_spread_ratio > 0.0 &&
+                 out.avg_slow_spread_points > 0.0 &&
+                 out.slow_spread_points >
+                     config_.max_slow_spread_ratio *
+                         out.avg_slow_spread_points)
+            block = GapBlock::SlowSpread;
     }
     if (block == GapBlock::None && config_.min_tps > 0.0 &&
         out.tps < config_.min_tps)
@@ -759,6 +783,20 @@ bool load_gap_engine_config(const std::string& raw,
     c.exit_max_avg_slow_spread_points =
         num("exit_max_avg_slow_spread_points",
             c.exit_max_avg_slow_spread_points);
+    // Adaptive spike ratios (scale-free; default on). Validate via num(); a
+    // negative value is meaningless so clamp-at-0 disables it.
+    c.max_fast_spread_ratio =
+        num("max_fast_spread_ratio", c.max_fast_spread_ratio);
+    c.max_slow_spread_ratio =
+        num("max_slow_spread_ratio", c.max_slow_spread_ratio);
+    c.exit_max_fast_spread_ratio =
+        num("exit_max_fast_spread_ratio", c.exit_max_fast_spread_ratio);
+    c.exit_max_slow_spread_ratio =
+        num("exit_max_slow_spread_ratio", c.exit_max_slow_spread_ratio);
+    if (c.max_fast_spread_ratio < 0.0) c.max_fast_spread_ratio = 0.0;
+    if (c.max_slow_spread_ratio < 0.0) c.max_slow_spread_ratio = 0.0;
+    if (c.exit_max_fast_spread_ratio < 0.0) c.exit_max_fast_spread_ratio = 0.0;
+    if (c.exit_max_slow_spread_ratio < 0.0) c.exit_max_slow_spread_ratio = 0.0;
     c.fast_coef_period =
         pick_int("fast_coef_period", c.fast_coef_period);
     c.min_fast_coef = num("min_fast_coef", c.min_fast_coef);

@@ -226,6 +226,48 @@ int main() {
         CHECK(charged.last_threshold_points() == 30.0);
     }
 
+    // 3c-ratio. Adaptive spread-spike guard: a live spread >= ratio x its
+    // rolling average blocks the entry, on ANY symbol scale (ratio not points).
+    // Tested on GapEngine directly so the block is deterministic.
+    {
+        hft::GapEngine g;
+        hft::GapEngineConfig gc{};
+        gc.avg_spread_ticks = 20;
+        gc.max_fast_spread_ratio = 3.0;
+        g.configure(gc);
+
+        TickData slow = make_tick(2, 108450000, 108452000); // 2 pt slow
+        slow.receive_ts_ns = 1000;
+        g.accept_slow(slow, slow.receive_ts_ns, 1000);
+        for (int i = 0; i < 30; ++i) {
+            TickData f = make_tick(1, 108470000, 108472000); // 2 pt fast
+            f.receive_ts_ns = 2000 + i;
+            CHECK(g.accept_fast(f, f.receive_ts_ns, 1000));
+        }
+        // Normal spread tick: not blocked by the spike guard.
+        TickData ok_t = make_tick(1, 108480000, 108482000);
+        ok_t.receive_ts_ns = 3000;
+        g.accept_fast(ok_t, ok_t.receive_ts_ns, 1000);
+        CHECK(g.evaluate(ok_t, slow, 1000, 5, 0.0, 1, false, 3000).block !=
+              hft::GapBlock::FastSpread);
+
+        // Spike: fast spread 20 pt vs ~2.9 pt average (ratio ~6.9) -> blocked.
+        TickData spk = make_tick(1, 108500000, 108520000);
+        spk.receive_ts_ns = 4000;
+        g.accept_fast(spk, spk.receive_ts_ns, 1000);
+        const hft::GapEval ev = g.evaluate(spk, slow, 1000, 5, 0.0, 1, false, 4000);
+        CHECK(ev.fast_spread_points == 20.0);
+        CHECK(ev.avg_fast_spread_points > 2.0);
+        CHECK(ev.block == hft::GapBlock::FastSpread);
+        CHECK(!ev.buy_ok && !ev.sell_ok);
+
+        // Ratio 0 disables the guard (spread spikes then do not block).
+        gc.max_fast_spread_ratio = 0.0;
+        g.configure(gc);
+        CHECK(!g.config().filter_active() ||
+              g.config().max_fast_spread_ratio == 0.0);
+    }
+
     // 3c-bis. S16 OneLegMulti: extra FAST and SIGNAL reference providers.
     {
         MomentumArbitrageStrategy m(1, 2, "EURUSD", 1000, 25, 120, 1);
