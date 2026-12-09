@@ -1481,7 +1481,7 @@ ImU32 catalogue_status_color(const std::string& text) {
     if (text.find("READY") != std::string::npos) return kPositive;
     if (text.find("BLOCKED") != std::string::npos) return kNegative;
     if (text.find("ROUTE") != std::string::npos) return kWarn;
-    return kMuted;
+    return kMutedFg;
 }
 
 void clear_cat_form() {
@@ -2371,10 +2371,10 @@ ImU32 connector_maturity_color(ConnectorMaturity maturity) {
     switch (maturity) {
         case ConnectorMaturity::Native: return kPositive;
         case ConnectorMaturity::Template: return kInfo;
-        case ConnectorMaturity::Catalogued: return kMuted;
+        case ConnectorMaturity::Catalogued: return kMutedFg;
         case ConnectorMaturity::Deferred: return kNegative;
     }
-    return kMuted;
+    return kMutedFg;
 }
 
 void draw_connector_table(
@@ -3533,7 +3533,7 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
     if (g_ct_probe_state != 0) {
         const ImU32 col = g_ct_probe_state == 1
                               ? kPositive
-                              : (g_ct_probe_state == 2 ? kMuted : kNegative);
+                              : (g_ct_probe_state == 2 ? kMutedFg : kNegative);
         text_colored(col, g_ct_probe_text);
         if (!g_ct_probe_detail.empty()) {
             ImGui::BeginChild("##ct_logon_out", ImVec2(0, 90), true);
@@ -5071,7 +5071,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             prefs.baseline.enabled ? "ON" : "OFF",
             note_bl.min_gap_points,
             note_bl.max_spread_points, note_bl.lot);
-        text_colored(prefs.baseline.enabled ? kMuted : kWarn, baseline_note);
+        text_colored(prefs.baseline.enabled ? kMutedFg : kWarn, baseline_note);
     }
 
     ImGui::Spacing();
@@ -5177,7 +5177,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 const ImU32 col = std::string(src) == "override"
                                       ? kPositive
                                       : (std::string(src) == "risk" ? kWarn
-                                                                    : kMuted);
+                                                                    : kMutedFg);
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(col), "[%s]",
                                    src);
             };
