@@ -32,6 +32,7 @@
 #include "hft/config.hpp"
 #include "hft/ml_backend.hpp"
 #include "hft/ml_strategy.hpp"
+#include "hft/pair_scorer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
 #include "hft/strategy.hpp"
@@ -246,6 +247,16 @@ struct Runner {
     std::int64_t arm_sl_pts = 3000;
     double pair_tp_money = 0.0;
     double pair_sl_money = 0.0;
+
+    // C: cross-venue ML gate — backtest parity with live. When ml_gate_on, the
+    // loop scores the two legs (from sym.quotes) and forwards a verdict before
+    // on_tick, identically to main.cpp. Default off.
+    bool              ml_gate_on = false;
+    hft::MlModel      ml_gate_model;
+    hft::PairScorerState ml_scorer;
+    std::uint32_t     ml_legb_venue = 0;
+    std::uint64_t     ml_vetoes = 0;
+    std::uint64_t     ml_allows = 0;
 };
 
 struct SymCtx {
@@ -730,6 +741,31 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                 static_cast<Nanos>(std::llround(confirm_ms * 1e6)));
             runner.two_leg = strat.get();
             runner.strat = std::move(strat);
+            // C: optional ML gate (parity with live). Load <SYM>.ml_gate_model;
+            // require layout="pair" (11 weights) or refuse the gate.
+            {
+                const std::string gate_path =
+                    cfg_str(cfg, nm + ".ml_gate_model", "");
+                if (!gate_path.empty()) {
+                    OnnxStatus gonnx{};
+                    runner.ml_gate_model = load_model(gate_path, &gonnx);
+                    if (runner.ml_gate_model.valid() &&
+                        runner.ml_gate_model.w.size() ==
+                            hft::kPairFeatureCount) {
+                        runner.ml_gate_on = true;
+                        runner.ml_scorer.reset(sym.point_px, 96);
+                        runner.ml_legb_venue = engine_venues[1];
+                        std::fprintf(stderr,
+                                     "backtest: %s twoleg ML gate ON %s\n",
+                                     nm.c_str(), gate_path.c_str());
+                    } else {
+                        std::fprintf(stderr,
+                                     "backtest: %s ml_gate_model '%s' invalid "
+                                     "or not a pair model; gate OFF\n",
+                                     nm.c_str(), gate_path.c_str());
+                    }
+                }
+            }
             for (std::size_t i = 0; i < 2; ++i) {
                 runner.legs.emplace_back(contract);
                 Leg& leg = runner.legs.back();
@@ -1781,6 +1817,24 @@ int main(int argc, char** argv) {
         for (Runner& run : sym->runners)
             process_exits(*sym, run, tick, sim);
         for (Runner& run : sym->runners) {
+            // C: cross-venue ML gate (parity with live). Score the two legs
+            // from sym->quotes and forward a verdict before the strategy
+            // evaluates. Off by default.
+            if (run.ml_gate_on && run.two_leg != nullptr) {
+                const auto qa = sym->quotes.find(run.legs[0].venue);
+                const auto qb = sym->quotes.find(run.ml_legb_venue);
+                if (qa != sym->quotes.end() && qb != sym->quotes.end()) {
+                    const bool b_changed =
+                        tick.venue_id == run.ml_legb_venue;
+                    const bool allow = hft::pair_verdict(
+                        run.ml_scorer, qa->second.bid, qa->second.ask,
+                        qb->second.bid, qb->second.ask, tick.receive_ts_ns,
+                        b_changed, run.ml_gate_model);
+                    run.two_leg->set_ml_gate(true);
+                    run.two_leg->set_ml_verdict(allow);
+                    if (allow) ++run.ml_allows; else ++run.ml_vetoes;
+                }
+            }
             run.strat->on_tick(tick);
             if (auto sig = run.strat->poll_signal())
                 accept_signal(*sym, run, *sig, tick.receive_ts_ns, sim);
@@ -1953,6 +2007,19 @@ int main(int argc, char** argv) {
                 "avg_points=%.2f\n",
                 total_gross, total_fees, total_net,
                 sim.ledger.max_drawdown, sharpe, avg_points);
+    // C: ML gate parity counters (sum over runners). Zero when no gate ran.
+    {
+        std::uint64_t mv = 0, ma = 0;
+        for (const SymCtx& sym : symbols)
+            for (const Runner& run : sym.runners) {
+                mv += run.ml_vetoes;
+                ma += run.ml_allows;
+            }
+        if (mv || ma)
+            std::printf("ml_gate: allows=%llu vetoes=%llu\n",
+                        static_cast<unsigned long long>(ma),
+                        static_cast<unsigned long long>(mv));
+    }
     if (open_positions != 0 || pending_entries != 0)
         std::printf("WARN  %llu open position leg(s) and %llu pending "
                     "entry leg(s) at end (not marked)\n",
