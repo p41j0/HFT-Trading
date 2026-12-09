@@ -111,6 +111,7 @@ inline constexpr std::string_view kPerSymbolSuffixes[] = {
     "commission_points", "signal_mode", "min_hold_sec",
     "random_close_from_sec", "random_close_to_sec", "exit_dev_points",
     "use_close_gap", "close_gap_points", "close_gap_start_delay_ms",
+    "exit_gap_widen_points",
     "ou_theta",
     "tp_sl_anchor", "entry_order_type", "entry_limit_offset_points",
     "exec_guard_enabled", "exec_guard_threshold_ms", "exec_guard_max_total",

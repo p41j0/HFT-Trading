@@ -210,6 +210,10 @@ struct SymbolEngine {
     bool          use_close_gap    = false;
     std::int64_t  close_gap_points = 0;
     std::int64_t  close_gap_start_delay_ms = 0;
+    // OneLeg gap-convergence exit is measured fast-vs-slow (not PnL-vs-entry).
+    // exit_gap_widen_points = gap-based stop: cut when the gap widens by this
+    // many points against the position (0 = off).
+    std::int64_t  exit_gap_widen_points = 0;
     bool          tp_sl_anchor_signal = false;
     // L3: rolling accepted->deal window + "broker slow" verdict per engine.
     hft::BlankSpotRing blank_ring{64};
@@ -3343,6 +3347,10 @@ int main(int argc, char** argv) {
                 std::llround(sym_cgap_d));
             e->close_gap_start_delay_ms = static_cast<std::int64_t>(
                 std::llround(sym_cgap_delay_d));
+            // OneLeg gap-based stop: cut when the fast-vs-slow gap widens by
+            // this many points against the position (per symbol; 0 = off).
+            e->exit_gap_widen_points = static_cast<std::int64_t>(std::llround(
+                lookup_num(cfg.raw, pf + "exit_gap_widen_points", 0.0)));
             // M4: if <SYM>.ou_theta is set (>0, 1/ms) and the operator did NOT
             // pin an explicit delay, derive the delay from one OU half-life so
             // the gap-convergence exit waits for the gap to half-close instead
@@ -8924,24 +8932,60 @@ int main(int argc, char** argv) {
                 }
                 // A4: gap-convergence exit (TP-style; follows hold, never
                 // blocks SL). Requires the configured start delay to elapse.
-                if (!exit_now && eng->use_close_gap &&
-                    eng->close_gap_points > 0 &&
-                    eng->entry_filled_ns != 0 &&
+                // For OneLeg this measures the LIVE fast-vs-slow gap (slow
+                // catching up), matching the intended "close when slow nears
+                // fast" behaviour; other strategies use the PnL-vs-entry metric.
+                if (!exit_now && eng->entry_filled_ns != 0 &&
                     (eng->close_gap_start_delay_ms == 0 ||
                      now_ns() - eng->entry_filled_ns >=
                          static_cast<Nanos>(eng->close_gap_start_delay_ms) *
-                             1000000LL) &&
-                    eng->strat->close_gap_hit(
-                        static_cast<double>(eng->close_gap_points))) {
-                    exit_now = true;
-                    static Nanos last_cgap_log = 0;
-                    const Nanos cg_now = now_ns();
-                    if (cg_now - last_cgap_log > 2000000000LL) {
-                        last_cgap_log = cg_now;
-                        std::printf("CLOSEGAP [%s] hit >= %lld pt\n",
+                             1000000LL)) {
+                    const bool is_oneleg =
+                        eng->stg_type == "momentum" ||
+                        dynamic_cast<MomentumArbitrageStrategy*>(
+                            eng->strat.get()) != nullptr;
+                    if (is_oneleg) {
+                        auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                            eng->strat.get());
+                        if (mo != nullptr &&
+                            mo->gap_converged(
+                                eng->use_close_gap
+                                    ? static_cast<double>(eng->close_gap_points)
+                                    : 0.0,
+                                static_cast<double>(
+                                    eng->exit_gap_widen_points))) {
+                            exit_now = true;
+                            if (!eng->use_close_gap ||
+                                mo->live_gap_convergence_points() < 0.0)
+                                is_sl_exit = true; // gap widened => treat as SL
+                            static Nanos last_cgap_log = 0;
+                            const Nanos cg_now = now_ns();
+                            if (cg_now - last_cgap_log > 2000000000LL) {
+                                last_cgap_log = cg_now;
+                                std::printf(
+                                    "GAPEXIT [%s] conv=%.1f pt (close_gap=%s "
+                                    "%.0f, widen=%.0f)\n",
                                     eng->name.c_str(),
-                                    static_cast<long long>(
-                                        eng->close_gap_points));
+                                    mo->live_gap_convergence_points(),
+                                    eng->use_close_gap ? "on" : "off",
+                                    static_cast<double>(eng->close_gap_points),
+                                    static_cast<double>(
+                                        eng->exit_gap_widen_points));
+                            }
+                        }
+                    } else if (eng->use_close_gap && eng->close_gap_points > 0 &&
+                               eng->strat->close_gap_hit(
+                                   static_cast<double>(eng->close_gap_points))) {
+                        exit_now = true;
+                        static Nanos last_cgap_log = 0;
+                        const Nanos cg_now = now_ns();
+                        if (cg_now - last_cgap_log > 2000000000LL) {
+                            last_cgap_log = cg_now;
+                            std::printf("CLOSEGAP [%s] hit >= %lld pt\n",
+                                        eng->name.c_str(),
+                                        static_cast<long long>(
+                                            eng->close_gap_points));
+                        }
                     }
                 }
                 if (!exit_now && pair_money_hit != hft::PairMoneyExit::None) {

@@ -68,6 +68,8 @@ inline constexpr OverrideField kOverrideFields[] = {
     {"close_gap_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
     {"close_gap_start_delay_ms", OverrideKind::Number, 0.0, 600000.0, false,
      nullptr, 0},
+    {"exit_gap_widen_points", OverrideKind::Number, 0.0, 1e6, false, nullptr,
+     0},
     {"tp_sl_anchor", OverrideKind::Enum, 0.0, 0.0, false, kTpSlAnchorValues, 2},
     // Adaptive spread-spike guard (ratio to rolling average spread; 0 = off).
     // NOTE: the override suffix includes the "gap_" prefix because the engine

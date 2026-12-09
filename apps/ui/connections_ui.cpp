@@ -282,6 +282,7 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "close_gap_points") return &s.close_gap_points;
         if (n == "close_gap_start_delay_ms")
             return &s.close_gap_start_delay_ms;
+        if (n == "exit_gap_widen_points") return &s.exit_gap_widen_points;
         if (n == "gap_max_fast_spread_ratio") return &s.max_fast_spread_ratio;
         if (n == "gap_max_slow_spread_ratio") return &s.max_slow_spread_ratio;
         if (n == "gap_exit_max_fast_spread_ratio")
@@ -505,6 +506,8 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         sb.close_gap_start_delay_ms =
             lookup_num(cfg.raw, prefix + "close_gap_start_delay_ms",
                        cfg.close_gap_start_delay_ms);
+        sb.exit_gap_widen_points =
+            lookup_num(cfg.raw, prefix + "exit_gap_widen_points", 0.0);
         sb.tp_sl_anchor = lookup_str(cfg.raw, prefix + "tp_sl_anchor",
                                      cfg.tp_sl_anchor);
         sb.max_fast_spread_ratio = lookup_num(
@@ -615,6 +618,8 @@ bool write_strategy_override(const std::string& cfg_path,
              << format_number(sb.close_gap_points) << "\n"
              << sym << ".close_gap_start_delay_ms="
              << format_number(sb.close_gap_start_delay_ms) << "\n"
+             << sym << ".exit_gap_widen_points="
+             << format_number(sb.exit_gap_widen_points) << "\n"
              << sym << ".gap_max_fast_spread_ratio="
              << format_number(sb.max_fast_spread_ratio) << "\n"
              << sym << ".gap_max_slow_spread_ratio="
@@ -5407,6 +5412,18 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 ImGui::InputDouble("##bl_cgap_delay",
                                    &cur.close_gap_start_delay_ms,
                                    0.0, 0.0, "%.0f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Gap widen SL (pt)");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("OneLeg: cut when the fast-slow gap "
+                                      "widens by this many points against the "
+                                      "position (gap-based stop; 0 = off).");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_gap_widen",
+                                   &cur.exit_gap_widen_points,
+                                   0.0, 0.0, "%.2f");
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Exit anchor");

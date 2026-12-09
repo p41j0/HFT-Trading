@@ -226,6 +226,39 @@ int main() {
         CHECK(charged.last_threshold_points() == 30.0);
     }
 
+    // 3c-conv. OneLeg gap-convergence exit: latch fast-slow gap at entry, close
+    // when slow catches up (gap contracts), cut when the gap widens.
+    {
+        MomentumArbitrageStrategy s(1, 2, "EURUSD", 1000, 10, 200, 1, 0, 0.0);
+        // fast 40 pt above slow -> last_gap = +40
+        s.on_tick(make_tick(2, 108450000, 108452000));
+        s.on_tick(make_tick(1, 108494000, 108496000));
+        (void)s.poll_signal(); // consume the entry so evaluate keeps running
+        CHECK(std::fabs(s.last_gap_points() - 44.0) < 1.0);
+
+        // Flat -> open (Buy): entry gap latched at ~+42 pt (in the position's
+        // favour for a buy when fast leads up).
+        s.set_position_aware(true);
+        s.on_position(1); // net long
+        // Slow catches up 30 pt: fast fixed, slow rises -> gap shrinks to ~12.
+        s.on_tick(make_tick(2, 108480000, 108482000));
+        s.on_tick(make_tick(1, 108494000, 108496000));
+        // Convergence = entry(44) - now(14) = 30 pt >= 25 -> close.
+        CHECK(s.gap_converged(25.0, 0.0));
+        CHECK(s.live_gap_convergence_points() > 25.0);
+        CHECK(std::fabs(s.live_gap_convergence_points() - 30.0) < 1.0);
+        // Not converged for a bigger target.
+        CHECK(!s.gap_converged(100.0, 0.0));
+        (void)s.poll_signal(); // clear any new pending before the next tick
+
+        // Gap widens: slow falls, gap grows toward ~90 -> conv -46 -> widen 40.
+        s.on_tick(make_tick(2, 108404000, 108406000));
+        s.on_tick(make_tick(1, 108494000, 108496000));
+        CHECK(s.live_gap_convergence_points() < -40.0);
+        CHECK(std::fabs(s.live_gap_convergence_points() - (-46.0)) < 1.0);
+        CHECK(s.gap_converged(0.0, 40.0)); // widen stop triggers
+    }
+
     // 3c-ratio. Adaptive spread-spike guard: a live spread >= ratio x its
     // rolling average blocks the entry, on ANY symbol scale (ratio not points).
     // Tested on GapEngine directly so the block is deterministic.

@@ -177,7 +177,40 @@ void MomentumArbitrageStrategy::on_position(Lots net_lots_micro) noexcept {
     if (net_lots_ == 0) {
         pos_entry_px_  = 0;
         pos_exit_hint_ = false;
+        have_entry_gap_ = false;
+        entry_gap_signed_ = 0.0;
+    } else if (!have_entry_gap_ && have_fast_ && have_slow_) {
+        // Flat -> open transition: latch the entry fast-vs-slow gap, signed so
+        // positive means "aligned with the position's mean-reversion hope"
+        // (fast above slow for a Buy: slow is expected to rise toward fast).
+        const double g = last_gap_points_; // fast_mid - slow_mid, points
+        entry_gap_signed_ = (pos_side_ == Side::Buy) ? g : -g;
+        have_entry_gap_ = true;
     }
+}
+
+double MomentumArbitrageStrategy::live_gap_convergence_points() const noexcept {
+    if (!pos_side_.has_value() || !have_entry_gap_) return 0.0;
+    // Current signed gap in the position's favour (same sign convention as the
+    // latched entry gap): how much the slow venue has caught up to fast.
+    const double g = last_gap_points_;
+    const double cur = (pos_side_ == Side::Buy) ? g : -g;
+    // Convergence = entry gap shrinks toward 0: entry_signed - current_signed
+    // grows as the live gap contracts. Positive => slow is catching up.
+    return entry_gap_signed_ - cur;
+}
+
+bool MomentumArbitrageStrategy::gap_converged(double converge_points,
+                                              double widen_points) const noexcept {
+    if (!pos_side_.has_value() || !have_entry_gap_ || !have_fast_ ||
+        !have_slow_)
+        return false;
+    const double conv = live_gap_convergence_points();
+    if (converge_points > 0.0 && conv >= converge_points)
+        return true; // slow caught up by >= converge_points: take it
+    if (widen_points > 0.0 && conv <= -widen_points)
+        return true; // gap widened adversely by >= widen_points: cut it
+    return false;
 }
 
 double MomentumArbitrageStrategy::dev_metric() const {

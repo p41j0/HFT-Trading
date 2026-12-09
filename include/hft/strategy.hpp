@@ -180,6 +180,20 @@ public:
         return close_gap_points > 0.0 && dev_metric() >= close_gap_points;
     }
 
+    // OneLeg gap-convergence exit (the intended OneLeg semantic): measure the
+    // LIVE fast-vs-slow gap (mid-to-mid, signed in the entry's favour) and close
+    // when it has CONTRACTED from the entry gap by `converge_points`, i.e. the
+    // slow venue caught up to the fast move. `widen_points` (optional) is a
+    // gap-based stop: close when the gap instead WIDENED by that many points
+    // (adverse move), regardless of PnL. Both 0 => disabled.
+    // Returns true when the position should close now.
+    bool gap_converged(double converge_points, double widen_points) const noexcept;
+
+    // Live fast-vs-slow edge in points, signed so that a positive value means
+    // the gap moved in the position's favour since entry (slow caught up). 0 if
+    // flat / no quotes.
+    double live_gap_convergence_points() const noexcept;
+
 private:
     void evaluate(Nanos now);
 
@@ -215,6 +229,10 @@ private:
     std::optional<Side> pos_side_   = std::nullopt; // open position side
     Px            pos_entry_px_     = 0;   // keeper avg entry at last update
     bool          pos_exit_hint_    = false; // opposite signal suppressed
+    // OneLeg gap-convergence exit: the entry gap (fast-slow, signed) captured
+    // when the position opened, so convergence can be measured mean-revertibly.
+    double        entry_gap_signed_ = 0.0;   // points, sign = position direction
+    bool          have_entry_gap_   = false;
 };
 
 // S14 MultiLegSpread: one synthetic spread over N broker feeds. All legs are
