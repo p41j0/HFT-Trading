@@ -354,10 +354,7 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
             mo->set_fast_venues(preset.fast_venues);
         if (!preset.signal_venues.empty())
             mo->set_signal_venues(preset.signal_venues);
-        hft::GapEngineConfig gap_base{};
-        gap_base.min_gap_fast_points = 3.0; // momentum impulse filter
-        gap_base.gap_fast_ticks      = 3;
-        gap_base.min_fast_coef       = 0.4; // fast must lead
+        hft::GapEngineConfig gap_base{}; // momentum filters default OFF (config opt-in)
         hft::GapEngineConfig gap_global{};
         hft::GapEngineConfig gap{};
         std::string gap_error;
@@ -1362,9 +1359,19 @@ int main(int argc, char** argv) {
         }
         if (!cfix_from_profile)
             cfg.cfix_password = conns.cfix.password; // may be empty
-        if (store && !ports_from_profile && conns.mt5.feeder_port != 0)
+        // Only let the legacy store fill ports the config did NOT set
+        // explicitly. Otherwise a stale connections.json bled a different
+        // ea_port/feeder_port into a run whose config (e.g. chaos_replay) pins
+        // them, breaking the HA/chaos drill. uses key presence, not value.
+        const bool raw_has_ea_port =
+            hft::lookup_str(cfg.raw, "ea_port", "\x01") != "\x01";
+        const bool raw_has_slow_tcp =
+            hft::lookup_str(cfg.raw, "slow_tcp_port", "\x01") != "\x01";
+        if (store && !ports_from_profile && !raw_has_slow_tcp &&
+            conns.mt5.feeder_port != 0)
             cfg.slow_tcp_port = conns.mt5.feeder_port;
-        if (store && !ports_from_profile && conns.mt5.executor_port != 0)
+        if (store && !ports_from_profile && !raw_has_ea_port &&
+            conns.mt5.executor_port != 0)
             cfg.ea_port = conns.mt5.executor_port;
         if (store && conns.hftfeed.host.empty() == false) {
             cfg.hftfeed_host = conns.hftfeed.host;
@@ -1883,14 +1890,11 @@ int main(int argc, char** argv) {
     // <SYMBOL>.gap_* overrides). Fail closed on malformed values.
     std::map<std::string, GapEngineConfig> gap_configs;
     {
-        // Momentum-quality defaults for the REAL config path (not the struct
-        // default, so unit tests keep raw behaviour). MinGapFast + FastCoef are
-        // O(1) and only ever SUPPRESS low-quality signals; they never add
-        // hot-path cost. Operators can still override or set 0 to disable.
+        // Momentum-quality filters (MinGapFast/FastCoef) default OFF here so
+        // existing configs and the chaos/acceptance tests are not silently
+        // gated. Enable per symbol via <SYM>.gap_min_gap_fast_points /
+        // gap_min_fast_coef when a momentum impulse filter is wanted.
         GapEngineConfig gap_base{};
-        gap_base.min_gap_fast_points = 3.0; // fast must move >= 3 pt (impulse)
-        gap_base.gap_fast_ticks      = 3;
-        gap_base.min_fast_coef       = 0.4; // fast must lead the gap move
         GapEngineConfig global_gap{};
         std::string gap_error;
         if (!load_gap_engine_config(cfg.raw, std::string(),
