@@ -7121,14 +7121,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             "Connections", "Strategy Trading", "Orders / Audit", "Backtester",
             "ML Lab", "Workspace", "Options"};
         const float nav_row_h = 26.0f * g_font_scale;
-        const float tab_avail2 = ImGui::GetContentRegionAvail().x - 4.0f;
         const float nav_h = 6.0f * g_font_scale + nav_row_h * 2 +
                             6.0f * g_font_scale; // workspace row + sub row
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
         ImGui::BeginChild("nav", ImVec2(0, nav_h), ImGuiChildFlags_Borders);
-        // Tier 1: workspaces
-        const float ws_w = (tab_avail2 - ImGui::GetStyle().ItemSpacing.x *
-                            (kWsCount - 1)) / static_cast<float>(kWsCount);
+        // Tier 1: workspaces. Width MUST be computed INSIDE the child (which
+        // already excludes window padding); computing it before BeginChild
+        // overflowed and clipped Research/Settings.
+        const float inner_w = ImGui::GetContentRegionAvail().x;
+        const float wgap = ImGui::GetStyle().ItemSpacing.x;
+        const float ws_w = (inner_w - wgap * (kWsCount - 1)) /
+                           static_cast<float>(kWsCount);
         for (int w = 0; w < kWsCount; ++w) {
             if (w) ImGui::SameLine();
             ImGui::SetCursorPosY(6.0f * g_font_scale);
@@ -8513,7 +8516,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // Copyright, bottom-right of the status bar (right-aligned, muted).
         if (g_font_label != nullptr) ImGui::PushFont(g_font_label);
         const float cr_w = ImGui::CalcTextSize(kUiCopyright).x;
-        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - cr_w - 12.0f);
+        ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - cr_w);
         ImGui::SetCursorPosY(status_y);
         ImGui::TextDisabled("%s", kUiCopyright);
         if (g_font_label != nullptr) ImGui::PopFont();
