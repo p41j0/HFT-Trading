@@ -171,7 +171,7 @@ def auc_rank(score, label):
     return (rsum - npos * (npos + 1) / 2.0) / (npos * nneg)
 
 
-def run(path, point, H, MC, fee, Z):
+def run(path, point, H, MC, fee, Z, stride=1):
     rows = load(path)
     X, day, hours = build(rows, point, Z, 0.0)
     gaps = [(x[0], x[1]) for x in X]
@@ -201,12 +201,12 @@ def run(path, point, H, MC, fee, Z):
     # per-session aggregate: list of AUC across test days
     sess_auc = {}
     for k in range(1, len(udays)):
-        tr = [i for i in range(len(ys)) if day[i] in udays[:k]]
-        te_all = [i for i in range(len(ys)) if day[i] == udays[k]]
+        tr = [i for i in range(0, len(ys), stride) if day[i] in udays[:k]]
+        te_all = [i for i in range(0, len(ys), stride) if day[i] == udays[k]]
         if len(tr) < 100 or len(te_all) < 100:
             continue
         mean, std = standardize_fit(X, tr)
-        w, b = train(X, ys, tr, mean, std)
+        w, b = train(X, ys, tr, mean, std, epochs=60)
 
         def score_of(i):
             xi = X[i]
@@ -248,9 +248,11 @@ def main():
     ap.add_argument("--min-converge", type=float, default=10.0)
     ap.add_argument("--fee-points", type=float, default=0.0)
     ap.add_argument("--z-window", type=int, default=96)
+    ap.add_argument("--stride", type=int, default=1,
+                    help="subsample every Nth row (speed on huge files)")
     a = ap.parse_args()
     res = run(a.pair_csv, a.point, a.horizon, a.min_converge, a.fee_points,
-              a.z_window)
+              a.z_window, max(1, a.stride))
     aucs = [r[1] for r in res if r[1] == r[1]]
     if aucs:
         print(f"summary: mean AUC={sum(aucs)/len(aucs):.4f} "

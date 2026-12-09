@@ -184,22 +184,28 @@ def merge_into(a, b, offset_s, w, symbol):
     n = 0
     ai = bi = 0
     la, lb = len(a), len(b)
+    last_b = -1
     while ai < la and bi < lb:
         ta = a[ai][0] + shift
         tb = b[bi][0]
         if tb < ta:
             bi += 1
             continue
-        j = bisect.bisect_left(bts, ta)
+        j = bisect.bisect_left(bts, ta, last_b + 1 if last_b >= 0 else 0)
         if j >= lb:
             break
-        if j > 0 and abs(bts[j - 1] - ta) < abs(bts[j] - ta):
+        if j > 0 and j - 1 > last_b and abs(bts[j - 1] - ta) < abs(bts[j] - ta):
             j -= 1
         A = a[ai]
         B = b[j]
+        last_b = j
         dt_a_us = int((B[0] - ta) // 1000)  # signed us, B minus A
         dt_b_us = int((bts[j + 1] - bts[j]) // 1000) if j + 1 < lb else 0
-        w.writerow([B[0], symbol, A[2], A[3], B[2], B[3], dt_a_us, dt_b_us])
+        # Row time = the A tick's real time (monotonic, distinct), NOT B[0]:
+        # reusing B's timestamp for many A ticks duplicated receive_ns and broke
+        # the trainer's time ordering and horizon labels.
+        w.writerow([a[ai][0], symbol, A[2], A[3], B[2], B[3],
+                    dt_a_us, dt_b_us])
         n += 1
         ai += 1
     return n
