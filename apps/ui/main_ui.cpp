@@ -5679,23 +5679,56 @@ void draw_bt_equity(const BtReport& rep) {
     const float zero_y = yof(0.0);
     dl->AddLine(ImVec2(lx, zero_y), ImVec2(rx, zero_y), kColBorder, 1.0f);
     const std::size_t n = rep.equity.size();
-    const std::size_t stride = (std::max<std::size_t>)(1, n / 800);
-    ImVec2 prior{};
-    bool have = false;
-    for (std::size_t k = 0; k < n; k += stride) {
-        const float x = lx + static_cast<float>(
-            static_cast<double>(k) /
-            static_cast<double>((std::max<std::size_t>)(1, n - 1))) *
-            (rx - lx);
-        const ImVec2 cur(x, yof(rep.equity[k]));
-        if (have) dl->AddLine(prior, cur, kColInfo, 1.3f);
-        prior = cur;
-        have = true;
-    }
-    if (have && n > 0) {
-        const float x = rx;
-        const ImVec2 cur(x, yof(rep.equity[n - 1]));
-        dl->AddLine(prior, cur, kColInfo, 1.3f);
+    // Min/max decimation per pixel column (like the latency chart): each column
+    // records BOTH the min and max of the values that fall in it, so peaks and
+    // troughs (drawdowns) are never skipped by stride sampling. O(n) once per
+    // frame, bounded by the chart width (<= ~1600 columns).
+    const int cols = static_cast<int>((rx - lx) > 8.0f ? (rx - lx) : 8.0f);
+    if (cols > 0 && n > 0) {
+        std::vector<float> cmin(static_cast<std::size_t>(cols), 0.0f);
+        std::vector<float> cmax(static_cast<std::size_t>(cols), 0.0f);
+        std::vector<bool> cset(static_cast<std::size_t>(cols), false);
+        for (std::size_t k = 0; k < n; ++k) {
+            int ci = static_cast<int>(
+                (static_cast<double>(k) /
+                 static_cast<double>((std::max<std::size_t>)(1, n - 1))) *
+                (cols - 1));
+            if (ci < 0) ci = 0;
+            if (ci >= cols) ci = cols - 1;
+            const float y = yof(rep.equity[k]);
+            if (!cset[ci]) {
+                cmin[ci] = y;
+                cmax[ci] = y;
+                cset[ci] = true;
+            } else {
+                if (y < cmin[ci]) cmin[ci] = y;
+                if (y > cmax[ci]) cmax[ci] = y;
+            }
+        }
+        // Draw a vertical segment per column from its min to max (captures the
+        // envelope), then connect column-to-column so the trend line is intact.
+        ImVec2 prior{};
+        float prior_x = 0.0f;
+        bool have_prior = false;
+        for (int ci = 0; ci < cols; ++ci) {
+            if (!cset[ci]) continue;
+            const float x = lx + static_cast<float>(ci);
+            dl->AddLine(ImVec2(x, cmin[ci]), ImVec2(x, cmax[ci]), kColInfo,
+                        1.0f);
+            if (have_prior)
+                dl->AddLine(ImVec2(prior_x, prior.y), ImVec2(x, cmax[ci]),
+                            kColInfo, 1.0f);
+            prior = ImVec2(x, cmax[ci]);
+            prior_x = x;
+            have_prior = true;
+        }
+        // Ensure the true last point is represented.
+        if (n > 0) {
+            const float x = rx;
+            const ImVec2 cur(x, yof(rep.equity[n - 1]));
+            if (have_prior)
+                dl->AddLine(ImVec2(prior_x, prior.y), cur, kColInfo, 1.3f);
+        }
     }
     char top[32], bot[32];
     std::snprintf(top, sizeof(top), "%+.1f", max_v);
