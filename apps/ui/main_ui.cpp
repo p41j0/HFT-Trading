@@ -7177,7 +7177,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         // selectable on EVERY tab, so the operator never loses "which engine
         // am I looking at?" when switching tabs. Read-only selection only.
         if (meta_fresh && M.engine_count > 0) {
-            const float strip_h = 26.0f * g_font_scale;
+            // Height must fit a button (text + 2*FramePadding) plus the child's
+            // vertical padding; a fixed 26px clipped the engine name buttons.
+            const ImGuiStyle& sty = ImGui::GetStyle();
+            const float strip_h = ImGui::GetTextLineHeight() +
+                                  2.0f * sty.FramePadding.y +
+                                  2.0f * sty.WindowPadding.y + 2.0f;
             ImGui::PushStyleColor(ImGuiCol_ChildBg, kColPrimary);
             ImGui::BeginChild("engstrip", ImVec2(0, strip_h),
                               ImGuiChildFlags_Borders);
