@@ -20,6 +20,13 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
 
 ## Backlog (belum dikerjakan)
 
+- **Strategi "selisih harga" — perubahan arah (2026-12-09).** Platform kini
+  fokus HANYA ke edge cross-venue (selisih harga). `ml_alpha` **pensiun sebagai
+  entry** (ML = gate `<SYM>.ml_gate_model`); single-venue (meanrev/rangefade/
+  microrev/vwaprev/imbalance) & `hidden` pensiun dari dispatch (kelas tetap untuk
+  test); `leadlag` dialias ke momentum. `--check-config` menolak tipe pensiun.
+  ML Lab diubah ke alur GATE pair: **dua CSV venue → Align (`align_streams.py`)
+  → Train (`train_pair.py`) → `models/<SYM>_pair.json` → `<SYM>.ml_gate_model`**.
 - **P1/P2 ML gate — DITUNDA (menunggu model lulus gerbang).** P0-c (validasi
   sampel besar) = **NO-GO** (mean AUC 0.509, lihat
   `p0c-pair-validation-20261209.md`), jadi gate tetap OFF. Sisa pekerjaan yang
@@ -32,7 +39,8 @@ bagian yang Anda butuhkan. Jangan memutar ulang riwayat sesi lama.
     expectancy net-of-cost, tulis ke model (bukan 1.0 sembarang).
   - **P2 reload + shadow mode**: reload model saat file berubah; hitung verdict
     & catat TANPA memblokir sebelum veto nyata.
-  - **P2 dataset builder**: satu perintah export+align+train.
+  - **P2 dataset builder**: satu perintah export+align+train (sebagian sudah di
+    ML Lab: Align+Train).
   - **P3 docs**: dokumentasikan `ml_gate_model` & gerbang lulus.
 - **Data training per simbol.** `tools/train_linear_alpha.py` (Ridge
   + standardisasi, offline) siap; tab UI **ML Lab** punya Train (dengan

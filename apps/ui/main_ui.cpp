@@ -1073,18 +1073,24 @@ struct BacktestRun {
     std::string   status;
 };
 
-// ML Lab (UI-only): training dataset inputs + trainer process. Training runs
-// OFFLINE as a sibling process (like the backtester); it never touches the
-// live bridge and never writes engine config. Artefacts go to models/.
+// ML Lab (UI-only): cross-venue GATE model workflow. ml_alpha-as-entry is
+// retired; ML is only a gate (<SYM>.ml_gate_model) on momentum/twoleg. The
+// pipeline is: two venue CSVs -> align (pair CSV) -> train_pair.py ->
+// models/<SYM>_pair.json -> attach as the gate. Runs offline as sibling
+// processes; never touches the live bridge or engine config.
 struct MlLabState {
     char symbol[24] = "EURUSD";
-    char ticks_dir[512] = "ticks";
+    char csv_a[512] = "ticks/EURUSDm.csv";       // venue A (fast / broker A)
+    char csv_b[512] = "ticks/EURUSDcTrader.csv"; // venue B (slow / broker B)
+    char pair_csv[512] = "ticks/EURUSD_pair.csv"; // aligned output
     char point[32] = "0.00001";
-    int  window = 32;
-    int  horizon = 10;
+    int  horizon = 60;      // rows ahead for gap convergence
+    int  min_converge = 2;  // points (before fee)
+    double fee = 8.0;       // round-trip cost (points) added to threshold
     double l2 = 0.001;
-    char out_model[512] = "models/EURUSD_linear.json";
-    char train_exe[512] = "tools/train_linear_alpha.py";
+    char out_model[512] = "models/EURUSD_pair.json";
+    char align_exe[512] = "tools/align_streams.py";
+    char train_exe[512] = "tools/train_pair.py";
     HANDLE process = nullptr;
     std::uint32_t pid = 0;
     bool  running = false;
@@ -1325,19 +1331,28 @@ void load_ui_options() {
             else if (key == "ml_symbol")
                 std::snprintf(g_ml_lab.symbol, sizeof(g_ml_lab.symbol), "%s",
                               val.c_str());
-            else if (key == "ml_ticks")
-                std::snprintf(g_ml_lab.ticks_dir,
-                              sizeof(g_ml_lab.ticks_dir), "%s",
+            else if (key == "ml_csv_a")
+                std::snprintf(g_ml_lab.csv_a, sizeof(g_ml_lab.csv_a), "%s",
                               val.c_str());
+            else if (key == "ml_csv_b")
+                std::snprintf(g_ml_lab.csv_b, sizeof(g_ml_lab.csv_b), "%s",
+                              val.c_str());
+            else if (key == "ml_pair_csv")
+                std::snprintf(g_ml_lab.pair_csv, sizeof(g_ml_lab.pair_csv),
+                              "%s", val.c_str());
             else if (key == "ml_point")
                 std::snprintf(g_ml_lab.point, sizeof(g_ml_lab.point), "%s",
                               val.c_str());
-            else if (key == "ml_window")
-                g_ml_lab.window = clamp_int(std::atoi(val.c_str()), 8, 256);
             else if (key == "ml_horizon")
-                g_ml_lab.horizon = clamp_int(std::atoi(val.c_str()), 1, 1000);
+                g_ml_lab.horizon = clamp_int(std::atoi(val.c_str()), 1, 10000);
             else if (key == "ml_l2")
                 g_ml_lab.l2 = clamp_double(
+                    std::strtod(val.c_str(), nullptr), 0.0, 1.0e6);
+            else if (key == "ml_min_converge")
+                g_ml_lab.min_converge = clamp_int(std::atoi(val.c_str()), 0,
+                                                  1e6);
+            else if (key == "ml_fee")
+                g_ml_lab.fee = clamp_double(
                     std::strtod(val.c_str(), nullptr), 0.0, 1.0e6);
             else if (key == "ml_out")
                 std::snprintf(g_ml_lab.out_model,
@@ -1423,10 +1438,13 @@ bool save_ui_options() {
     out << "bt_zero_slip=" << bt_number(g_opts.bt_zero_slip) << "\n";
     // ML Lab inputs (UI-only) so a training setup survives a restart.
     out << "ml_symbol=" << g_ml_lab.symbol << "\n";
-    out << "ml_ticks=" << g_ml_lab.ticks_dir << "\n";
+    out << "ml_csv_a=" << g_ml_lab.csv_a << "\n";
+    out << "ml_csv_b=" << g_ml_lab.csv_b << "\n";
+    out << "ml_pair_csv=" << g_ml_lab.pair_csv << "\n";
     out << "ml_point=" << g_ml_lab.point << "\n";
-    out << "ml_window=" << g_ml_lab.window << "\n";
     out << "ml_horizon=" << g_ml_lab.horizon << "\n";
+    out << "ml_min_converge=" << g_ml_lab.min_converge << "\n";
+    out << "ml_fee=" << bt_number(g_ml_lab.fee) << "\n";
     out << "ml_l2=" << bt_number(g_ml_lab.l2) << "\n";
     out << "ml_out=" << g_ml_lab.out_model << "\n";
     out << "font_scale=" << g_opts.font_scale << "\n";
@@ -1580,8 +1598,8 @@ void ml_lab_poll() {
         CloseHandle(g_ml_lab.process);
         g_ml_lab.process = nullptr;
         g_ml_lab.running = false;
-        g_ml_lab.status = code == 0 ? "trained (exit 0)"
-                                    : "trainer failed (exit " +
+        g_ml_lab.status = code == 0 ? "done (exit 0)"
+                                    : "process failed (exit " +
                                           std::to_string(code) + ")";
         ml_lab_append_log();
     }
@@ -1591,10 +1609,10 @@ void ml_lab_poll() {
 bool ml_lab_inputs_ok(std::string& err) {
     const std::string sym = trim_ws(g_ml_lab.symbol);
     if (sym.empty()) { err = "symbol is empty"; return false; }
-    const std::string ticks = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
+    const std::string pair = ml_repo_path(trim_ws(g_ml_lab.pair_csv));
     std::error_code ec;
-    if (!std::filesystem::exists(ticks, ec)) {
-        err = "ticks path not found: " + ticks;
+    if (!std::filesystem::is_regular_file(pair, ec)) {
+        err = "pair CSV not found (" + pair + "); run Align first";
         return false;
     }
     char* end = nullptr;
@@ -1603,12 +1621,13 @@ bool ml_lab_inputs_ok(std::string& err) {
         err = "point must be a positive number";
         return false;
     }
-    if (g_ml_lab.window < 8 || g_ml_lab.window > 256) {
-        err = "window must be 8..256"; return false;
+    if (g_ml_lab.horizon < 1 || g_ml_lab.horizon > 10000) {
+        err = "horizon must be 1..10000"; return false;
     }
-    if (g_ml_lab.horizon < 1 || g_ml_lab.horizon > 1000) {
-        err = "horizon must be 1..1000"; return false;
+    if (g_ml_lab.min_converge < 0) {
+        err = "min converge must be >= 0"; return false;
     }
+    if (g_ml_lab.fee < 0) { err = "fee must be >= 0"; return false; }
     if (!(g_ml_lab.l2 >= 0.0)) { err = "l2 must be >= 0"; return false; }
     return true;
 }
@@ -1620,106 +1639,70 @@ bool ml_lab_inputs_ok(std::string& err) {
 void ml_lab_validate_dataset() {
     g_ml_lab.dataset_report.clear();
     g_ml_lab.dataset_ok = false;
-    const std::string path = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
+    const std::string path = ml_repo_path(trim_ws(g_ml_lab.pair_csv));
     std::ifstream in(path);
     if (!in) {
-        g_ml_lab.dataset_report = "cannot open: " + path;
+        g_ml_lab.dataset_report = "cannot open pair CSV: " + path;
         return;
     }
     std::string header;
     std::getline(in, header);
-    if (header.rfind("receive_ns", 0) != 0) {
+    if (header.find("bid_a") == std::string::npos ||
+        header.find("ask_a") == std::string::npos ||
+        header.find("bid_b") == std::string::npos ||
+        header.find("ask_b") == std::string::npos) {
         g_ml_lab.dataset_report =
-            "bad header (expected receive_ns,symbol,bid,ask): " + header;
+            "not a PAIR csv (need bid_a,ask_a,bid_b,ask_b). Run Align first. "
+            "Header: " + header;
         return;
     }
-    const std::string want_sym = trim_ws(g_ml_lab.symbol);
     std::string line;
-    std::uint64_t rows = 0, bad = 0, other_sym = 0;
+    std::uint64_t rows = 0, bad = 0;
     double first_ns = -1.0, last_ns = -1.0;
     bool monotonic = true;
     while (std::getline(in, line)) {
         if (line.empty()) continue;
-        // receive_ns,symbol,bid,ask
         const std::size_t c1 = line.find(',');
         if (c1 == std::string::npos) { ++bad; continue; }
-        const std::size_t c2 = line.find(',', c1 + 1);
-        const std::size_t c3 = (c2 == std::string::npos)
-                                   ? std::string::npos
-                                   : line.find(',', c2 + 1);
-        if (c2 == std::string::npos || c3 == std::string::npos) {
-            ++bad;
-            continue;
-        }
-        const std::string ns = line.substr(0, c1);
-        const std::string sy = line.substr(c1 + 1, c2 - c1 - 1);
         char* e = nullptr;
-        const double t = std::strtod(ns.c_str(), &e);
-        if (e == ns.c_str() || *e != '\0') { ++bad; continue; }
-        if (!want_sym.empty() && sy != want_sym) { ++other_sym; continue; }
+        const double t = std::strtod(line.substr(0, c1).c_str(), &e);
+        if (e == nullptr || *e != '\0') { ++bad; continue; }
         if (first_ns < 0.0) first_ns = t;
         if (last_ns >= 0.0 && t < last_ns) monotonic = false;
         last_ns = t;
         ++rows;
     }
     if (rows == 0) {
-        g_ml_lab.dataset_report =
-            "no usable rows for symbol " + want_sym +
-            (bad ? " (" + std::to_string(bad) + " malformed)" : "");
+        g_ml_lab.dataset_report = "pair CSV has no usable rows" +
+                                  (bad ? " (" + std::to_string(bad) + " bad)"
+                                       : std::string());
         return;
     }
     const double span_s = (last_ns - first_ns) / 1e9;
     char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "%llu rows, span %.1f h%s%s%s",
-                  static_cast<unsigned long long>(rows),
-                  span_s / 3600.0,
-                  bad ? ", some malformed skipped" : "",
-                  other_sym ? ", other-symbol rows ignored" : "",
+    std::snprintf(buf, sizeof(buf), "%llu paired rows, span %.1f h%s",
+                  static_cast<unsigned long long>(rows), span_s / 3600.0,
                   monotonic ? "" : ", WARNING time not monotonic");
     g_ml_lab.dataset_report = buf;
-    if (rows < 500) {
+    if (rows < 5000) {
         g_ml_lab.dataset_report +=
-            "  [few rows: broker likely stored little REAL tick history; "
-            "CopyTicksRange does not fabricate ticks]";
+            "  [thin pair: widen the align window for reliable training]";
     }
-    g_ml_lab.dataset_ok = (rows >= 500);
+    g_ml_lab.dataset_ok = (rows >= 5000);
 }
 
-void ml_lab_start() {
+bool ml_lab_spawn(const std::string& py, const std::string& args,
+                  const char* what) {
     if (g_ml_lab.process != nullptr) {
-        g_ml_lab.status = "a training process is already active";
-        return;
+        g_ml_lab.status = "a process is already active";
+        return false;
     }
-    std::string err;
-    if (!ml_lab_inputs_ok(err)) { g_ml_lab.status = err; return; }
-
-    const std::string py = ml_repo_path(trim_ws(g_ml_lab.train_exe));
     std::error_code ec;
     if (!std::filesystem::is_regular_file(py, ec)) {
-        g_ml_lab.status = "trainer not found: " + py;
-        return;
+        g_ml_lab.status = std::string(what) + " script not found: " + py;
+        return false;
     }
-    // Prefer the trainer's own shebang (py launcher / python on PATH). The
-    // trainer is stdlib-only, so any python3 works.
-    const std::string sym      = trim_ws(g_ml_lab.symbol);
-    const std::string ticks    = ml_repo_path(trim_ws(g_ml_lab.ticks_dir));
-    const std::string out      = ml_repo_path(trim_ws(g_ml_lab.out_model));
-    char win[24], hor[24], l2[32];
-    std::snprintf(win, sizeof(win), "%d", g_ml_lab.window);
-    std::snprintf(hor, sizeof(hor), "%d", g_ml_lab.horizon);
-    std::snprintf(l2, sizeof(l2), "%.6g", g_ml_lab.l2);
-
-    std::string cmd = "python ";
-    cmd += quote_arg(py);
-    cmd += " " + quote_arg(ticks);
-    cmd += " --symbol " + quote_arg(sym);
-    cmd += " --point " + quote_arg(trim_ws(g_ml_lab.point));
-    cmd += " --window " + std::string(win);
-    cmd += " --horizon " + std::string(hor);
-    cmd += " --l2 " + std::string(l2);
-    cmd += " --out " + quote_arg(out);
-
+    std::string cmd = "python " + quote_arg(py) + " " + args;
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -1728,17 +1711,12 @@ void ml_lab_start() {
                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logh == INVALID_HANDLE_VALUE) {
-        g_ml_lab.status = "cannot create trainer log file";
-        return;
+        g_ml_lab.status = "cannot create log file";
+        return false;
     }
     HANDLE nulh = CreateFileA("NUL", GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                               OPEN_EXISTING, 0, nullptr);
-    if (nulh == INVALID_HANDLE_VALUE) {
-        CloseHandle(logh);
-        g_ml_lab.status = "cannot open NUL input device";
-        return;
-    }
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -1746,18 +1724,18 @@ void ml_lab_start() {
     si.hStdOutput = logh;
     si.hStdError = logh;
     PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back('\0');
+    std::vector<char> mut(cmd.begin(), cmd.end());
+    mut.push_back('\0');
     const std::string work = ml_repo_root();
-    const BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr,
-                                   nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                   work.c_str(), &si, &pi);
+    const BOOL ok = CreateProcessA(nullptr, mut.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, work.c_str(), &si,
+                                   &pi);
     CloseHandle(logh);
-    CloseHandle(nulh);
+    if (nulh != INVALID_HANDLE_VALUE) CloseHandle(nulh);
     if (ok == FALSE) {
-        g_ml_lab.status = "launch failed (error " +
+        g_ml_lab.status = std::string(what) + " launch failed (err " +
                           std::to_string(GetLastError()) + ")";
-        return;
+        return false;
     }
     CloseHandle(pi.hThread);
     g_ml_lab.process = pi.hProcess;
@@ -1765,7 +1743,46 @@ void ml_lab_start() {
     g_ml_lab.running = true;
     g_ml_lab.log_path = lp;
     g_ml_lab.log.clear();
-    g_ml_lab.status = "training (isolated)";
+    g_ml_lab.status = std::string(what) + " running";
+    return true;
+}
+
+void ml_lab_align() {
+    const std::string py = ml_repo_path(trim_ws(g_ml_lab.align_exe));
+    const std::string a = ml_repo_path(trim_ws(g_ml_lab.csv_a));
+    const std::string b = ml_repo_path(trim_ws(g_ml_lab.csv_b));
+    const std::string out = ml_repo_path(trim_ws(g_ml_lab.pair_csv));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(a, ec) ||
+        !std::filesystem::is_regular_file(b, ec)) {
+        g_ml_lab.status = "venue A/B CSV missing";
+        return;
+    }
+    std::string args = quote_arg(a) + " " + quote_arg(b) + " --out " +
+                       quote_arg(out) + " --symbol " +
+                       quote_arg(trim_ws(g_ml_lab.symbol));
+    ml_lab_spawn(py, args, "Align");
+}
+
+void ml_lab_start() {
+    std::string err;
+    if (!ml_lab_inputs_ok(err)) { g_ml_lab.status = err; return; }
+    const std::string py = ml_repo_path(trim_ws(g_ml_lab.train_exe));
+    const std::string pair = ml_repo_path(trim_ws(g_ml_lab.pair_csv));
+    const std::string out = ml_repo_path(trim_ws(g_ml_lab.out_model));
+    char hor[24], mc[32], fee[32], l2[32];
+    std::snprintf(hor, sizeof(hor), "%d", g_ml_lab.horizon);
+    std::snprintf(mc, sizeof(mc), "%.6g", static_cast<double>(g_ml_lab.min_converge));
+    std::snprintf(fee, sizeof(fee), "%.6g", g_ml_lab.fee);
+    std::snprintf(l2, sizeof(l2), "%.6g", g_ml_lab.l2);
+    std::string args = quote_arg(pair)
+        + " --point " + quote_arg(trim_ws(g_ml_lab.point))
+        + " --horizon " + std::string(hor)
+        + " --min-converge-points " + std::string(mc)
+        + " --fee-points " + std::string(fee)
+        + " --l2 " + std::string(l2)
+        + " --out " + quote_arg(out);
+    ml_lab_spawn(py, args, "Train");
 }
 
 void bt_stop() {
@@ -5873,9 +5890,9 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() +
                            ImGui::GetContentRegionAvail().x);
     ImGui::TextDisabled(
-        "Training runs as a separate process and writes a model artefact "
-        "under models/. It does not modify engine config. Promote a model by "
-        "pointing <SYM>.ml_model at the validated artefact (config-only).");
+        "Cross-venue GATE workflow: two venue CSVs -> Align (pair CSV) -> "
+        "Train pair model -> attach as <SYM>.ml_gate_model (config-only). "
+        "Runs offline; never modifies engine config.");
     ImGui::PopTextWrapPos();
 
     // Model status for the chosen symbol (read-only truth from disk).
@@ -5892,27 +5909,35 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
 
     if (ImGui::BeginTabBar("ml_lab_sections")) {
         if (ImGui::BeginTabItem("Train")) {
-            section_label("DATASET");
+            section_label("1. VENUES (export CSVs with MqlTickExport.mq5)");
             ImGui::SetNextItemWidth(220);
             ImGui::InputText("Symbol", g_ml_lab.symbol,
                              sizeof(g_ml_lab.symbol));
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(320);
-            ImGui::InputText("Ticks dir / file", g_ml_lab.ticks_dir,
-                             sizeof(g_ml_lab.ticks_dir));
-            ImGui::SetNextItemWidth(220);
-            ImGui::InputText("Point", g_ml_lab.point,
-                             sizeof(g_ml_lab.point));
+            ImGui::SetNextItemWidth(200);
+            ImGui::InputText("Point", g_ml_lab.point, sizeof(g_ml_lab.point));
             ImGui::SameLine();
-            ImGui::TextDisabled("price increment (EURUSD 0.00001, "
-                                "XAUUSD 0.01, USDJPY 0.001)");
+            ImGui::TextDisabled("(EURUSD 0.00001, XAUUSD 0.01, USDJPY 0.001)");
+            ImGui::SetNextItemWidth(420);
+            ImGui::InputText("Venue A (fast/brokerA) CSV", g_ml_lab.csv_a,
+                             sizeof(g_ml_lab.csv_a));
+            ImGui::SetNextItemWidth(420);
+            ImGui::InputText("Venue B (slow/brokerB) CSV", g_ml_lab.csv_b,
+                             sizeof(g_ml_lab.csv_b));
+            ImGui::SetNextItemWidth(420);
+            ImGui::InputText("Aligned pair CSV (output)", g_ml_lab.pair_csv,
+                             sizeof(g_ml_lab.pair_csv));
 
-            ImGui::Spacing();
-            if (ImGui::Button("Validate dataset", ImVec2(150, 24)))
+            ImGui::BeginDisabled(g_ml_lab.running);
+            if (ImGui::Button("ALIGN pair", ImVec2(140, 24)))
+                ml_lab_align();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Validate pair CSV", ImVec2(160, 24)))
                 ml_lab_validate_dataset();
             ImGui::SameLine();
-            ImGui::TextDisabled(
-                "expects ticks/<SYM>.csv from connectors/mt5/MqlTickExport.mq5");
+            ImGui::TextDisabled("align_streams.py finds the time offset by "
+                                "price agreement, then merges");
             if (!g_ml_lab.dataset_report.empty()) {
                 ImGui::TextColored(
                     ImGui::ColorConvertU32ToFloat4(
@@ -5920,17 +5945,21 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                     "%s", g_ml_lab.dataset_report.c_str());
             }
 
-            section_label("TRAINING PARAMETERS");
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputInt("Window", &g_ml_lab.window);
-            ImGui::SameLine();
+            section_label("2. TRAIN (gap-convergence label, net-of-cost)");
             ImGui::SetNextItemWidth(120);
             ImGui::InputInt("Horizon", &g_ml_lab.horizon);
             ImGui::SameLine();
+            ImGui::SetNextItemWidth(140);
+            ImGui::InputInt("Min converge (pt)", &g_ml_lab.min_converge);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputDouble("Fee (pt)", &g_ml_lab.fee, 0.0, 0.0, "%.2f");
+            ImGui::SameLine();
+            ImGui::TextDisabled("label +1 needs gap to close >= fee+margin");
             ImGui::SetNextItemWidth(120);
             ImGui::InputDouble("L2", &g_ml_lab.l2, 0.0, 0.0, "%.6g");
 
-            section_label("OUTPUT");
+            section_label("3. OUTPUT MODEL (gate)");
             ImGui::SetNextItemWidth(420);
             ImGui::InputText("Model file", g_ml_lab.out_model,
                              sizeof(g_ml_lab.out_model));
@@ -5945,9 +5974,12 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                                 .c_str()
                           : "not built yet");
 
-            section_label("TRAINER");
-            ImGui::SetNextItemWidth(420);
-            ImGui::InputText("Trainer script", g_ml_lab.train_exe,
+            section_label("SCRIPTS");
+            ImGui::SetNextItemWidth(360);
+            ImGui::InputText("Align script", g_ml_lab.align_exe,
+                             sizeof(g_ml_lab.align_exe));
+            ImGui::SetNextItemWidth(360);
+            ImGui::InputText("Train script", g_ml_lab.train_exe,
                              sizeof(g_ml_lab.train_exe));
             ImGui::SameLine();
             ImGui::TextDisabled("python3, stdlib only");
@@ -5962,7 +5994,7 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                 ImGui::ColorConvertU32ToFloat4(
                     g_ml_lab.running
                         ? kColWarnFg
-                        : (g_ml_lab.status.rfind("trained", 0) == 0
+                        : (g_ml_lab.status.rfind("done", 0) == 0
                                ? kColPositive
                                : kColMutedFg)),
                 "%s", g_ml_lab.status.empty() ? "idle"
@@ -5978,11 +6010,11 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
         }
 
         if (ImGui::BeginTabItem("Model status")) {
-            section_label("PER-SYMBOL MODEL FILES");
+            section_label("PER-SYMBOL GATE MODELS (models/<SYM>_pair.json)");
             ImGui::TextDisabled(
-                "Read-only view of models/ for the ACTIVE symbols in this "
-                "session (no hardcoded list). A missing file fails ml_alpha "
-                "closed at startup (no cross-symbol fallback).");
+                "Read-only view of pair-model artefacts for the ACTIVE symbols. "
+                "Attach one via <SYM>.ml_gate_model (gate is OFF by default; "
+                "only meaningful on twoleg/momentum).");
             if (ImGui::BeginTable("ml_models", 4,
                                   ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_RowBg |
@@ -6003,10 +6035,10 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                     std::error_code ec;
                     const std::string up_p =
                         ml_repo_path(std::string("models/") + sy +
-                                     "_linear.json");
+                                     "_pair.json");
                     const std::string lo_p =
                         ml_repo_path(std::string("models/") + low +
-                                     "_linear.json");
+                                     "_pair.json");
                     const bool up = std::filesystem::is_regular_file(up_p, ec);
                     const bool lo = std::filesystem::is_regular_file(lo_p, ec);
                     std::uintmax_t sz = 0;
@@ -6050,7 +6082,7 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                 std::snprintf(g_opts.bt_config, sizeof(g_opts.bt_config),
                               "%s", g_opts.bt_config);
                 std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
-                              "%s", trim_ws(g_ml_lab.ticks_dir).c_str());
+                              "%s", trim_ws(g_ml_lab.pair_csv).c_str());
                 save_ui_options();
                 g_ml_lab.status = "sent to Backtester (press RUN there)";
             }
@@ -6060,9 +6092,9 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                 ImGui::TextDisabled("train first: no artefact at the path");
             ImGui::Spacing();
             ImGui::TextDisabled(
-                "To make ml_alpha use it live, set <SYM>.ml_model to this "
-                "artefact in the engine config (config-only, validated by "
-                "--check-config).");
+                "To use this model as a cross-venue GATE, set <SYM>.ml_gate_model "
+                "to this artefact on a twoleg/momentum engine (config-only, "
+                "validated by --check-config). Gate is OFF by default.");
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
