@@ -2948,7 +2948,7 @@ void draw_mt5_editor(ConnectionsPrefs& prefs, bool observer) {
                 "Listener only - open AUDIT to confirm this EA is attached.");
     }
     if (!g_mt5_edit.is_new) {
-        text_colored(kMuted, "Editing: " + g_mt5_edit.original);
+        text_colored(kMutedFg, "Editing: " + g_mt5_edit.original);
         if (mt5_dirty()) {
             ImGui::SameLine();
             text_colored(kWarn, "UNSAVED");
@@ -3060,7 +3060,7 @@ void draw_mt4_editor(ConnectionsPrefs& prefs, bool observer) {
                          : (g_mt4_probe_state == 2 ? kWarn : kNegative),
                      g_mt4_probe_text);
     if (!g_mt4_edit.is_new) {
-        text_colored(kMuted, "Editing: " + g_mt4_edit.original);
+        text_colored(kMutedFg, "Editing: " + g_mt4_edit.original);
         if (mt4_dirty()) {
             ImGui::SameLine();
             text_colored(kWarn, "UNSAVED");
@@ -3425,7 +3425,7 @@ void draw_ctrade_symbols_editor(ConnectionsPrefs& prefs, bool observer) {
     }
     ImGui::EndDisabled();
     if (!g_cfix_sym_status.empty())
-        text_colored(kMuted, g_cfix_sym_status);
+        text_colored(kMutedFg, g_cfix_sym_status);
 }
 
 // Derive the FIX 553 Username from a SenderCompID of the form
@@ -3456,7 +3456,7 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
                          " (over the legacy store)");
         }
         if (legacy)
-            text_colored(kMuted,
+            text_colored(kMutedFg,
                          "legacy connections.json present — used only when no "
                          "profile is selected");
         ImGui::TextDisabled(
@@ -3547,7 +3547,7 @@ void draw_ctrade_editor(ConnectionsPrefs& prefs, bool observer) {
             "Full log: state/fix_probe.log.");
     }
     if (!g_ctrade_edit.is_new) {
-        text_colored(kMuted, "Editing: " + g_ctrade_edit.original);
+        text_colored(kMutedFg, "Editing: " + g_ctrade_edit.original);
         if (ctrade_dirty()) {
             ImGui::SameLine();
             text_colored(kWarn, "UNSAVED");
@@ -4929,7 +4929,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     } else if (g_child.process != nullptr) {
         text_colored(kWarn, g_child.status);
     } else {
-        text_colored(kMuted, "ENGINE OFFLINE");
+        text_colored(kMutedFg, "ENGINE OFFLINE");
     }
 
     std::string block;
@@ -5019,7 +5019,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
     ImGui::EndDisabled();
     if (!stop_ready)
-        text_colored(kMuted, "STOP is available while an engine is live.");
+        text_colored(kMutedFg, "STOP is available while an engine is live.");
 
     if (g_stop_requested_ns != 0) {
         const Nanos age = now_ns() - g_stop_requested_ns;
@@ -5047,7 +5047,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 g_stop_requested_ns = 0;
                 notice("engine child force terminated");
             }
-            text_colored(kMuted,
+            text_colored(kMutedFg,
                          "This path skips preset and venue-stat saves.");
         } else if (engine_live) {
             ImGui::SameLine();
@@ -5078,7 +5078,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     ImGui::Separator();
     if (resolved.empty()) {
         section_label("STRATEGY BASELINE");
-        text_colored(kMuted, "Select a valid engine config to load the baseline.");
+        text_colored(kMutedFg, "Select a valid engine config to load the baseline.");
     } else {
         if (!prefs.baseline.loaded && !prefs.baseline.error.empty())
             text_colored(kNegative, "baseline: " + prefs.baseline.error);
@@ -5142,7 +5142,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         "Changes pending: press START to write "
                         "strategy_override.ini and apply them.");
                 } else {
-                    text_colored(kMuted,
+                    text_colored(kMutedFg,
                                  "Baseline matches the last START.");
                 }
             }
@@ -5487,7 +5487,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         apply_class("Crypto (BTC/ETH)", 300, 2000, 800, 2000);
         ImGui::NewLine();
         if (!prefs.baseline.enabled)
-            text_colored(kMuted,
+            text_colored(kMutedFg,
                          "Baseline override is off: START uses the config file unchanged.");
     }
 
