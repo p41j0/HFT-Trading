@@ -6257,6 +6257,23 @@ void draw_ml_lab_tab(const hft::UiSnapshot& s, hft::Nanos ui_now) {
                 "To use this model as a cross-venue GATE, set <SYM>.ml_gate_model "
                 "to this artefact on a twoleg/momentum engine (config-only, "
                 "validated by --check-config). Gate is OFF by default.");
+            // Fase 6: honesty banner — the gate is NOT validated yet (P0-c).
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, kColPrimary);
+            ImGui::BeginChild("ml_nogo", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders |
+                                  ImGuiChildFlags_AutoResizeY);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+                "ML GATE: NO-GO");
+            ImGui::TextWrapped(
+                "Last validation (P0-c, 30-day EURUSD pair) gave mean AUC 0.509 "
+                "(4/26 days > 0.55) — no edge. Gate stays OFF. Do not set "
+                "<SYM>.ml_gate_model to an unvalidated artefact in production. "
+                "Attach only after a model passes the gate (AUC > 0.55 across "
+                "all days, net-of-cost).");
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -7568,7 +7585,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                     "feed, guard or per-processor diagnostics. "
                                     "Relaunch hft_mvp with this build for the "
                                     "full view.");
-                ImGui::PopTextWrapPos();
+    ImGui::PopTextWrapPos();
+    // Fase 6: persistent NO-GO banner so the operator sees it on every ML Lab
+    // sub-tab, not only at the attach step.
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(kColWarnFg),
+        "GATE STATUS: NO-GO \xE2\x80\x94 gate OFF (P0-c mean AUC 0.509). "
+        "Do not attach an unvalidated model to <SYM>.ml_gate_model.");
             }
 
             if (sel == nullptr) {
