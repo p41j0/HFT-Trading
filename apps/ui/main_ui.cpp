@@ -1388,6 +1388,7 @@ void load_ui_options() {
     std::string line;
     bool tabs_v2 = false;
     bool tabs_v3 = false;
+    bool tabs_v4 = false;
     while (std::getline(in, line)) {
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -1425,6 +1426,8 @@ void load_ui_options() {
                 tabs_v2 = std::atoi(val.c_str()) != 0;
             else if (key == "tabs_v3")
                 tabs_v3 = std::atoi(val.c_str()) != 0;
+            else if (key == "tabs_v4")
+                tabs_v4 = std::atoi(val.c_str()) != 0;
         else if (key == "bt_config") std::snprintf(g_opts.bt_config,
                               sizeof(g_opts.bt_config), "%s", val.c_str());
         else if (key == "bt_ticks") std::snprintf(g_opts.bt_ticks, sizeof(g_opts.bt_ticks),
@@ -1512,6 +1515,11 @@ void load_ui_options() {
         g_opts.start_tab += 1;
         migrated = true;
     }
+    // v4: navigation regrouped into 5 workspaces. The underlying tab INDICES
+    // (0..8) are intentionally unchanged, so no start_tab remap is required;
+    // stamp tabs_v4 purely to record that the new nav has been seen (keeps the
+    // versioned-migration precedent and prevents future double-shifts).
+    if (tabs_v3 && !tabs_v4) migrated = true;
     g_opts.start_tab = clamp_int(g_opts.start_tab, 0, 8);
     if (migrated) save_ui_options(); // stamps tabs_v2/v3 so it runs once
     g_ws.span_sec = g_opts.span_sec;
@@ -1546,6 +1554,7 @@ bool save_ui_options() {
     out << "wire_base=" << g_conn_prefs.wire_base_symbol << "\n";
     out << "tabs_v2=1\n";
     out << "tabs_v3=1\n";
+    out << "tabs_v4=1\n";
     out << "bt_config=" << g_opts.bt_config << "\n";
     out << "bt_ticks=" << g_opts.bt_ticks << "\n";
     out << "trace_dir=" << g_opts.trace_dir << "\n";
@@ -7091,50 +7100,65 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
-        // ---- Navigation bar --------------------------------------------
-        const char* tabs[] = {"Dashboard", "Processors", "Connections",
-                              "Strategy Trading", "Orders / Audit",
-                              "Backtester", "ML Lab", "Workspace", "Options"};
-        // Labels scale with the font (17px * scale). At 125/150% equal
-        // columns no longer fit the 1480px window, so the bar wraps onto a
-        // second row instead of clipping "Strategy Trading" / "Workspace".
-        const float tab_gap = ImGui::GetStyle().ItemSpacing.x;
-        const float tab_avail =
-            ImGui::GetContentRegionAvail().x - 4.0f;
-        const float tab_pad =
-            ImGui::GetStyle().FramePadding.x * 2.0f + 14.0f;
-        float tab_min = 0.0f;
-        for (const char* t : tabs) {
-            const float w = ImGui::CalcTextSize(t).x + tab_pad;
-            if (w > tab_min) tab_min = w;
-        }
-        if (tab_min < 70.0f) tab_min = 70.0f;
-        int tab_cols = static_cast<int>(
-            (tab_avail + tab_gap) / (tab_min + tab_gap));
-        if (tab_cols < 1) tab_cols = 1;
-        if (tab_cols > 9) tab_cols = 9;
-        const int tab_rows = (9 + tab_cols - 1) / tab_cols;
-        const float tab_row_h = 28.0f * g_font_scale;
-        const float tab_h = 6.0f * g_font_scale +
-                            tab_rows * tab_row_h +
-                            (tab_rows - 1) * tab_gap +
-                            8.0f * g_font_scale;
+        // ---- Navigation bar (Fase 1: two-tier IA, indices unchanged) -------
+        // Workspaces are a GROUPING layer over the existing tabs; current_tab
+        // stays 0..8 so preset/hotkey/start_tab/dispatch are untouched.
+        struct WsTab { const char* name; int sub[3]; }; // -1 = no sub-tab
+        static const WsTab kWorkspaces[] = {
+            {"Live",     {0, 1, 7}}, // Dashboard, Processors, Workspace
+            {"Setup",    {2, 3, -1}}, // Connections, Strategy Trading
+            {"Analyse",  {4, -1, -1}}, // Orders / Audit
+            {"Research", {5, 6, -1}}, // Backtester, ML Lab
+            {"Settings", {8, -1, -1}}, // Options
+        };
+        constexpr int kWsCount = 5;
+        // Which workspace owns the current tab?
+        int ws_of = 0;
+        for (int w = 0; w < kWsCount; ++w)
+            for (int k = 0; k < 3; ++k)
+                if (kWorkspaces[w].sub[k] == current_tab) ws_of = w;
+        static const char* kTabNames[] = {"Dashboard", "Processors",
+            "Connections", "Strategy Trading", "Orders / Audit", "Backtester",
+            "ML Lab", "Workspace", "Options"};
+        const float nav_row_h = 26.0f * g_font_scale;
+        const float tab_avail2 = ImGui::GetContentRegionAvail().x - 4.0f;
+        const float nav_h = 6.0f * g_font_scale + nav_row_h * 2 +
+                            6.0f * g_font_scale; // workspace row + sub row
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSecondary);
-        ImGui::BeginChild("nav", ImVec2(0, tab_h),
-                          ImGuiChildFlags_Borders);
-        const float tab_w = (tab_avail - tab_gap * (tab_cols - 1)) /
-                            static_cast<float>(tab_cols);
-        for (int i = 0; i < 9; ++i) {
-            if (i % tab_cols) ImGui::SameLine();
-            ImGui::SetCursorPosY(6.0f * g_font_scale +
-                                 (i / tab_cols) * (tab_row_h + tab_gap));
-            const bool sel = current_tab == i;
+        ImGui::BeginChild("nav", ImVec2(0, nav_h), ImGuiChildFlags_Borders);
+        // Tier 1: workspaces
+        const float ws_w = (tab_avail2 - ImGui::GetStyle().ItemSpacing.x *
+                            (kWsCount - 1)) / static_cast<float>(kWsCount);
+        for (int w = 0; w < kWsCount; ++w) {
+            if (w) ImGui::SameLine();
+            ImGui::SetCursorPosY(6.0f * g_font_scale);
+            const bool sel = (w == ws_of);
             ImGui::PushStyleColor(ImGuiCol_Button,
-                                  sel ? kColMuted : kColSecondary);
+                                  sel ? kColMagenta : kColSecondary);
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                                  sel ? kColBackground : kColMutedFg);
+            if (ImGui::Button(kWorkspaces[w].name, ImVec2(ws_w, nav_row_h))) {
+                // Clicking a workspace jumps to its first tab.
+                if (kWorkspaces[w].sub[0] >= 0)
+                    current_tab = kWorkspaces[w].sub[0];
+            }
+            ImGui::PopStyleColor(2);
+        }
+        // Tier 2: sub-tabs of the active workspace (only those that exist).
+        const WsTab& aw = kWorkspaces[ws_of];
+        ImGui::SetCursorPosY(6.0f * g_font_scale + nav_row_h + 2.0f);
+        bool first_sub = true;
+        for (int k = 0; k < 3; ++k) {
+            const int t = aw.sub[k];
+            if (t < 0) continue;
+            if (!first_sub) ImGui::SameLine(0.0f, 6.0f);
+            first_sub = false;
+            const bool sel = (current_tab == t);
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  sel ? kColMuted : kColPrimary);
             ImGui::PushStyleColor(ImGuiCol_Text,
                                   sel ? kColForeground : kColMutedFg);
-            if (ImGui::Button(tabs[i], ImVec2(tab_w, tab_row_h)))
-                current_tab = i;
+            if (ImGui::Button(kTabNames[t])) current_tab = t;
             ImGui::PopStyleColor(2);
         }
         ImGui::EndChild();
