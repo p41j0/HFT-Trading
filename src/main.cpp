@@ -4510,13 +4510,21 @@ int main(int argc, char** argv) {
             live_env = host.find("demo") == std::string::npos &&
                        host.find("Demo") == std::string::npos;
         }
-        const bool stub_venue = (cfg.order_venue == "stub" ||
-                                 cfg.order_venue.empty());
-        if (live_env && stub_venue) {
+        // MP-01 + MP-02: only real order venues may run LIVE. The default
+        // venue is the synthetic MarketFokGateway (stub) used for ANY
+        // unrecognised order_venue value (e.g. 'stub', 'fok', 'market_fok', a
+        // typo): it books FILLED reports without sending an order. In LIVE we
+        // allow only the real venues and fail closed otherwise, so an
+        // unrecognised/typo'd value can never silently "fill" fake orders.
+        const bool real_venue =
+            (cfg.order_venue == "ea" || cfg.order_venue == "cfixapi" ||
+             cfg.order_venue == "fix" || cfg.order_venue == "ctrader");
+        if (live_env && !real_venue) {
             std::printf(
                 "FATAL config: LIVE mode (host '%s') with order_venue='%s' "
-                "uses the synthetic stub (no real orders). Set order_venue to "
-                "'ea' or 'cfixapi' for live, or use mode cfix-demo for offline.\n",
+                "uses the synthetic stub (no real orders). Use a real venue "
+                "('ea', 'cfixapi', 'fix', 'ctrader') for live, or mode "
+                "cfix-demo for offline.\n",
                 (cfg.mode == "hftfeed" ? cfg.hftfeed_host : cfg.cfix_host)
                     .c_str(),
                 cfg.order_venue.c_str());
