@@ -4328,6 +4328,289 @@ int main() {
         CHECK(!r.mismatch);
     }
 
+    // 60b. Crash-recovery money path (G6 prep): OrderReaper deadline ladder,
+    //      PositionJournal torn-line tolerance + O/C bookkeeping, the
+    //      journal-vs-terminal recovery plan, and order-journal dedupe that a
+    //      restart relies on to never re-drive a finished order.
+    {
+        using namespace hft;
+
+        // OrderReaper: exactly one Probe then one AssumeNoFill, then cleared.
+        OrderReaper reaper;
+        reaper.order_timeout_ns = 100;
+        reaper.probe_grace_ns   = 50;
+        reaper.arm(1, 1000, "EURUSD");
+        CHECK(reaper.armed(1));
+        CHECK(reaper.size() == 1);
+        CHECK(reaper.tick(1099).empty()); // deadline not reached
+        std::vector<ReapEvent> ev = reaper.tick(1100);
+        CHECK(ev.size() == 1);
+        if (ev.size() == 1) {
+            CHECK(ev[0].order_id == 1);
+            CHECK(ev[0].action == ReapAction::Probe);
+            CHECK(std::string(ev[0].symbol) == "EURUSD");
+        }
+        CHECK(reaper.armed(1));           // still in flight during grace
+        CHECK(reaper.tick(1149).empty()); // inside the probe window
+        ev = reaper.tick(1150);           // grace crossed -> release the gate
+        CHECK(ev.size() == 1);
+        if (ev.size() == 1) CHECK(ev[0].action == ReapAction::AssumeNoFill);
+        CHECK(!reaper.armed(1));
+        CHECK(reaper.size() == 0);
+        CHECK(reaper.tick(5000).empty()); // no repeated events after release
+
+        reaper.arm(2, 0, nullptr); // null symbol must not crash arm()
+        CHECK(reaper.armed(2));
+        reaper.disarm(2);
+        CHECK(!reaper.armed(2));
+        reaper.arm(3, 0, "XAUUSD");
+        reaper.arm(4, 0, "XAUUSD");
+        CHECK(reaper.size() == 2);
+        reaper.clear();
+        CHECK(reaper.size() == 0);
+
+        // PositionJournal: append/load/open_tickets round trip.
+        const std::string jpath = "test_recovery_journal.log";
+        std::remove(jpath.c_str());
+        {
+            PositionJournal journal(jpath);
+            CHECK(journal.enabled());
+            CHECK(journal.path() == jpath);
+            CHECK(journal.load().empty()); // absent file -> no records
+            CHECK(journal.open_tickets().empty());
+
+            CHECK(journal.append_open("EURUSD", 11, Side::Buy, 5, 110000000,
+                                      111, 109000000));
+            CHECK(journal.append_open("XAUUSD", 12, Side::Sell, 7, 200000000,
+                                      112));
+            CHECK(journal.append_close("EURUSD", 12, 113));
+
+            const std::vector<JournalRecord> recs = journal.load();
+            CHECK(recs.size() == 3);
+            if (recs.size() == 3) {
+                CHECK(recs[0].kind == JournalKind::Open);
+                CHECK(recs[0].symbol == "EURUSD");
+                CHECK(recs[0].ticket == 11);
+                CHECK(recs[0].side == Side::Buy);
+                CHECK(recs[0].lots == 5);
+                CHECK(recs[0].price == 110000000);
+                CHECK(recs[0].ts_ns == 111);
+                CHECK(recs[0].signal_px == 109000000);
+                CHECK(recs[2].kind == JournalKind::Close);
+                CHECK(recs[2].ticket == 12 && recs[2].ts_ns == 113);
+            }
+
+            // The journal book is O-without-C; the close erased ticket 12.
+            std::map<std::uint64_t, JournalRecord> open =
+                journal.open_tickets();
+            CHECK(open.size() == 1);
+            CHECK(open.count(11) == 1);
+            CHECK(open.count(12) == 0);
+
+            // A ticket re-opened after a close is live again (last O wins).
+            CHECK(journal.append_open("XAUUSD", 12, Side::Sell, 7, 200000000,
+                                      114));
+            open = journal.open_tickets();
+            CHECK(open.size() == 2);
+            CHECK(open.count(12) == 1);
+            if (open.count(12) != 0) CHECK(open[12].ts_ns == 114);
+        }
+        // Torn trailing lines (crash mid-append) are skipped, not fatal. A
+        // legacy 7-field O line still parses with signal_px = 0.
+        {
+            std::ofstream out(jpath, std::ios::app | std::ios::binary);
+            out << "O|EURUSD|21|B|1|1000\n";     // torn: O needs 7 fields
+            out << "O|EURUSD|22|B|2|2000|222\n"; // legacy: no signal field
+            out << "C|EURUSD|21";                // torn final close: no ts
+        }
+        {
+            PositionJournal journal(jpath);
+            const std::vector<JournalRecord> recs = journal.load();
+            bool legacy = false;
+            for (const auto& r : recs)
+                if (r.ticket == 22) {
+                    legacy = true;
+                    CHECK(r.signal_px == 0);
+                    CHECK(r.lots == 2);
+                }
+            CHECK(legacy);
+            const std::map<std::uint64_t, JournalRecord> open =
+                journal.open_tickets();
+            CHECK(open.size() == 3); // 11, 12, 22; torn lines ignored
+            CHECK(open.count(21) == 0);
+            CHECK(open.count(22) == 1);
+        }
+
+        // Pair records: a pair is journaled and closed as a unit.
+        std::remove(jpath.c_str());
+        {
+            PositionJournal journal(jpath);
+            PairRecord pair{};
+            pair.pair_id   = 900;
+            pair.ticket_a  = 101;
+            pair.venue_a   = 2;
+            pair.ticket_b  = 103;
+            pair.venue_b   = 3;
+            pair.entry_gap = 4200;
+            pair.pair_kind = 1;
+            pair.ts_ns     = 1000;
+            PairRecord bad = pair;
+            bad.ticket_a = 0;
+            CHECK(!journal.append_pair(bad)); // never a half pair
+            CHECK(journal.append_pair(pair));
+            std::vector<PairRecord> open_pairs = journal.open_pairs();
+            CHECK(open_pairs.size() == 1);
+            if (open_pairs.size() == 1) {
+                CHECK(open_pairs[0].pair_id == 900);
+                CHECK(open_pairs[0].ticket_a == 101);
+                CHECK(open_pairs[0].ticket_b == 103);
+                CHECK(open_pairs[0].entry_gap == 4200);
+                CHECK(open_pairs[0].pair_kind == 1);
+            }
+            CHECK(journal.append_pair_close(900, 2000));
+            CHECK(journal.open_pairs().empty());
+        }
+
+        // Recovery plan: journal+terminal -> adopt; terminal-only -> close;
+        // journal-only -> drop. Pairs adopt only when BOTH legs are adopted.
+        {
+            JournalRecord r101{};
+            r101.kind = JournalKind::Open;
+            r101.ticket = 101;
+            r101.symbol = "EURUSD";
+            JournalRecord r102 = r101;
+            r102.ticket = 102;
+            std::map<std::uint64_t, JournalRecord> journal_open;
+            journal_open[101] = r101;
+            journal_open[102] = r102;
+
+            TerminalSnapshot terminal{};
+            terminal.symbol   = "EURUSD";
+            terminal.complete = true;
+            TerminalTicket t101{};
+            t101.ticket = 101;
+            t101.lots   = 5;
+            TerminalTicket t103{};
+            t103.ticket = 103;
+            t103.lots   = 9;
+            terminal.tickets.push_back(t101);
+            terminal.tickets.push_back(t103);
+
+            RecoveryPlan plan = build_recovery_plan(journal_open, terminal);
+            CHECK(plan.adopt.size() == 1);
+            if (!plan.adopt.empty()) CHECK(plan.adopt[0].ticket == 101);
+            CHECK(plan.close_unknown.size() == 1);
+            if (!plan.close_unknown.empty())
+                CHECK(plan.close_unknown[0].ticket == 103);
+            CHECK(plan.drop_stale.size() == 1);
+            if (!plan.drop_stale.empty()) CHECK(plan.drop_stale[0].ticket == 102);
+            CHECK(!plan.flat());
+
+            // A duplicated AUDIT row (or a zero ticket) must not be adopted
+            // twice: last row wins, exactly like reconcile_book's snapshot map.
+            TerminalSnapshot dup = terminal;
+            TerminalTicket t101_again = t101;
+            t101_again.lots = 77;
+            TerminalTicket t103_again = t103;
+            t103_again.lots = 88;
+            TerminalTicket t0{};
+            t0.ticket = 0;
+            t0.lots   = 1;
+            dup.tickets.push_back(t101_again);
+            dup.tickets.push_back(t103_again);
+            dup.tickets.push_back(t0);
+            plan = build_recovery_plan(journal_open, dup);
+            CHECK(plan.adopt.size() == 1);
+            if (!plan.adopt.empty()) {
+                CHECK(plan.adopt[0].ticket == 101);
+                CHECK(plan.adopt[0].lots == 77);
+            }
+            CHECK(plan.close_unknown.size() == 1);
+            if (!plan.close_unknown.empty()) {
+                CHECK(plan.close_unknown[0].ticket == 103);
+                CHECK(plan.close_unknown[0].lots == 88);
+            }
+            CHECK(plan.drop_stale.size() == 1);
+            for (const auto& t : plan.adopt) CHECK(t.ticket != 0);
+            for (const auto& t : plan.close_unknown) CHECK(t.ticket != 0);
+
+            PairRecord both{};
+            both.pair_id  = 900;
+            both.ticket_a = 101;
+            both.ticket_b = 103;
+            PairRecord split = both;
+            split.pair_id  = 901;
+            split.ticket_b = 102; // journal-only leg -> cannot restore as a pair
+
+            std::map<std::uint64_t, JournalRecord> journal_pairs = journal_open;
+            JournalRecord r103 = r101;
+            r103.ticket = 103;
+            journal_pairs[103] = r103;
+            plan = build_recovery_plan(journal_pairs, terminal, {both, split});
+            CHECK(plan.adopt_pairs.size() == 1);
+            if (!plan.adopt_pairs.empty())
+                CHECK(plan.adopt_pairs[0].pair_id == 900);
+            CHECK(plan.drop_pairs.size() == 1);
+            if (!plan.drop_pairs.empty())
+                CHECK(plan.drop_pairs[0].pair_id == 901);
+
+            // Nothing open anywhere -> flat, nothing to act on.
+            std::map<std::uint64_t, JournalRecord> none;
+            TerminalSnapshot empty_terminal{};
+            empty_terminal.symbol   = "EURUSD";
+            empty_terminal.complete = true;
+            plan = build_recovery_plan(none, empty_terminal);
+            CHECK(plan.flat());
+            CHECK(plan.adopt.empty() && plan.close_unknown.empty() &&
+                  plan.drop_stale.empty());
+        }
+
+        // OrderJournal: a restart re-drives only S| without a terminal R|/X|.
+        const std::string opath = "test_recovery_orders.log";
+        std::remove(opath.c_str());
+        {
+            OrderJournal orders(opath);
+            CHECK(orders.append_send(1, "EURUSD", Side::Buy, 1, 100, 2, 10));
+            CHECK(orders.append_send(2, "EURUSD", Side::Buy, 1, 100, 2, 11));
+            CHECK(orders.append_send(3, "EURUSD", Side::Buy, 1, 100, 2, 12));
+            CHECK(orders.append_send(4, "EURUSD", Side::Buy, 1, 100, 2, 13));
+            CHECK(orders.append_report(1, "FILLED", 1, 100, 501, 14));
+            CHECK(orders.append_report(2, "PARTIAL", 1, 100, 0, 15));
+            CHECK(orders.append_report(3, "REJECTED", 0, 0, 0, 16));
+            CHECK(orders.append_report(4, "CANCELLED", 0, 0, 0, 17));
+
+            std::vector<std::uint64_t> pend = orders.pending_order_ids();
+            CHECK(pend.size() == 1); // only the partial fill is still live
+            if (!pend.empty()) CHECK(pend[0] == 2);
+
+            // G| gate audit and A|/D| plan records never look like orders.
+            CHECK(orders.append_ml_gate("EURUSD/A", true, 0, 1.5, 18));
+            CHECK(orders.append_algo_plan("EURUSD", "tw", 3, 2, 100, 19));
+            CHECK(orders.open_algo_plans().size() == 1);
+            CHECK(orders.append_algo_done("EURUSD", "done", 20));
+            CHECK(orders.open_algo_plans().empty());
+            pend = orders.pending_order_ids();
+            CHECK(pend.size() == 1);
+            if (!pend.empty()) CHECK(pend[0] == 2);
+            CHECK(orders.lines() == 11);
+        }
+        // X| is an explicit terminal record too (cancel acked out of band).
+        {
+            std::ofstream out(opath, std::ios::app | std::ios::binary);
+            out << "S|5|EURUSD|B|1|100|2|21\n";
+            out << "X|5|22\n";
+        }
+        {
+            OrderJournal orders(opath);
+            const std::vector<std::uint64_t> pend = orders.pending_order_ids();
+            CHECK(pend.size() == 1);
+            if (!pend.empty()) CHECK(pend[0] == 2); // 5 was cancelled (X|)
+        }
+
+        std::remove(jpath.c_str());
+        std::remove(opath.c_str());
+    }
+
     // 61. S10 Smart Close: the 80% boundary, pair aggregation, and the
     // TP/SL shift that makes the fill, not the signal, the exit reference.
     {

@@ -476,17 +476,23 @@ RecoveryPlan build_recovery_plan(
     const TerminalSnapshot& terminal,
     const std::vector<PairRecord>& pairs) {
     RecoveryPlan plan{};
-    std::map<std::uint64_t, bool> seen;
-    for (const auto& t : terminal.tickets) {
-        seen[t.ticket] = true;
-        if (journal_open.count(t.ticket) != 0)
+    // Snapshot rows are keyed by ticket: a duplicated ticket must not produce
+    // two plan entries (double bookkeeping after restart). Last row wins, the
+    // same rule reconcile_book() applies to its AUDIT snapshot. Ticket 0 is
+    // never actionable and is ignored, as in reconcile_book().
+    std::map<std::uint64_t, TerminalTicket> terminal_by_ticket;
+    for (const auto& t : terminal.tickets)
+        if (t.ticket != 0) terminal_by_ticket[t.ticket] = t;
+    for (const auto& [ticket, t] : terminal_by_ticket) {
+        if (journal_open.count(ticket) != 0)
             plan.adopt.push_back(t);
         else
             plan.close_unknown.push_back(t);
     }
     for (const auto& [ticket, rec] : journal_open) {
         (void)rec;
-        if (seen.count(ticket) == 0) plan.drop_stale.push_back(rec);
+        if (terminal_by_ticket.count(ticket) == 0)
+            plan.drop_stale.push_back(rec);
     }
     for (const auto& p : pairs) {
         bool a = false;
