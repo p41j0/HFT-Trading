@@ -5226,7 +5226,20 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     ImGui::InputInt((std::string("##i") + text).c_str(), v, 0,
                                     0);
                 };
+                // Group header spanning both columns (Fase 3): a compact
+                // section divider so the long field list reads as
+                // Entry / Exit / Sizing / Advanced.
+                const auto group = [&](const char* title) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Spacing();
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(kMagenta), "%s", title);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled("");
+                };
 
+                group("ENTRY");
                 // --- shared ---
                 num("Min gap (pt)", &cur.min_gap_points, "%.2f",
                     "Entry threshold: minimum fast-vs-slow gap in points.");
@@ -5234,6 +5247,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     "Skip entries when the leg spread exceeds this.");
                 num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).");
 
+                group("EXIT");
                 // Exit mode is chosen FIRST because it decides which exit
                 // fields are relevant below (e.g. TP/SL only for tpsl).
                 row_label("Exit mode",
@@ -5338,9 +5352,10 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
 
                 // --- shared governance (advanced; hidden by default) ---
                 static bool bl_advanced = false;
+                group("ADVANCED (governance & guards)");
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
-                if (ImGui::Checkbox("Advanced##bl_adv", &bl_advanced))
+                if (ImGui::Checkbox("Show advanced##bl_adv", &bl_advanced))
                     prefs.dirty = prefs.dirty; // UI-only toggle
                 ImGui::TableSetColumnIndex(1);
                 ImGui::TextDisabled(bl_advanced ? "(showing all)"
