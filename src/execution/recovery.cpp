@@ -1,10 +1,32 @@
 #include "hft/recovery.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <system_error>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace hft {
 
 namespace {
+
+// MP-04: durability. ofstream only flushes to the OS, not to disk, so a crash
+// right after an order could lose the last journal line and mis-drive recovery.
+// We now fflush + fsync (POSIX) / _commit (Windows) each append. Journals are
+// written per order/close (not per tick), so this is low-frequency; it can be
+// disabled with HFT_JOURNAL_SYNC=0 if throughput ever matters.
+bool journal_sync_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("HFT_JOURNAL_SYNC");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
 
 bool append_line(const std::string& path, const std::string& line) {
     if (path.empty()) return false;
@@ -12,11 +34,20 @@ bool append_line(const std::string& path, const std::string& line) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty())
         std::filesystem::create_directories(parent, ec); // ignore ec
-    std::ofstream f(path, std::ios::app);
-    if (!f) return false;
-    f << line << '\n';
-    f.flush();
-    return static_cast<bool>(f);
+    std::FILE* f = std::fopen(path.c_str(), "ab");
+    if (f == nullptr) return false;
+    bool ok = std::fwrite(line.data(), 1, line.size(), f) == line.size();
+    ok = (std::fputc('\n', f) != EOF) && ok;
+    ok = (std::fflush(f) == 0) && ok;
+    if (ok && journal_sync_enabled()) {
+#ifdef _WIN32
+        ok = _commit(_fileno(f)) == 0;
+#else
+        ok = ::fsync(::fileno(f)) == 0;
+#endif
+    }
+    std::fclose(f);
+    return ok;
 }
 
 std::vector<std::string> split_pipe(const std::string& line) {
