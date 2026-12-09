@@ -9267,7 +9267,16 @@ int main(int argc, char** argv) {
                 vspec.fixed_lots      = cfg.lot;
                 vspec.risk_pct        = cfg.volume_risk_pct;
                 vspec.equity          = equity_now;
-                vspec.stop_points     = static_cast<double>(eng->sl_points);
+                // Risk basis: if a gap-based stop is configured
+                // (<SYM>.exit_gap_widen_points > 0), size against THAT since it
+                // is the real invalidation distance for a gap/momentum trade;
+                // otherwise fall back to the price SL. This lets momentum/gap
+                // modes size by the gap stop without a price SL.
+                const double gap_stop =
+                    static_cast<double>(eng->exit_gap_widen_points);
+                vspec.stop_points =
+                    gap_stop > 0.0 ? gap_stop
+                                   : static_cast<double>(eng->sl_points);
                 vspec.point_value_lot = contract_now * cfg.point;
                 vspec.equity_divider  = cfg.volume_equity_divider;
                 vspec.min_lots        = cfg.volume_min_lots;
