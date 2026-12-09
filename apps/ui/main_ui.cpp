@@ -7133,6 +7133,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                        static_cast<double>(bridge_ms), ui_now);
 
         // ---- Content area ------------------------------------------------
+        // Persistent engine strip (Fase 1): engine context is visible and
+        // selectable on EVERY tab, so the operator never loses "which engine
+        // am I looking at?" when switching tabs. Read-only selection only.
+        if (meta_fresh && M.engine_count > 0) {
+            const float strip_h = 26.0f * g_font_scale;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, kColPrimary);
+            ImGui::BeginChild("engstrip", ImVec2(0, strip_h),
+                              ImGuiChildFlags_Borders);
+            if (g_font_caption != nullptr) ImGui::PushFont(g_font_caption);
+            ImGui::TextDisabled("ENGINES");
+            ImGui::SameLine();
+            if (g_font_caption != nullptr) ImGui::PopFont();
+            for (std::uint32_t i = 0; i < M.engine_count; ++i) {
+                if (i) ImGui::SameLine();
+                const auto& e = M.engines[i];
+                const bool sel = (sel_engine == static_cast<int>(i));
+                const ImU32 dot = engine_state_color(e);
+                char label[96];
+                std::snprintf(label, sizeof(label), "\xE2\x97\x8F %s##rail%d",
+                              e.name[0] ? e.name : "?",
+                              static_cast<int>(i));
+                ImGui::PushStyleColor(ImGuiCol_Button,
+                                      sel ? kColMuted : kColSecondary);
+                ImGui::PushStyleColor(
+                    ImGuiCol_Text,
+                    sel ? kColForeground : kColMutedFg);
+                if (ImGui::Button(label)) {
+                    if (sel_engine != static_cast<int>(i)) {
+                        sel_engine = static_cast<int>(i);
+                        flatten_one_until = 0;
+                        flatten_one_target.clear();
+                    }
+                }
+                ImGui::PopStyleColor(2);
+                // State dot drawn over the button's left edge (text+colour).
+                const ImVec2 p = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddCircleFilled(
+                    ImVec2(p.x - 2.0f,
+                           p.y + ImGui::GetItemRectSize().y * 0.5f),
+                    3.0f, meta_fresh ? dot : kColIdle);
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
         const float status_h = 28.0f * g_font_scale;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float content_h = avail.y - status_h - 8.0f > 120.0f
