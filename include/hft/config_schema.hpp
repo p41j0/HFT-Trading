@@ -154,7 +154,7 @@ inline constexpr const char* kTpSlAnchorVals[] = {"entry", "signal"};
 inline constexpr const char* kEntryOrderTypeVals[] = {
     "market", "limit", "stop", "postonly"};
 inline constexpr const char* kExitModeVals[] = {"combined_gap", "at_mean",
-                                                "tpsl"};
+                                                "tpsl", "momentum"};
 
 inline constexpr CfgScalarSpec kScalarSpecs[] = {
     {"emergency_reconciler_sec", CfgFieldType::Number, 0.0, 3600.0, nullptr, 0},
@@ -176,7 +176,7 @@ inline constexpr CfgScalarSpec kScalarSpecs[] = {
     {"ou_theta", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
     {"tp_sl_anchor", CfgFieldType::Enum, 0, 0, kTpSlAnchorVals, 2},
     {"entry_order_type", CfgFieldType::Enum, 0, 0, kEntryOrderTypeVals, 4},
-    {"exit_mode", CfgFieldType::Enum, 0, 0, kExitModeVals, 3},
+    {"exit_mode", CfgFieldType::Enum, 0, 0, kExitModeVals, 4},
     {"tp_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
     {"sl_points", CfgFieldType::Number, 0.0, 1e6, nullptr, 0},
     {"min_gap_points", CfgFieldType::Number, 0.0, 1e18, nullptr, 0},

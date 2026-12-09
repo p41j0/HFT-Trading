@@ -714,7 +714,7 @@ bool InstancePreset::validate(std::string* error) {
     if (exit_dev_points < 0 || exit_dev_points > 1000000000LL)
         return bad("exit_dev_points out of range");
     if (exit_mode != "tpsl" && exit_mode != "combined_gap" &&
-        exit_mode != "at_mean")
+        exit_mode != "at_mean" && exit_mode != "momentum")
         return bad("unsupported exit_mode '" + exit_mode + "'");
     if (combined_target_points < 0 ||
         combined_target_points > 1000000000LL)
