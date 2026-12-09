@@ -4494,6 +4494,36 @@ int main(int argc, char** argv) {
 
     std::printf("order venue: %s\n", cfg.order_venue.c_str());
 
+    // MP-01 (audit Fase A): fail closed on LIVE + stub venue. The default
+    // MarketFokGateway synthesises FILLED reports without sending a real order;
+    // running it against a LIVE environment would book fake fills with no
+    // broker activity. Detect "live" the same way the UI env is derived:
+    // mode cfix/twoleg/hftfeed with a non-demo host. Demo/replay/udp may keep
+    // the stub (offline pipeline).
+    {
+        bool live_env = false;
+        if (cfg.mode == "cfix" || cfg.mode == "twoleg" ||
+            cfg.mode == "hftfeed") {
+            const std::string& host = (cfg.mode == "hftfeed")
+                                          ? cfg.hftfeed_host
+                                          : cfg.cfix_host;
+            live_env = host.find("demo") == std::string::npos &&
+                       host.find("Demo") == std::string::npos;
+        }
+        const bool stub_venue = (cfg.order_venue == "stub" ||
+                                 cfg.order_venue.empty());
+        if (live_env && stub_venue) {
+            std::printf(
+                "FATAL config: LIVE mode (host '%s') with order_venue='%s' "
+                "uses the synthetic stub (no real orders). Set order_venue to "
+                "'ea' or 'cfixapi' for live, or use mode cfix-demo for offline.\n",
+                (cfg.mode == "hftfeed" ? cfg.hftfeed_host : cfg.cfix_host)
+                    .c_str(),
+                cfg.order_venue.c_str());
+            return 2;
+        }
+    }
+
     // Wrap executors: orders dispatch by venue_id (TwoLeg broker A/B), report
     // drains round-robin all members. Single-venue setups see no difference.
     multi.set_fallback(venue);
