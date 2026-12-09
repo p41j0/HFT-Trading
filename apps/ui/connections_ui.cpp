@@ -5308,7 +5308,16 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         "leading (0 = off). O(1).");
                 }
 
-                // --- shared governance ---
+                // --- shared governance (advanced; hidden by default) ---
+                static bool bl_advanced = false;
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (ImGui::Checkbox("Advanced##bl_adv", &bl_advanced))
+                    prefs.dirty = prefs.dirty; // UI-only toggle
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled(bl_advanced ? "(showing all)"
+                                                : "(essentials only)");
+                if (bl_advanced) {
                 num("Min hold (s)", &cur.min_hold_sec, "%.2f",
                     "Minimum time before a TP-style exit may fire.");
                 num("Rand close from (s)", &cur.random_close_from_sec, "%.2f",
@@ -5379,6 +5388,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     "%.2f", "Hold exit while fast spread >= N x its average.");
                 num("Exit slow spike x", &cur.exit_max_slow_spread_ratio,
                     "%.2f", "Hold exit while slow spread >= N x its average.");
+                } // bl_advanced
 
                 // Exit mode: list only the modes valid for this strategy so an
                 // operator cannot pick a TwoLeg-only mode on a OneLeg book.
@@ -5427,6 +5437,43 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             else
                 notice("baseline reloaded from " + resolved);
         }
+        ImGui::SameLine();
+        // Explicit save: write strategy_override.ini now (same file START
+        // writes) so the preset persists without starting the engine.
+        if (ImGui::Button("Save preset##bl_save")) {
+            std::string ov_path, save_err;
+            if (!write_strategy_override(resolved, prefs.baseline, &ov_path,
+                                        &save_err))
+                notice("save failed: " + save_err);
+            else
+                notice("preset saved to " + ov_path);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Write the current per-symbol values to "
+                              "strategy_override.ini (persists across restart). "
+                              "START also writes this file; this button does it "
+                              "without launching the engine.");
+
+        // One-click presets for the symbol's asset class, so trading EURUSD vs
+        // XAUUSD does not require filling every point-scaled field by hand.
+        ImGui::TextDisabled("Apply asset-class preset to this symbol:");
+        ImGui::SameLine();
+        const auto apply_class = [&](const char* label, double gap,
+                                     double spread, double tp, double sl) {
+            if (ImGui::SmallButton(label)) {
+                SymbolBaseline& t = prefs.baseline.symbols[canonical];
+                t.min_gap_points = gap;
+                t.max_spread_points = spread;
+                t.tp_points = tp;
+                t.sl_points = sl;
+                prefs.dirty = true;
+            }
+            ImGui::SameLine();
+        };
+        apply_class("Forex (EURUSD/GBP…)", 8, 15, 40, 80);
+        apply_class("Gold (XAUUSD)", 30, 150, 150, 600);
+        apply_class("Crypto (BTC/ETH)", 300, 2000, 800, 2000);
+        ImGui::NewLine();
         if (!prefs.baseline.enabled)
             text_colored(kMuted,
                          "Baseline override is off: START uses the config file unchanged.");
