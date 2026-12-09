@@ -42,5 +42,5 @@
   "sl_points": 7.0,
   "max_runtime_sec": 5,
   "stale_limit_sec": 5.0,
-  "EURUSD.engines": "ml_alpha"
+  "EURUSD.engines": "momentum"
 }

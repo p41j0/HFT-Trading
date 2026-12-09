@@ -3416,55 +3416,35 @@ int main(int argc, char** argv) {
             }
 
 
+            // Only cross-venue strategies remain. Single-venue reversion
+            // strategies (meanrev/rangefade/microrev/vwaprev/imbalance) do not
+            // trade a price DIFFERENCE, so they are retired from dispatch; the
+            // classes stay for unit/roadmap tests. ml_alpha is retired as an
+            // entry (ML is a cross-venue GATE via <SYM>.ml_gate_model). hidden
+            // is consolidated into momentum; leadlag aliases momentum.
+            if (stype == "meanrev" || stype == "rangefade" ||
+                stype == "microrev" || stype == "vwaprev" ||
+                stype == "imbalance" || stype == "hidden") {
+                std::printf("FATAL config: %s.engines='%s' is retired (does not "
+                            "exploit a cross-venue price difference). Use "
+                            "'momentum' (fast vs slow) or 'twoleg' (A vs B).\n",
+                            nm.c_str(), stype.c_str());
+                return 2;
+            }
+            if (stype == "leadlag") {
+                // leadlag == momentum conceptually (fast vs slow mid gap).
+                // Aliased by mapping to momentum in the dispatch below.
+                std::printf("note: %s.engines='leadlag' -> momentum (alias)\n",
+                            nm.c_str());
+            }
+
             if (stype == "ml_alpha") {
-                const std::string model_path = resolve_ml_model_path(cfg.raw, nm);
-                OnnxStatus onnx{};
-                const MlModel model = load_model(model_path, &onnx);
-                if (onnx.fell_back)
-                    std::printf("ml WARNING: %s fell back to JSON (%s); "
-                                "build with -DHFT_ENABLE_ONNX=ON for production\n",
-                                model_path.c_str(), onnx.detail.c_str());
-                // M2: a model with <6 weights was trained for the old feature
-                // layout; refuse it (exit 2) instead of silently mapping old
-                // x3=direction onto the new x3=7-tick momentum.
-                if (model.valid() && model.w.size() < 6) {
-                    std::printf("FATAL config: %sml_model '%s' has %zu "
-                                "weights; the 6-feature layout needs >=6 "
-                                "(retrain)\n",
-                                pf.c_str(), model_path.c_str(),
-                                model.w.size());
-                    return 2;
-                }
-                const std::int64_t win_i = static_cast<std::int64_t>(std::llround(
-                    lookup_num(cfg.raw, pf + "window", 32)));
-                // M1 gap-convergence label (per symbol; default OFF for
-                // backward compatibility — the PnL label stays in effect until
-                // opted in). When <SYM>.ml_gap_horizon_ticks > 0, a signal is
-                // labelled +1 if the deviation from the rolling mean contracts
-                // by <SYM>.ml_gap_label_points within that many ticks, else -1;
-                // the PnL label at close is then skipped.
-                const std::size_t ml_horizon = static_cast<std::size_t>(
-                    std::max<std::int64_t>(0, static_cast<std::int64_t>(
-                        std::llround(lookup_num(
-                            cfg.raw, pf + "ml_gap_horizon_ticks", 0.0)))));
-                const std::int64_t ml_gap_pts = static_cast<std::int64_t>(
-                    std::llround(lookup_num(cfg.raw,
-                                            pf + "ml_gap_label_points", 1.0)));
-                // M5: optional per-symbol Kalman smoothing of the mid feeding
-                // the features (q/r in point^2; both 0 = off, the default).
-                const double ml_kq = lookup_num(cfg.raw, pf + "kalman_q", 0.0);
-                const double ml_kr = lookup_num(cfg.raw, pf + "kalman_r", 0.0);
-                e->strat = std::make_unique<MlAlphaStrategy>(
-                    cfg.slow_venue_id, nm.c_str(), sym_point_px, model, lot_i,
-                    static_cast<std::size_t>(win_i > 0 ? win_i : 32),
-                    ml_horizon, ml_gap_pts, ml_kq, ml_kr);
-                std::printf("strategy [%s] ml_alpha win=%lld lot=%s model=%s "
-                            "gap_label(horizon=%zu,pts=%lld) kalman(q=%.3g,"
-                            "r=%.3g)\n",
-                            e->name.c_str(), static_cast<long long>(win_i),
-                            lots_to_string(lot_i).c_str(), model_path.c_str(),
-                            ml_horizon, static_cast<long long>(ml_gap_pts),
-                            ml_kq, ml_kr);
+                // Retired as an entry strategy: ML is a cross-venue GATE now.
+                std::printf("FATAL config: %s.engines='ml_alpha' is retired as "
+                            "an entry strategy. Use momentum/twoleg and attach "
+                            "ML via %s.ml_gate_model.\n",
+                            nm.c_str(), nm.c_str());
+                return 2;
             } else if (stype == "hidden") {
                 const auto& hp = hidden_plans[nm];
                 e->strat = std::make_unique<OneLegHiddenStrategy>(
@@ -3609,14 +3589,20 @@ int main(int argc, char** argv) {
                             lots_to_string(lot_i).c_str(),
                             static_cast<long long>(e->exit_dev));
             } else if (stype == "leadlag") {
-                e->strat = std::make_unique<LeadLagStrategy>(
-                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(), sym_point_px,
-                    gap_i, spread_i, lot_i,
-                    static_cast<int>(lookup_num(cfg.raw, pf + "confirm_ticks", 3)));
-                std::printf("strategy [%s] leadlag fast=v%u slow=v%u gap=%lld confirm=%.0f\n",
-                            e->name.c_str(), cfg.fast_venue_id, cfg.slow_venue_id,
-                            static_cast<long long>(gap_i),
-                            lookup_num(cfg.raw, pf + "confirm_ticks", 3));
+                // leadlag consolidated into momentum (same fast-vs-slow gap
+                // concept). Keep the config working by building momentum here.
+                const int sig_mode = static_cast<int>(std::llround(lookup_num(
+                    cfg.raw, pf + "signal_mode", cfg.signal_mode)));
+                const double commission_pts = lookup_num(
+                    cfg.raw, pf + "commission_points", cfg.commission_points);
+                auto mo = std::make_unique<MomentumArbitrageStrategy>(
+                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(),
+                    sym_point_px, gap_i, spread_i, lot_i, sig_mode,
+                    commission_pts);
+                e->strat = std::move(mo);
+                std::printf("strategy [%s] leadlag->momentum fast=v%u slow=v%u "
+                            "gap=%lld\n", e->name.c_str(), cfg.fast_venue_id,
+                            cfg.slow_venue_id, static_cast<long long>(gap_i));
             } else if (stype == "rangefade") {
                 e->strat = std::make_unique<RangeFadeStrategy>(
                     cfg.slow_venue_id, nm.c_str(), sym_point_px,

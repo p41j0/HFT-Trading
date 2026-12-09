@@ -4687,13 +4687,14 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         const std::string eng =
             sit != prefs.baseline.symbols.end() ? sit->second.engines : "";
         section_label("STRATEGY TYPE (config-only)");
-        const char* items[] = {"momentum", "meanrev", "ml_alpha"};
+        // Only cross-venue types remain valid (single-venue retired).
+        const char* items[] = {"momentum", "twoleg", "multileg", "leadlag"};
         int cur = 0;
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
             if (eng == items[i]) { cur = i; break; }
         ImGui::BeginDisabled(true); // never editable here
         ImGui::SetNextItemWidth(200);
-        ImGui::Combo("##strategy_type", &cur, items, 3);
+        ImGui::Combo("##strategy_type", &cur, items, 4);
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (eng.empty())

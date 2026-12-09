@@ -22,7 +22,7 @@
   "metrics_port": 9095,
   "persist_ticks": true,
   "ticks_dir": "ticks",
-  "EURUSD.engines": "momentum,ml_alpha",
+  "EURUSD.engines": "momentum",
   "EURUSD.ml_model": "models/eurusd_linear.json",
   "EURUSD.window": "32"
 }
