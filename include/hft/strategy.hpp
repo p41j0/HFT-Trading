@@ -194,6 +194,19 @@ public:
     // flat / no quotes.
     double live_gap_convergence_points() const noexcept;
 
+    // Momentum model. Entry(fast) impulse and exit(reversal) based, rather than
+    // level/TP/SL. All in points over `window_ms`.
+    //  - entry_points: require |fast move| >= this in the trade direction before
+    //    firing (impulse). 0 = off (level-only entry, legacy).
+    //  - exit_points: close the position when fast momentum reverses against it
+    //    by at least this many points (momentum exhausted). 0 = off.
+    void set_momentum(double entry_points, int window_ms, double exit_points);
+    // Fast mid change over the configured window, in points (signed).
+    double fast_momentum_points() const noexcept;
+    // True when fast momentum, measured over the window, opposes the OPEN
+    // position's side by >= `exit_points` (momentum reversal => exit).
+    bool momentum_reversed(double exit_points) const noexcept;
+
 private:
     void evaluate(Nanos now);
 
@@ -233,6 +246,13 @@ private:
     // when the position opened, so convergence can be measured mean-revertibly.
     double        entry_gap_signed_ = 0.0;   // points, sign = position direction
     bool          have_entry_gap_   = false;
+
+    // Momentum model state: rolling fast mid samples for impulse/reversal.
+    struct FastSample { Nanos ts; Px mid; };
+    std::vector<FastSample> fast_hist_;
+    double momentum_entry_points_ = 0.0;
+    double momentum_exit_points_  = 0.0;
+    int    momentum_window_ms_    = 1000;
 };
 
 // S14 MultiLegSpread: one synthetic spread over N broker feeds. All legs are

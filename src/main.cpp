@@ -214,6 +214,11 @@ struct SymbolEngine {
     // exit_gap_widen_points = gap-based stop: cut when the gap widens by this
     // many points against the position (0 = off).
     std::int64_t  exit_gap_widen_points = 0;
+    // Momentum model (OneLeg): entry requires a fast impulse >= entry_points;
+    // exit closes when fast momentum reverses by >= exit_points (over window).
+    double        momentum_entry_points = 0.0;
+    double        momentum_exit_points  = 0.0;
+    int           momentum_window_ms    = 1000;
     bool          tp_sl_anchor_signal = false;
     // L3: rolling accepted->deal window + "broker slow" verdict per engine.
     hft::BlankSpotRing blank_ring{64};
@@ -3351,6 +3356,12 @@ int main(int argc, char** argv) {
             // this many points against the position (per symbol; 0 = off).
             e->exit_gap_widen_points = static_cast<std::int64_t>(std::llround(
                 lookup_num(cfg.raw, pf + "exit_gap_widen_points", 0.0)));
+            e->momentum_entry_points =
+                lookup_num(cfg.raw, pf + "momentum_entry_points", 0.0);
+            e->momentum_exit_points =
+                lookup_num(cfg.raw, pf + "momentum_exit_points", 0.0);
+            e->momentum_window_ms = static_cast<int>(std::llround(
+                lookup_num(cfg.raw, pf + "momentum_window_ms", 1000.0)));
             // M4: if <SYM>.ou_theta is set (>0, 1/ms) and the operator did NOT
             // pin an explicit delay, derive the delay from one OU half-life so
             // the gap-convergence exit waits for the gap to half-close instead
@@ -3644,6 +3655,11 @@ int main(int argc, char** argv) {
                     const auto git = gap_configs.find(nm);
                     if (git != gap_configs.end())
                         mo->configure_gap(git->second);
+                    if (e->momentum_entry_points > 0.0 ||
+                        e->momentum_exit_points > 0.0)
+                        mo->set_momentum(e->momentum_entry_points,
+                                         e->momentum_window_ms,
+                                         e->momentum_exit_points);
                 }
                 std::printf("strategy [%s] momentum gap=%lld spread=%lld lot=%s "
                             "sig_mode=%d commission=%.2fpt point=%.8f(%ddp)\n",
@@ -8888,6 +8904,31 @@ int main(int argc, char** argv) {
                         pair_money_pnl, eng->pair_tp_money,
                         eng->pair_sl_money);
                 }
+                // MOMENTUM EXIT (OneLeg): close when fast momentum reverses
+                // against the position, NOT on a TP/SL price or leg arm. This
+                // is the "exit because momentum ended" semantic.
+                bool momentum_exit_handled = false;
+                if (eng->exit_mode == "momentum") {
+                    auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
+                        eng->strat.get());
+                    if (mo != nullptr) {
+                        pts = pside == Side::Buy ? (px - pent) / eng->point_px
+                                                 : (pent - px) / eng->point_px;
+                        bool rev = mo->momentum_reversed(
+                            eng->momentum_exit_points);
+                        // Optional safety: still honour the gap-based widen
+                        // stop if configured, so a runaway gap is capped.
+                        if (!rev && eng->exit_gap_widen_points > 0)
+                            rev = mo->gap_converged(0.0,
+                                static_cast<double>(eng->exit_gap_widen_points));
+                        exit_now = rev;
+                        if (rev &&
+                            mo->live_gap_convergence_points() < 0.0)
+                            is_sl_exit = true; // adverse => bypass hold
+                        momentum_exit_handled = true;
+                    }
+                }
+                if (!momentum_exit_handled) {
                 if (eng->exit_mode == "combined_gap") {
                     // per-leg profit points arm the pair exit (MaxTP/SL —
                     // latch: once armed, the pair is held until the combined
@@ -8930,6 +8971,7 @@ int main(int argc, char** argv) {
                     // bypassed for it (TP still waits for MinOrderTime).
                     if (pts <= -eff_sl) is_sl_exit = true;
                 }
+                } // !momentum_exit_handled
                 // A4: gap-convergence exit (TP-style; follows hold, never
                 // blocks SL). Requires the configured start delay to elapse.
                 // For OneLeg this measures the LIVE fast-vs-slow gap (slow

@@ -259,9 +259,45 @@ int main() {
         CHECK(s.gap_converged(0.0, 40.0)); // widen stop triggers
     }
 
-    // 3c-ratio. Adaptive spread-spike guard: a live spread >= ratio x its
-    // rolling average blocks the entry, on ANY symbol scale (ratio not points).
-    // Tested on GapEngine directly so the block is deterministic.
+    // 3c-momo. Momentum model: entry requires a fast impulse >= entry_points;
+    // exit fires only on a momentum reversal, not on a price TP/SL.
+    {
+        MomentumArbitrageStrategy s(1, 2, "EURUSD", 1000, 5, 200, 1, 0, 0.0);
+        s.set_momentum(/*entry*/10.0, /*window_ms*/100000, /*exit*/8.0);
+        // Slow steady; fast flat then jumps up 30 pt -> positive impulse.
+        s.on_tick(make_tick(2, 108450000, 108452000));
+        s.on_tick(make_tick(1, 108460000, 108462000)); // fast flat-ish
+        (void)s.poll_signal();
+        // Static large gap with NO impulse direction yet: fast barely moved
+        // over the window, so momentum gate should still allow once it moves.
+        // Now an impulse: fast rises 30 pt.
+        s.on_tick(make_tick(1, 108490000, 108492000));
+        const auto sig = s.poll_signal();
+        CHECK(sig.has_value());
+        if (sig) CHECK(sig->side == Side::Buy);
+        CHECK(s.fast_momentum_points() > 10.0);
+
+        // Open long; a continued up move is NOT a reversal.
+        s.set_position_aware(true);
+        s.on_position(1);
+        s.on_tick(make_tick(1, 108500000, 108502000)); // still up
+        CHECK(!s.momentum_reversed(8.0));
+        // Fresh window (clear history) then a pure down move = reversal.
+        s.set_momentum(0.0, 100000, 0.0); // clears fast_hist_
+        s.set_momentum(10.0, 100000, 8.0);
+        s.on_tick(make_tick(1, 108500000, 108502000)); // start of window
+        s.on_tick(make_tick(1, 108480000, 108482000)); // down ~18 pt
+        CHECK(s.momentum_reversed(8.0));
+        // For a short position, the opposite (up) move is the reversal.
+        s.on_position(-1);
+        s.set_momentum(0.0, 100000, 0.0);
+        s.set_momentum(10.0, 100000, 8.0);
+        s.on_tick(make_tick(1, 108480000, 108482000));
+        s.on_tick(make_tick(1, 108495000, 108497000)); // up ~13 pt
+        CHECK(s.momentum_reversed(8.0));
+    }
+
+
     {
         hft::GapEngine g;
         hft::GapEngineConfig gc{};

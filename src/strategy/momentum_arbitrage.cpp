@@ -71,6 +71,16 @@ void MomentumArbitrageStrategy::on_tick(const TickData& tick) {
             fast_ = tick;
             have_fast_ = true;
             updated = true;
+            // Momentum: record the fast mid for impulse/reversal measurement.
+            if (momentum_window_ms_ > 0) {
+                const Px fm = (fast_.bid + fast_.ask) / 2;
+                fast_hist_.push_back({now, fm});
+                const Nanos cutoff =
+                    now - static_cast<Nanos>(momentum_window_ms_) * 1000000LL;
+                while (!fast_hist_.empty() && fast_hist_.front().ts < cutoff)
+                    fast_hist_.erase(fast_hist_.begin());
+                if (fast_hist_.size() > 4096) fast_hist_.erase(fast_hist_.begin());
+            }
         }
     } else if (tick.venue_id == slow_venue_) {
         if (gap_.accept_slow(tick, now, point_px_)) {
@@ -122,6 +132,16 @@ void MomentumArbitrageStrategy::evaluate(Nanos now) {
     if (slow_spread_points > max_spread_points_) return;
 
     if (!g.buy_ok && !g.sell_ok) return;
+
+    // Momentum entry gate (when enabled): the gap must be opening BECAUSE the
+    // fast venue is moving, not merely a static level. Buy requires fast moving
+    // up >= entry_points over the window; sell requires fast moving down.
+    if (momentum_entry_points_ > 0.0) {
+        const double mo = fast_momentum_points();
+        const bool buy_ok  = g.buy_ok && mo >= momentum_entry_points_;
+        const bool sell_ok = g.sell_ok && mo <= -momentum_entry_points_;
+        if (!buy_ok && !sell_ok) return;
+    }
 
     Signal sig{};
     std::strncpy(sig.symbol, symbol_, sizeof(sig.symbol) - 1);
@@ -210,6 +230,32 @@ bool MomentumArbitrageStrategy::gap_converged(double converge_points,
         return true; // slow caught up by >= converge_points: take it
     if (widen_points > 0.0 && conv <= -widen_points)
         return true; // gap widened adversely by >= widen_points: cut it
+    return false;
+}
+
+void MomentumArbitrageStrategy::set_momentum(double entry_points,
+                                             int window_ms,
+                                             double exit_points) {
+    momentum_entry_points_ = entry_points > 0.0 ? entry_points : 0.0;
+    momentum_exit_points_  = exit_points > 0.0 ? exit_points : 0.0;
+    momentum_window_ms_    = window_ms > 0 ? window_ms : 1000;
+    if (momentum_entry_points_ <= 0.0 && momentum_exit_points_ <= 0.0)
+        fast_hist_.clear();
+}
+
+double MomentumArbitrageStrategy::fast_momentum_points() const noexcept {
+    if (fast_hist_.size() < 2) return 0.0;
+    const Px first = fast_hist_.front().mid;
+    const Px last  = fast_hist_.back().mid;
+    return static_cast<double>(last - first) / static_cast<double>(point_px_);
+}
+
+bool MomentumArbitrageStrategy::momentum_reversed(double exit_points) const noexcept {
+    if (exit_points <= 0.0 || !pos_side_.has_value()) return false;
+    const double mo = fast_momentum_points();
+    // Reversal = fast now moving OPPOSITE to the position by >= exit_points.
+    if (pos_side_ == Side::Buy) return mo <= -exit_points;
+    if (pos_side_ == Side::Sell) return mo >= exit_points;
     return false;
 }
 

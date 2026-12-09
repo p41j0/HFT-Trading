@@ -47,6 +47,10 @@ struct SymbolBaseline {
     double      close_gap_points = 0.0;
     double      close_gap_start_delay_ms = 0.0;
     double      exit_gap_widen_points = 0.0;   // OneLeg gap-based SL (0=off)
+    // Momentum model (OneLeg): entry impulse / exit reversal, points.
+    double      momentum_entry_points = 0.0;
+    double      momentum_exit_points = 0.0;
+    int         momentum_window_ms = 1000;
     std::string tp_sl_anchor = "entry";        // entry|signal
     // Adaptive spread-spike guard (scale-free ratio vs rolling average spread).
     // 0 = off. Entry 3x / exit 5x by default (engine defaults).

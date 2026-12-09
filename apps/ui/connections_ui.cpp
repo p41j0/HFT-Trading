@@ -283,6 +283,8 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "close_gap_start_delay_ms")
             return &s.close_gap_start_delay_ms;
         if (n == "exit_gap_widen_points") return &s.exit_gap_widen_points;
+        if (n == "momentum_entry_points") return &s.momentum_entry_points;
+        if (n == "momentum_exit_points") return &s.momentum_exit_points;
         if (n == "gap_max_fast_spread_ratio") return &s.max_fast_spread_ratio;
         if (n == "gap_max_slow_spread_ratio") return &s.max_slow_spread_ratio;
         if (n == "gap_exit_max_fast_spread_ratio")
@@ -294,6 +296,7 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
     const auto integer = [&](const char* name) -> const int* {
         const std::string n(name);
         if (n == "signal_mode") return &s.signal_mode;
+        if (n == "momentum_window_ms") return &s.momentum_window_ms;
         if (n == "window") return &s.window;
         if (n == "pair_slots") return &s.pair_slots;
         return nullptr;
@@ -508,6 +511,12 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
                        cfg.close_gap_start_delay_ms);
         sb.exit_gap_widen_points =
             lookup_num(cfg.raw, prefix + "exit_gap_widen_points", 0.0);
+        sb.momentum_entry_points =
+            lookup_num(cfg.raw, prefix + "momentum_entry_points", 0.0);
+        sb.momentum_exit_points =
+            lookup_num(cfg.raw, prefix + "momentum_exit_points", 0.0);
+        sb.momentum_window_ms = static_cast<int>(std::llround(lookup_num(
+            cfg.raw, prefix + "momentum_window_ms", 1000.0)));
         sb.tp_sl_anchor = lookup_str(cfg.raw, prefix + "tp_sl_anchor",
                                      cfg.tp_sl_anchor);
         sb.max_fast_spread_ratio = lookup_num(
@@ -620,6 +629,11 @@ bool write_strategy_override(const std::string& cfg_path,
              << format_number(sb.close_gap_start_delay_ms) << "\n"
              << sym << ".exit_gap_widen_points="
              << format_number(sb.exit_gap_widen_points) << "\n"
+             << sym << ".momentum_entry_points="
+             << format_number(sb.momentum_entry_points) << "\n"
+             << sym << ".momentum_exit_points="
+             << format_number(sb.momentum_exit_points) << "\n"
+             << sym << ".momentum_window_ms=" << sb.momentum_window_ms << "\n"
              << sym << ".gap_max_fast_spread_ratio="
              << format_number(sb.max_fast_spread_ratio) << "\n"
              << sym << ".gap_max_slow_spread_ratio="
@@ -5135,9 +5149,9 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                  prefs.baseline.symbols.count(prefs.baseline.symbol) != 0)
                     ? prefs.baseline.symbols[prefs.baseline.symbol]
                     : fallback;
-            const char* modes[] = {"combined_gap", "at_mean", "tpsl"};
+            const char* modes[] = {"combined_gap", "at_mean", "tpsl", "momentum"};
             int mode_index = 0;
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < 4; ++i)
                 if (cur.exit_mode == modes[i]) mode_index = i;
 
             // P4 source badge: append cfg/risk/override after a field label.
@@ -5424,6 +5438,41 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 ImGui::InputDouble("##bl_gap_widen",
                                    &cur.exit_gap_widen_points,
                                    0.0, 0.0, "%.2f");
+
+                // Momentum model (OneLeg): entry impulse / exit reversal (pt).
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Momentum entry (pt)");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Require fast to move >= this many points "
+                                      "in the trade direction before entry "
+                                      "(impulse; 0 = off).");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_mom_entry",
+                                   &cur.momentum_entry_points,
+                                   0.0, 0.0, "%.2f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Momentum exit (pt)");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Close when fast momentum reverses against "
+                                      "the position by this many points (exit "
+                                      "because momentum ended; 0 = off).");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputDouble("##bl_mom_exit",
+                                   &cur.momentum_exit_points,
+                                   0.0, 0.0, "%.2f");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Momentum window (ms)");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputInt("##bl_mom_win", &cur.momentum_window_ms, 0, 0);
                 ImGui::TableSetColumnIndex(2);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("Exit anchor");

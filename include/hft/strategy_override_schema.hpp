@@ -28,7 +28,7 @@ struct OverrideField {
 };
 
 inline constexpr const char* kExitModeValues[] = {
-    "combined_gap", "at_mean", "tpsl"};
+    "combined_gap", "at_mean", "tpsl", "momentum"};
 inline constexpr const char* kEntryOrderTypeValues[] = {
     "market", "limit", "stop", "postonly"};
 inline constexpr const char* kTpSlAnchorValues[] = {"entry", "signal"};
@@ -60,7 +60,7 @@ inline constexpr OverrideField kOverrideFields[] = {
     {"pair_slots", OverrideKind::Number, 1.0, 8.0, true, nullptr, 0},
     {"entry_limit_offset_points", OverrideKind::Number, 0.0, 1e6, false,
      nullptr, 0},
-    {"exit_mode", OverrideKind::Enum, 0.0, 0.0, false, kExitModeValues, 3},
+    {"exit_mode", OverrideKind::Enum, 0.0, 0.0, false, kExitModeValues, 4},
     {"entry_order_type", OverrideKind::Enum, 0.0, 0.0, false,
      kEntryOrderTypeValues, 4},
     // E1: A3/A4 exit knobs, now per symbol (fallback to global cfg.*).
@@ -69,6 +69,10 @@ inline constexpr OverrideField kOverrideFields[] = {
     {"close_gap_start_delay_ms", OverrideKind::Number, 0.0, 600000.0, false,
      nullptr, 0},
     {"exit_gap_widen_points", OverrideKind::Number, 0.0, 1e6, false, nullptr,
+     0},
+    {"momentum_entry_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"momentum_exit_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"momentum_window_ms", OverrideKind::Number, 0.0, 600000.0, true, nullptr,
      0},
     {"tp_sl_anchor", OverrideKind::Enum, 0.0, 0.0, false, kTpSlAnchorValues, 2},
     // Adaptive spread-spike guard (ratio to rolling average spread; 0 = off).
