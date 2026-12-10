@@ -4501,14 +4501,14 @@ int main(int argc, char** argv) {
     // mode cfix/twoleg/hftfeed with a non-demo host. Demo/replay/udp may keep
     // the stub (offline pipeline).
     {
+        const std::string& live_host = (cfg.mode == "hftfeed")
+                                           ? cfg.hftfeed_host
+                                           : cfg.cfix_host;
         bool live_env = false;
         if (cfg.mode == "cfix" || cfg.mode == "twoleg" ||
             cfg.mode == "hftfeed") {
-            const std::string& host = (cfg.mode == "hftfeed")
-                                          ? cfg.hftfeed_host
-                                          : cfg.cfix_host;
-            live_env = host.find("demo") == std::string::npos &&
-                       host.find("Demo") == std::string::npos;
+            live_env = live_host.find("demo") == std::string::npos &&
+                       live_host.find("Demo") == std::string::npos;
         }
         // MP-01 + MP-02: only real order venues may run LIVE. The default
         // venue is the synthetic MarketFokGateway (stub) used for ANY
@@ -4541,7 +4541,8 @@ int main(int argc, char** argv) {
         const bool tok_missing = (ea_tok == nullptr || ea_tok[0] == '\0');
         const char* opt_out = std::getenv("EA_ALLOW_NO_AUTH");
         const bool no_auth_ok = (opt_out != nullptr && opt_out[0] == '1');
-        if (live_env && ea_venue_used && tok_missing && !no_auth_ok) {
+        if (hft::ea_live_auth_missing(cfg.mode, live_host, cfg.order_venue,
+                                      !tok_missing, no_auth_ok)) {
             std::printf(
                 "FATAL config: LIVE EA venue with no EA_AUTH_TOKEN. The EA "
                 "bridge would accept ANY local client's orders. Set the "

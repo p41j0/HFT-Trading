@@ -541,4 +541,23 @@ inline bool select_config_symbol(const std::vector<std::string>& symbols,
     return false;
 }
 
+// MP-03 / fail-closed: a LIVE EA venue must carry EA_AUTH_TOKEN unless the
+// operator explicitly opts out with EA_ALLOW_NO_AUTH=1. "LIVE" is the same
+// definition the engine uses at startup: cfix/twoleg/hftfeed with a host that
+// is not clearly a demo host. Single source of truth so the UI's pre-START
+// check and the engine's startup guard cannot drift apart.
+inline bool ea_live_auth_missing(const std::string& mode,
+                                 const std::string& host,
+                                 const std::string& order_venue,
+                                 bool token_present,
+                                 bool allow_no_auth) {
+    if (order_venue != "ea") return false;
+    if (token_present) return false;
+    if (allow_no_auth) return false;
+    if (mode != "cfix" && mode != "twoleg" && mode != "hftfeed")
+        return false;
+    return host.find("demo") == std::string::npos &&
+           host.find("Demo") == std::string::npos;
+}
+
 } // namespace hft

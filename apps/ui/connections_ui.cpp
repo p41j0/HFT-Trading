@@ -80,6 +80,7 @@ struct EngineChild {
     std::string   log_path;
     std::string   command;
     std::string   status;
+    std::string   fatal;  // last FATAL line from the child log, if it exited
 };
 
 ProfileStore                g_store;
@@ -1000,6 +1001,55 @@ void poll_fix_logon_probe() {
 }
 
 
+bool env_present(const char* name) {
+    char* v = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&v, &len, name) != 0) return false;
+    const bool present = v != nullptr && v[0] != '\0';
+    std::free(v);
+    return present;
+}
+
+bool env_is_one(const char* name) {
+    char* v = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&v, &len, name) != 0) return false;
+    const bool one = v != nullptr && v[0] == '1';
+    std::free(v);
+    return one;
+}
+
+// The engine writes its startup diagnostics to the UI-owned log. When it exits
+// non-zero, surface the FATAL line in the panel so "START did nothing" is not
+// mistaken for a UI failure.
+std::string last_fatal_line(const std::string& path) {
+    if (path.empty()) return {};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::string line;
+    std::string fatal;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find("FATAL") != std::string::npos) fatal = line;
+    }
+    return fatal;
+}
+
+// Pre-START mirror of the engine's MP-03 guard. Returns an actionable block
+// message, or an empty string when the launch may proceed.
+std::string ea_auth_start_block(const std::string& mode,
+                                const std::string& host,
+                                const std::string& order_venue) {
+    if (!hft::ea_live_auth_missing(mode, host, order_venue,
+                                   env_present("EA_AUTH_TOKEN"),
+                                   env_is_one("EA_ALLOW_NO_AUTH")))
+        return {};
+    return "LIVE EA venue needs EA_AUTH_TOKEN (set it in the environment that "
+           "launches hft_ui.exe, matching the EA InpAuthToken), or set "
+           "EA_ALLOW_NO_AUTH=1 explicitly. For demo testing, use a demo "
+           "host/profile (e.g. the Demo cTrade profile).";
+}
+
 void poll_child() {
     if (g_child.process == nullptr) {
         g_child.running = false;
@@ -1017,6 +1067,8 @@ void poll_child() {
     g_child.running = false;
     g_child.exit_code = code;
     g_child.status = status;
+    g_child.fatal = code != 0 ? last_fatal_line(g_child.log_path)
+                              : std::string{};
     CloseHandle(g_child.process);
     g_child.process = nullptr;
 }
@@ -3599,6 +3651,10 @@ struct ConfigSymbolInfo {
     std::vector<std::string> symbols;
     std::vector<std::string> cfix_ids;
     std::string symbol_suffixes;  // curated broker suffixes ("m,ecn,pro")
+    std::string order_venue;
+    // Effective engine "live" host before a profile override: cfix_host, or
+    // hftfeed_host for mode hftfeed. Used by the MP-03 pre-START check.
+    std::string live_host;
     std::uint32_t slow_venue_id = 2;  // venue id of the EA/exec terminal (leg A)
 };
 
@@ -3628,6 +3684,9 @@ const ConfigSymbolInfo& config_symbol_info(const std::string& path) {
         cached.symbols = split_list(cfg.symbols);
         cached.cfix_ids = split_list(cfg.cfix_symbol);
         cached.symbol_suffixes = lookup_str(cfg.raw, "symbol_suffixes", "");
+        cached.order_venue = cfg.order_venue;
+        cached.live_host =
+            cfg.mode == "hftfeed" ? cfg.hftfeed_host : cfg.cfix_host;
     cached.slow_venue_id = cfg.slow_venue_id;
     }
     return cached;
@@ -3757,6 +3816,17 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
                 for (std::size_t i = 0; i < unknown.size() && i < 6; ++i)
                     msg += " " + unknown[i];
                 notice(msg);
+            }
+            const std::string effective_host =
+                (prefs.strategy == 0 && ctrade != nullptr)
+                    ? ctrade->host
+                    : (pre.mode == "hftfeed" ? pre.hftfeed_host
+                                             : pre.cfix_host);
+            const std::string auth_block =
+                ea_auth_start_block(pre.mode, effective_host, pre.order_venue);
+            if (!auth_block.empty()) {
+                if (error != nullptr) *error = auth_block;
+                return false;
             }
         }
     }
@@ -3921,6 +3991,7 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     g_child.log_path = log_path;
     g_child.command = command;
     g_child.status = "starting ...";
+    g_child.fatal.clear();
     g_stop_requested_ns = 0;
     return true;
 }
@@ -4932,6 +5003,20 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         text_colored(kMutedFg, "ENGINE OFFLINE");
     }
 
+    // MP-03 pre-START: refuse a LIVE EA launch without a token before spawning
+    // the engine, and tell the operator exactly what to set. The engine would
+    // exit 2 with the same guard; blocking here keeps "START did nothing" from
+    // looking like a UI failure.
+    std::string ea_auth_block;
+    if (!observer && !engine_live && g_child.process == nullptr &&
+        sym_info.loaded && sym_info.order_venue == "ea" &&
+        (!one_leg || c != nullptr)) {
+        const std::string& effective_host =
+            (one_leg && c != nullptr) ? c->host : sym_info.live_host;
+        ea_auth_block = ea_auth_start_block(sym_info.mode, effective_host,
+                                            sym_info.order_venue);
+    }
+
     std::string block;
     std::string baseline_block;
     if (!resolved.empty() && prefs.baseline.enabled) {
@@ -4968,6 +5053,8 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
         block = "Select and Save a cTrade profile first.";
     else if (one_leg && c != nullptr && c->password.empty())
         block = "cTrade password is empty; edit the profile and Save.";
+    else if (!ea_auth_block.empty())
+        block = ea_auth_block;
     else if (!baseline_block.empty())
         block = baseline_block;
     else if (resolved.empty())
@@ -5044,6 +5131,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 g_child.process = nullptr;
                 g_child.running = false;
                 g_child.status = "force terminated by UI";
+                g_child.fatal.clear();
                 g_stop_requested_ns = 0;
                 notice("engine child force terminated");
             }
@@ -5060,7 +5148,9 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
     }
 
     if (!block.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
         text_colored(kWarn, block);
+        ImGui::PopTextWrapPos();
     } else if (!resolved.empty() && prefs.baseline.loaded) {
         ImGui::SameLine();
         char baseline_note[160] = {};
@@ -5514,6 +5604,11 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             ImGui::TextDisabled("log: %s", g_child.log_path.c_str());
         if (!g_child.command.empty())
             ImGui::TextDisabled("argv: %s", g_child.command.c_str());
+        if (!g_child.fatal.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            text_colored(kNegative, "Last FATAL: " + g_child.fatal);
+            ImGui::PopTextWrapPos();
+        }
     }
     if (!meta_fresh) {
         ImGui::TextDisabled(has_meta ? "Engine metadata is stale."

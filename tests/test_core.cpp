@@ -5314,6 +5314,32 @@ int main() {
         CHECK(resolve_symbol_point_px(std::nan("")) == 0);
     }
 
+    // 44b2. MP-03 pre-START guard: a LIVE EA venue needs EA_AUTH_TOKEN unless
+    // the operator opts out. The helper is shared by the UI preflight and the
+    // engine startup guard so the two cannot drift.
+    {
+        CHECK(ea_live_auth_missing("cfix", "live.cfixapi.com", "ea", false,
+                                   false));
+        CHECK(ea_live_auth_missing("cfix", "trade.example.com", "ea", false,
+                                   false));
+        CHECK(ea_live_auth_missing("twoleg", "live.cfixapi.com", "ea", false,
+                                   false));
+        CHECK(ea_live_auth_missing("hftfeed", "fix-server.hftfeed.com", "ea",
+                                   false, false));
+        CHECK(!ea_live_auth_missing("cfix", "demo.cfixapi.com", "ea", false,
+                                    false));
+        CHECK(!ea_live_auth_missing("cfix", "Demo.cfixapi.com", "ea", false,
+                                    false));
+        CHECK(!ea_live_auth_missing("cfix", "live.cfixapi.com", "ea", true,
+                                    false));
+        CHECK(!ea_live_auth_missing("cfix", "live.cfixapi.com", "ea", false,
+                                    true));
+        CHECK(!ea_live_auth_missing("cfix", "live.cfixapi.com", "cfixapi",
+                                    false, false));
+        CHECK(!ea_live_auth_missing("replay", "live.cfixapi.com", "ea", false,
+                                    false));
+    }
+
     // 44c. Security List (35=y) parser: single pass, id->name de-duplicated by
     // SecurityID, gated on 560==0. Guards F2-M1 (no duplicate growth) and
     // F2-M2 (one parse). Uses the same SOH-separated wire form the session sees.
