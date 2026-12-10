@@ -9,6 +9,7 @@
       *.dll                       (app-local VC++ CRT + D3DCompiler_47 for UI)
       vc_redist.x64.exe           (only with -WithRedistributable)
       assets/ config/ models/ connectors/ tools/ state/ logs/ ticks/
+      third_party/ca-bundle.crt   (TLS trust store; required by live TLS)
       scripts/                    (install-service.ps1, uninstall-service.ps1,
                                    run-engine.ps1, README)
       README-PORTABLE.md
@@ -113,6 +114,18 @@ Copy-Dir (Join-Path $root "config")     "config"
 Copy-Dir (Join-Path $root "models")     "models"
 Copy-Dir (Join-Path $root "connectors") "connectors"
 Copy-Dir (Join-Path $root "tools")      "tools"
+# TLS trust store: the engine resolves third_party/ca-bundle.crt relative to
+# the CWD (C:\hft). Without this file every TLS venue fails at handshake
+# ("CA bundle parse failed") while plain TCP still works.
+$caSrc = Join-Path $root "third_party\ca-bundle.crt"
+if (Test-Path $caSrc) {
+  $caDst = Join-Path $stage "third_party"
+  New-Item -ItemType Directory -Path $caDst -Force | Out-Null
+  Copy-Item $caSrc (Join-Path $caDst "ca-bundle.crt") -Force
+  Write-Host "Bundled third_party/ca-bundle.crt"
+} else {
+  Write-Warning "third_party/ca-bundle.crt missing; TLS venues will fail on the target"
+}
 if (Test-Path (Join-Path $root "PRODUCTION_READINESS.md")) {
   Copy-Item (Join-Path $root "PRODUCTION_READINESS.md") $stage
 }
@@ -205,6 +218,7 @@ headless on a VPS; the UI (hft_ui.exe) is optional and needs a desktop session.
 - connectors/mt5/        MT5 Expert Advisors + tick exporter (copy into MT5).
 - tools/                 Python helpers (align_streams, train_pair, zticks_export...).
 - scripts/               install-service.ps1, uninstall-service.ps1, run-engine.ps1.
+- third_party/           ca-bundle.crt (TLS trust store; required by live TLS).
 - state/ logs/ ticks/    Created/used at runtime.
 
 ## Why the DLLs are bundled (app-local)
@@ -222,6 +236,13 @@ VC++ 2015-2022 x64 Redistributable (vc_redist.x64.exe) and re-copy, or use
 - Python 3.8+ ONLY for the offline tools (ML Lab / tick export); not needed to
   trade.
 - Network: outbound to your broker/cFIX host; EA bridge is loopback 127.0.0.1.
+- MT5 terminals on the SAME host as the engine: enable **Algo Trading**, and in
+  Tools -> Options -> Expert Advisors add `127.0.0.1` to
+  **Allow WebRequest for listed URL**. Without the whitelist the EAs fail with
+  err 4014 and the EA bridge stays disconnected.
+- Keep `third_party/ca-bundle.crt` next to `hft_mvp.exe`'s working directory
+  (`C:\hft\third_party`). Override with `HFT_CA_BUNDLE` if the file lives
+  elsewhere. Missing CA bundle = TLS handshake failure on live cFIX/cTrader.
 
 ## First run (DEMO) — step by step
 1. Extract the zip to e.g. C:\hft.
@@ -245,7 +266,11 @@ VC++ 2015-2022 x64 Redistributable (vc_redist.x64.exe) and re-copy, or use
      setx EA_AUTH_TOKEN "<token>"        # then open a NEW shell
    (A live EA run without it is refused; EA_ALLOW_NO_AUTH=1 overrides for a
     trusted single-host setup and logs a WARN.)
-3. Validate, then install as a service (headless, auto-restart):
+3. On the same VPS, start MT5, enable Algo Trading, whitelist `127.0.0.1`
+   under Allow WebRequest, then attach `MqlPriceFeeder` (20003) and
+   `MqlTradeExecutor` (21003) to the traded chart. Confirm "CONNECTED" in the
+   Experts log before trusting the SLOW feed.
+4. Validate, then install as a service (headless, auto-restart):
      .\scripts\install-service.ps1 -ConfigPath ..\config\cfix_multiasset_live.json -EaToken "<token>"
    Manage with services.msc or: sc.exe query HFTEngine
    Remove with: .\scripts\uninstall-service.ps1
@@ -255,6 +280,14 @@ VC++ 2015-2022 x64 Redistributable (vc_redist.x64.exe) and re-copy, or use
 - LIVE allows only real venues: ea / cfixapi / fix / ctrader.
 - LIVE EA venue requires EA_AUTH_TOKEN (or explicit EA_ALLOW_NO_AUTH=1).
 - Journal appends are fsync'd (crash durable). Disable with HFT_JOURNAL_SYNC=0.
+
+## Common startup failures
+- `CA bundle parse failed: third_party/ca-bundle.crt` -> copy the bundle to
+  `C:\hft\third_party\ca-bundle.crt` or set `HFT_CA_BUNDLE`.
+- EA log `err 4014` -> add `127.0.0.1` to Allow WebRequest in MT5 Options.
+- EA log `err 5272` -> no engine listener; start the engine first.
+- `EA AUTH FAILED` -> EA `InpAuthToken` differs from `EA_AUTH_TOKEN`.
+- FAST FRESH but SLOW NEVER -> `MqlPriceFeeder` is not attached to 20003.
 
 ## Not production-ready yet
 See PRODUCTION_READINESS.md. Before real money you MUST run (on a DEMO account):
