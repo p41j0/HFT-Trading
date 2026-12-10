@@ -4,11 +4,11 @@
 
 | Item | Nilai |
 |---|---|
-| Status terakhir | Crash-recovery money-path: unit test primitif + dedupe AUDIT; coverage terukur lokal (WSL/gcov) |
-| Sesi selesai | P0-a/b/c (no-go), audit, chunk 3–7, dist, recovery-test+coverage |
-| Artefak terakhir | commit `a320d1c` (fix recovery plan + test money-path; 8/8 ctest) + docs status ini |
-| Commit terakhir yang diperiksa | `a320d1c` |
-| Catatan | Build/ctest 8/8 hijau. Coverage diukur lokal via WSL Ubuntu 22.04 + gcov: **68.05%** total, `recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8% (lihat `PRODUCTION_READINESS.md` G7). `build_recovery_plan` kini dedupe ticket AUDIT (last wins) + abaikan ticket 0. **Gerbang go-live G5–G8 BELUM**: uji DEMO end-to-end, uji restart/crash proses nyata, coverage money-path ≥70%, demo N hari. ML gate NO-GO (gate OFF), ONNX OFF (model linear JSON). |
+| Status terakhir | Verifikasi baseline sesi baru: build `build_verify` Release sukses, ctest 8/8 hijau (tanpa perubahan kode) |
+| Sesi selesai | P0-a/b/c (no-go), audit, chunk 3–7, dist, recovery-test+coverage, verifikasi-baseline |
+| Artefak terakhir | commit `8314a8c` (docs status+coverage) + commit docs STATUS verifikasi ini |
+| Commit terakhir yang diperiksa | `8314a8c` (HEAD `main`, ahead 2 dari `origin/main`/`3b29dc9`) |
+| Catatan | Awal sesi `main` sudah ahead 2 (`a320d1c`, `8314a8c`), belum di-push; `cmake`/`ctest` tak di PATH, dipakai VS 2022 BuildTools. Build/ctest 8/8 hijau. Coverage terukur lokal via WSL Ubuntu 22.04 + gcov: **68.05%** total, `recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8% (lihat `PRODUCTION_READINESS.md` G7). **Gerbang go-live G5–G8 BELUM**: uji DEMO end-to-end, uji restart/crash proses nyata, coverage money-path ≥70%, demo N hari — semuanya butuh broker/akun demo. ML gate NO-GO (gate OFF), ONNX OFF (model linear JSON). |
 
 Aturan pembaruan: setiap sesi WAJIB mengubah baris tabel di atas sebelum
 ditutup (status, sesi selesai, artefak, commit, catatan). Jika sesi gagal di
