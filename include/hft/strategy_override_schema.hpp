@@ -90,6 +90,25 @@ inline constexpr OverrideField kOverrideFields[] = {
      0},
     {"gap_fast_ticks", OverrideKind::Number, 1.0, 4000.0, true, nullptr, 0},
     {"gap_min_fast_coef", OverrideKind::Number, 0.0, 1.0, false, nullptr, 0},
+    // S8/A1/A2/A4/S10 exit protection. These were engine-global; the UI now
+    // writes them per symbol so OneLeg and TwoLeg can differ. Missing keys
+    // fall back to the global config value in load_per_symbol_exit_knobs().
+    {"broker_tp_sl_enabled", OverrideKind::Number, 0.0, 1.0, true, nullptr, 0},
+    {"broker_tp_pad_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"broker_sl_pad_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"breakeven_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"trailing_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"trailing_step_points", OverrideKind::Number, 0.0, 1e6, false, nullptr, 0},
+    {"protect_throttle_ms", OverrideKind::Number, 50.0, 5000.0, true, nullptr,
+     0},
+    {"smart_close_enabled", OverrideKind::Number, 0.0, 1.0, true, nullptr, 0},
+    {"smart_close_slippage_pct", OverrideKind::Number, 1.0, 100.0, false,
+     nullptr, 0},
+    {"smart_close_adjust_tpsl", OverrideKind::Number, 0.0, 1.0, true, nullptr,
+     0},
+    {"close_after_sec", OverrideKind::Number, 0.0, 86400.0, true, nullptr, 0},
+    {"use_exit_spread_gate", OverrideKind::Number, 0.0, 1.0, true, nullptr, 0},
+    {"protect_sl_from_hold", OverrideKind::Number, 0.0, 1.0, true, nullptr, 0},
 };
 
 inline constexpr std::size_t kOverrideFieldCount =

@@ -220,6 +220,24 @@ struct SymbolEngine {
     double        momentum_exit_points  = 0.0;
     int           momentum_window_ms    = 1000;
     bool          tp_sl_anchor_signal = false;
+    // S8/A1/A2/A4/S10: exit knobs that were historically global. Resolve them
+    // per symbol ("<SYM>.*" with global cfg fallback) so OneLeg and TwoLeg
+    // engines can use different protection without changing the engine-wide
+    // defaults. Values are still validated by the same schema as every other
+    // strategy override.
+    bool          broker_tp_sl_enabled = false;
+    double        broker_tp_pad_points = 0.0;
+    double        broker_sl_pad_points = 0.0;
+    double        breakeven_points = 0.0;
+    double        trailing_points = 0.0;
+    double        trailing_step_points = 1.0;
+    int           protect_throttle_ms = 250;
+    bool          smart_close_enabled = false;
+    double        smart_close_slippage_pct = 80.0;
+    bool          smart_close_adjust_tpsl = true;
+    int           close_after_sec = 0;
+    bool          use_exit_spread_gate = false;
+    bool          protect_sl_from_hold = true;
     // L3: rolling accepted->deal window + "broker slow" verdict per engine.
     hft::BlankSpotRing blank_ring{64};
     bool          broker_slow_warned = false;
@@ -254,6 +272,55 @@ struct SymbolEngine {
         : contract_size(contract_size_now), keeper(contract_size_now),
           risk(limits) {}
 };
+
+// Load the exit/protection knobs that used to be engine-global. The override
+// writer emits "<SYM>.<key>" for every symbol; a missing key falls back to the
+// global config value. This keeps the existing configs working while allowing
+// a OneLeg symbol to enable broker protection without affecting TwoLeg.
+void load_per_symbol_exit_knobs(SymbolEngine& e, const AppConfig& cfg,
+                                const std::string& prefix) {
+    const auto num = [&](const char* key, double fallback) {
+        return lookup_num(cfg.raw, prefix + key, fallback);
+    };
+    const auto flag = [&](const char* key, bool fallback) {
+        return num(key, fallback ? 1.0 : 0.0) != 0.0;
+    };
+    e.broker_tp_sl_enabled =
+        flag("broker_tp_sl_enabled", cfg.broker_tp_sl_enabled);
+    e.broker_tp_pad_points =
+        num("broker_tp_pad_points", cfg.broker_tp_pad_points);
+    e.broker_sl_pad_points =
+        num("broker_sl_pad_points", cfg.broker_sl_pad_points);
+    e.breakeven_points = num("breakeven_points", cfg.breakeven_points);
+    e.trailing_points = num("trailing_points", cfg.trailing_points);
+    e.trailing_step_points =
+        num("trailing_step_points", cfg.trailing_step_points);
+    e.protect_throttle_ms = static_cast<int>(std::llround(
+        num("protect_throttle_ms", cfg.protect_throttle_ms)));
+    e.smart_close_enabled =
+        flag("smart_close_enabled", cfg.smart_close_enabled);
+    e.smart_close_slippage_pct =
+        num("smart_close_slippage_pct", cfg.smart_close_slippage_pct);
+    e.smart_close_adjust_tpsl =
+        flag("smart_close_adjust_tpsl", cfg.smart_close_adjust_tpsl);
+    e.close_after_sec = static_cast<int>(
+        std::llround(num("close_after_sec", cfg.close_after_sec)));
+    e.use_exit_spread_gate =
+        flag("use_exit_spread_gate", cfg.use_exit_spread_gate);
+    e.protect_sl_from_hold =
+        flag("protect_sl_from_hold", cfg.protect_sl_from_hold);
+    // Keep per-symbol configs inside the same ranges the override schema and
+    // the global config validator enforce.
+    e.broker_tp_pad_points = std::max(0.0, e.broker_tp_pad_points);
+    e.broker_sl_pad_points = std::max(0.0, e.broker_sl_pad_points);
+    e.breakeven_points = std::max(0.0, e.breakeven_points);
+    e.trailing_points = std::max(0.0, e.trailing_points);
+    e.trailing_step_points = std::max(0.0, e.trailing_step_points);
+    e.protect_throttle_ms = std::clamp(e.protect_throttle_ms, 50, 5000);
+    e.smart_close_slippage_pct =
+        std::clamp(e.smart_close_slippage_pct, 1.0, 100.0);
+    e.close_after_sec = std::max(0, e.close_after_sec);
+}
 
 // S15 OneLegHidden: per-symbol two-slow + fast trigger plan. Both slow venues
 // get their own engine/strategy object, all sharing pair_state.
@@ -313,6 +380,11 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
     e->trade_provider = trade;
     e->exit_dev    = preset.exit_dev_points;
     e->exit_mode   = preset.exit_mode;
+    load_per_symbol_exit_knobs(*e, cfg, preset.symbol + ".");
+    e->tp_points = static_cast<std::int64_t>(std::llround(
+        lookup_num(cfg.raw, preset.symbol + ".tp_points", cfg.tp_points)));
+    e->sl_points = static_cast<std::int64_t>(std::llround(
+        lookup_num(cfg.raw, preset.symbol + ".sl_points", cfg.sl_points)));
     e->point_px    = preset.point_px;
     // Recover display digits from the fixed-point increment (0.00001 -> 5) so
     // a cloned/preset engine keeps the same tick grid as its base.
@@ -3709,6 +3781,7 @@ int main(int argc, char** argv) {
                 // so it stayed "tpsl". Honour <SYM>.exit_mode here so
                 // momentum/at_mean/gap exits actually apply.
                 e->exit_mode = lookup_str(cfg.raw, pf + "exit_mode", "tpsl");
+                load_per_symbol_exit_knobs(*e, cfg, pf);
                 // Opsi A: momentum gap-stop auto-on. If exit_gap_widen_points
                 // is unset (0) and the exit is momentum, default it to the gap
                 // threshold so a widening gap cannot float unbounded. A
@@ -8066,20 +8139,20 @@ int main(int argc, char** argv) {
                                             eng->keeper.side(), rep->filled_qty,
                                             rep->avg_price, now_ns(),
                                             eng->signal_px);
-                        if (cfg.smart_close_adjust_tpsl &&
+                        if (eng->smart_close_adjust_tpsl &&
                             eng->stg_type != "twoleg" &&
                             eng->stg_type != "hidden")
                             eng->exit_slip_pts = eng->entry_slip_pts;
-                        if (cfg.broker_tp_sl_enabled &&
+                        if (eng->broker_tp_sl_enabled &&
                             eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
                             rep->avg_price > 0) {
                             const Px tp_off = static_cast<Px>(
-                                std::llround(cfg.tp_points +
-                                            cfg.broker_tp_pad_points)) *
+                                std::llround(static_cast<double>(eng->tp_points) +
+                                            eng->broker_tp_pad_points)) *
                                 eng->point_px;
                             const Px sl_off = static_cast<Px>(
-                                std::llround(cfg.sl_points +
-                                            cfg.broker_sl_pad_points)) *
+                                std::llround(static_cast<double>(eng->sl_points) +
+                                            eng->broker_sl_pad_points)) *
                                 eng->point_px;
                             ProtectState ps{};
                             ps.eng      = eng;
@@ -8146,7 +8219,7 @@ int main(int argc, char** argv) {
                 // S10 Smart Close: a fill that consumed the configured share
                 // of the signal edge is not left waiting for TP/SL. A pair is
                 // judged on both legs' total adverse slippage.
-                if (cfg.smart_close_enabled && eng->stg_type != "hidden" &&
+                if (eng->smart_close_enabled && eng->stg_type != "hidden" &&
                     !eng->smart_close_fired &&
                     !eng->open_pos.empty() && eng->entry_edge_pts > 0) {
                     SymbolEngine* smart_twin = nullptr;
@@ -8159,13 +8232,13 @@ int main(int argc, char** argv) {
                     }
 
                     hft::SmartCloseInput sc_in{};
-                    sc_in.enabled        = cfg.smart_close_enabled;
+                    sc_in.enabled        = eng->smart_close_enabled;
                     sc_in.hidden         = eng->stg_type == "hidden";
                     sc_in.fired          = eng->smart_close_fired;
                     sc_in.has_position   = !eng->open_pos.empty();
                     sc_in.twoleg         = eng->stg_type == "twoleg";
                     sc_in.pair_ready     = smart_twin != nullptr;
-                    sc_in.slippage_pct   = cfg.smart_close_slippage_pct;
+                    sc_in.slippage_pct   = eng->smart_close_slippage_pct;
                     sc_in.edge_pts       = eng->entry_edge_pts;
                     sc_in.slip_pts       = eng->entry_slip_pts;
                     if (smart_twin != nullptr) {
@@ -8175,7 +8248,7 @@ int main(int argc, char** argv) {
 
                     const hft::SmartCloseDecision sc =
                         hft::decide_smart_close(sc_in,
-                            cfg.smart_close_adjust_tpsl);
+                            eng->smart_close_adjust_tpsl);
                     if (sc.fire) {
                         eng->exit_slip_pts = sc.exit_slip_pts;
                         eng->smart_close_fired = true;
@@ -8189,7 +8262,7 @@ int main(int argc, char** argv) {
                                 smart_twin->name.c_str(),
                                 static_cast<long long>(sc.slip_pts),
                                 static_cast<long long>(sc.edge_pts),
-                                cfg.smart_close_slippage_pct);
+                                eng->smart_close_slippage_pct);
                             close_all_positions(smart_twin,
                                                 "smart close");
                         } else {
@@ -8199,7 +8272,7 @@ int main(int argc, char** argv) {
                                 eng->name.c_str(),
                                 static_cast<long long>(sc.slip_pts),
                                 static_cast<long long>(sc.edge_pts),
-                                cfg.smart_close_slippage_pct);
+                                eng->smart_close_slippage_pct);
                         }
                         ui_audit(hft::UiAudit_Close, eng->name,
                                  "SMART CLOSE - entry slippage ate the edge");
@@ -8927,20 +9000,20 @@ int main(int argc, char** argv) {
                 // S8: move the broker-side SL to breakeven / trailing. The
                 // engine TP/SL stays active as the fast path, the broker level
                 // is the disaster bracket. Throttled and only ever improved.
-                if (cfg.broker_tp_sl_enabled &&
+                if (eng->broker_tp_sl_enabled &&
                     eng->stg_type != "twoleg" && eng->stg_type != "hidden" &&
-                    (cfg.breakeven_points > 0.0 ||
-                     cfg.trailing_points > 0.0)) {
+                    (eng->breakeven_points > 0.0 ||
+                     eng->trailing_points > 0.0)) {
                     const Nanos pnow = now_ns();
                     const Nanos pthrottle =
-                        static_cast<Nanos>(cfg.protect_throttle_ms) *
+                        static_cast<Nanos>(eng->protect_throttle_ms) *
                         1000000LL;
                     const Px be_off = static_cast<Px>(std::llround(
-                        cfg.breakeven_points)) * eng->point_px;
+                        eng->breakeven_points)) * eng->point_px;
                     const Px tr_off = static_cast<Px>(std::llround(
-                        cfg.trailing_points)) * eng->point_px;
+                        eng->trailing_points)) * eng->point_px;
                     const Px step_off = static_cast<Px>(std::llround(
-                        cfg.trailing_step_points)) * eng->point_px;
+                        eng->trailing_step_points)) * eng->point_px;
                     for (const auto& op : eng->open_pos) {
                         const auto key =
                             std::make_pair(eng->trade_venue, op.first);
@@ -9106,7 +9179,7 @@ int main(int argc, char** argv) {
                     const std::int64_t gap_pts = static_cast<std::int64_t>(
                         std::llround(eng->strat->dev_metric()));
                     const std::int64_t exit_slip_pts =
-                        cfg.smart_close_adjust_tpsl
+                        eng->smart_close_adjust_tpsl
                             ? eng->exit_slip_pts
                             : 0;
                     const std::int64_t target =
@@ -9122,7 +9195,7 @@ int main(int argc, char** argv) {
                     pts = pside == Side::Buy ? (px - pent) / eng->point_px
                                              : (pent - px) / eng->point_px;
                     const std::int64_t exit_slip_pts =
-                        cfg.smart_close_adjust_tpsl
+                        eng->smart_close_adjust_tpsl
                             ? eng->exit_slip_pts
                             : 0;
                     const std::int64_t eff_tp =
@@ -9212,10 +9285,10 @@ int main(int argc, char** argv) {
                 }
                 // dedicated close test: force the exit N seconds after the
                 // entry fill, regardless of TP/SL
-                if (!exit_now && cfg.close_after_sec > 0 &&
+                if (!exit_now && eng->close_after_sec > 0 &&
                     eng->entry_filled_ns != 0 &&
                     now_ns() - eng->entry_filled_ns >=
-                        static_cast<Nanos>(cfg.close_after_sec) * 1000000000LL) {
+                        static_cast<Nanos>(eng->close_after_sec) * 1000000000LL) {
                     exit_now = true;
                     pts = pside == Side::Buy ? (px - pent) / eng->point_px
                                              : (pent - px) / eng->point_px;
@@ -9230,11 +9303,11 @@ int main(int argc, char** argv) {
                 // forced close test is exempt.
                 //   - one-leg momentum keeps its historical gate unconditionally
                 //   - TwoLeg/MultiLeg gate only when use_exit_spread_gate is on
-                if (exit_now && !is_sl_exit && cfg.close_after_sec <= 0) {
+                if (exit_now && !is_sl_exit && eng->close_after_sec <= 0) {
                     const bool momentum =
                         dynamic_cast<MomentumArbitrageStrategy*>(
                             eng->strat.get()) != nullptr;
-                    if ((momentum || cfg.use_exit_spread_gate) &&
+                    if ((momentum || eng->use_exit_spread_gate) &&
                         !eng->strat->exit_spread_ok()) {
                         exit_now = false;
                         static Nanos last_gap_hold_log = 0;
@@ -9266,7 +9339,7 @@ int main(int argc, char** argv) {
                     // randomized closure. TP/gap closes keep the hold policy.
                     const bool gate_open = hft::exit_gate_open(
                         now_exit, hold_until, is_sl_exit,
-                        cfg.protect_sl_from_hold);
+                        eng->protect_sl_from_hold);
                     if (!gate_open) {
                         static Nanos last_hold_log = 0;
                         if (now_exit - last_hold_log > 2000000000LL) {

@@ -290,6 +290,13 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
             return &s.exit_max_slow_spread_ratio;
         if (n == "gap_min_gap_fast_points") return &s.min_gap_fast_points;
         if (n == "gap_min_fast_coef") return &s.min_fast_coef;
+        if (n == "broker_tp_pad_points") return &s.broker_tp_pad_points;
+        if (n == "broker_sl_pad_points") return &s.broker_sl_pad_points;
+        if (n == "breakeven_points") return &s.breakeven_points;
+        if (n == "trailing_points") return &s.trailing_points;
+        if (n == "trailing_step_points") return &s.trailing_step_points;
+        if (n == "smart_close_slippage_pct")
+            return &s.smart_close_slippage_pct;
         return nullptr;
     };
     const auto integer = [&](const char* name) -> const int* {
@@ -299,6 +306,8 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "gap_fast_ticks") return &s.gap_fast_ticks;
         if (n == "window") return &s.window;
         if (n == "pair_slots") return &s.pair_slots;
+        if (n == "protect_throttle_ms") return &s.protect_throttle_ms;
+        if (n == "close_after_sec") return &s.close_after_sec;
         return nullptr;
     };
     const auto text = [&](const char* name) -> const std::string* {
@@ -321,6 +330,16 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         double value = 0.0;
         if (fname == "use_close_gap") {
             value = s.use_close_gap ? 1.0 : 0.0;
+        } else if (fname == "broker_tp_sl_enabled") {
+            value = s.broker_tp_sl_enabled ? 1.0 : 0.0;
+        } else if (fname == "smart_close_enabled") {
+            value = s.smart_close_enabled ? 1.0 : 0.0;
+        } else if (fname == "smart_close_adjust_tpsl") {
+            value = s.smart_close_adjust_tpsl ? 1.0 : 0.0;
+        } else if (fname == "use_exit_spread_gate") {
+            value = s.use_exit_spread_gate ? 1.0 : 0.0;
+        } else if (fname == "protect_sl_from_hold") {
+            value = s.protect_sl_from_hold ? 1.0 : 0.0;
         } else if (const double* d = num(f.name)) {
             if (!std::isfinite(*d))
                 return fail(fname + " must be finite");
@@ -405,6 +424,17 @@ std::string baseline_fingerprint(const StrategyBaseline& b) {
             s.use_close_gap ? 1 : 0, s.close_gap_points,
             s.close_gap_start_delay_ms, s.tp_sl_anchor.c_str());
         out += buf;
+        char extra[320];
+        std::snprintf(
+            extra, sizeof(extra),
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d;",
+            s.broker_tp_pad_points, s.broker_sl_pad_points,
+            s.breakeven_points, s.trailing_points, s.trailing_step_points,
+            s.smart_close_slippage_pct, s.protect_throttle_ms,
+            s.close_after_sec, s.smart_close_adjust_tpsl ? 1 : 0,
+            s.use_exit_spread_gate ? 1 : 0, s.protect_sl_from_hold ? 1 : 0,
+            s.broker_tp_sl_enabled ? 1 : 0, s.smart_close_enabled ? 1 : 0);
+        out += extra;
     }
     return out;
 }
@@ -463,8 +493,19 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         b.max_spread_from_risk[sym] =
             lookup_str(cfg.raw, prefix + "max_spread_points", "").empty();
         sb.lot               = lookup_num(cfg.raw, prefix + "lot", cfg.lot);
-        sb.exit_mode         = lookup_str(cfg.raw, prefix + "exit_mode",
-                                          "combined_gap");
+        const std::string sym_engines =
+            lookup_str(cfg.raw, prefix + "engines", cfg.strategy);
+        const bool sym_twoleg = sym_engines.find("twoleg") != std::string::npos ||
+                                sym_engines.find("multileg") != std::string::npos;
+        const std::string default_exit_mode =
+            sym_twoleg ? "combined_gap" : "tpsl";
+        std::string sym_exit_mode =
+            lookup_str(cfg.raw, prefix + "exit_mode", default_exit_mode);
+        if (sym_exit_mode.empty()) sym_exit_mode = default_exit_mode;
+        if (!sym_twoleg && sym_exit_mode == "combined_gap")
+            sym_exit_mode = "tpsl";
+        sb.engines = sym_engines;
+        sb.exit_mode = sym_exit_mode;
         sb.combined_target_points =
             lookup_num(cfg.raw, prefix + "combined_target_points", 30.0);
         sb.leg_tp_points =
@@ -497,7 +538,6 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             std::llround(lookup_num(cfg.raw, prefix + "pair_slots", 1.0)));
         sb.entry_order_type = lookup_str(cfg.raw, prefix + "entry_order_type",
                                          cfg.entry_order_type);
-        sb.engines = lookup_str(cfg.raw, prefix + "engines", cfg.strategy);
         sb.entry_limit_offset_points =
             lookup_num(cfg.raw, prefix + "entry_limit_offset_points",
                        cfg.entry_limit_offset_points);
@@ -533,6 +573,44 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             lookup_num(cfg.raw, prefix + "gap_fast_ticks", 3.0)));
         sb.min_fast_coef =
             lookup_num(cfg.raw, prefix + "gap_min_fast_coef", 0.0);
+        // Per-symbol exit protection (global cfg fallback).
+        sb.broker_tp_sl_enabled =
+            lookup_num(cfg.raw, prefix + "broker_tp_sl_enabled",
+                       cfg.broker_tp_sl_enabled ? 1.0 : 0.0) != 0.0;
+        sb.broker_tp_pad_points =
+            lookup_num(cfg.raw, prefix + "broker_tp_pad_points",
+                       cfg.broker_tp_pad_points);
+        sb.broker_sl_pad_points =
+            lookup_num(cfg.raw, prefix + "broker_sl_pad_points",
+                       cfg.broker_sl_pad_points);
+        sb.breakeven_points = lookup_num(
+            cfg.raw, prefix + "breakeven_points", cfg.breakeven_points);
+        sb.trailing_points = lookup_num(
+            cfg.raw, prefix + "trailing_points", cfg.trailing_points);
+        sb.trailing_step_points = lookup_num(
+            cfg.raw, prefix + "trailing_step_points",
+            cfg.trailing_step_points);
+        sb.protect_throttle_ms = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "protect_throttle_ms",
+                       cfg.protect_throttle_ms)));
+        sb.smart_close_enabled =
+            lookup_num(cfg.raw, prefix + "smart_close_enabled",
+                       cfg.smart_close_enabled ? 1.0 : 0.0) != 0.0;
+        sb.smart_close_slippage_pct =
+            lookup_num(cfg.raw, prefix + "smart_close_slippage_pct",
+                       cfg.smart_close_slippage_pct);
+        sb.smart_close_adjust_tpsl =
+            lookup_num(cfg.raw, prefix + "smart_close_adjust_tpsl",
+                       cfg.smart_close_adjust_tpsl ? 1.0 : 0.0) != 0.0;
+        sb.close_after_sec = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "close_after_sec",
+                       cfg.close_after_sec)));
+        sb.use_exit_spread_gate =
+            lookup_num(cfg.raw, prefix + "use_exit_spread_gate",
+                       cfg.use_exit_spread_gate ? 1.0 : 0.0) != 0.0;
+        sb.protect_sl_from_hold =
+            lookup_num(cfg.raw, prefix + "protect_sl_from_hold",
+                       cfg.protect_sl_from_hold ? 1.0 : 0.0) != 0.0;
     }
     b.loaded_values = b.symbols;
     b.loaded = true;
@@ -653,7 +731,32 @@ bool write_strategy_override(const std::string& cfg_path,
              << sym << ".gap_fast_ticks=" << sb.gap_fast_ticks << "\n"
              << sym << ".gap_min_fast_coef="
              << format_number(sb.min_fast_coef) << "\n"
-             << sym << ".tp_sl_anchor=" << sb.tp_sl_anchor << "\n";
+             << sym << ".tp_sl_anchor=" << sb.tp_sl_anchor << "\n"
+             << sym << ".broker_tp_sl_enabled="
+             << (sb.broker_tp_sl_enabled ? 1 : 0) << "\n"
+             << sym << ".broker_tp_pad_points="
+             << format_number(sb.broker_tp_pad_points) << "\n"
+             << sym << ".broker_sl_pad_points="
+             << format_number(sb.broker_sl_pad_points) << "\n"
+             << sym << ".breakeven_points="
+             << format_number(sb.breakeven_points) << "\n"
+             << sym << ".trailing_points="
+             << format_number(sb.trailing_points) << "\n"
+             << sym << ".trailing_step_points="
+             << format_number(sb.trailing_step_points) << "\n"
+             << sym << ".protect_throttle_ms="
+             << sb.protect_throttle_ms << "\n"
+             << sym << ".smart_close_enabled="
+             << (sb.smart_close_enabled ? 1 : 0) << "\n"
+             << sym << ".smart_close_slippage_pct="
+             << format_number(sb.smart_close_slippage_pct) << "\n"
+             << sym << ".smart_close_adjust_tpsl="
+             << (sb.smart_close_adjust_tpsl ? 1 : 0) << "\n"
+             << sym << ".close_after_sec=" << sb.close_after_sec << "\n"
+             << sym << ".use_exit_spread_gate="
+             << (sb.use_exit_spread_gate ? 1 : 0) << "\n"
+             << sym << ".protect_sl_from_hold="
+             << (sb.protect_sl_from_hold ? 1 : 0) << "\n";
         ++written;
     }
     if (written == 0)
@@ -5279,46 +5382,77 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 return eng.find(name) != std::string::npos;
             };
             const bool show_twoleg = has("twoleg") || has("multileg");
-            const bool show_oneleg = has("momentum") || has("ml_alpha") ||
-                                     has("meanrev");
+            const bool show_oneleg = !show_twoleg;
+            const bool oneleg_momentum = has("momentum");
+            const bool oneleg_meanrev = has("meanrev");
+            const bool oneleg_ml = has("ml_alpha");
+            static bool bl_advanced = false;
 
             // Strategy-aware 2-column parameter table: only the fields the
             // selected symbol's strategy uses are shown, so an operator cannot
-            // (mis)set an irrelevant parameter. Label column + value column.
+            // (mis)set an irrelevant parameter. The table gets its own scroll
+            // child because the Strategy Trading page also contains the engine
+            // summary, account profiles and START controls above it.
+            const float bl_avail_h = ImGui::GetContentRegionAvail().y;
+            const float bl_scroll_h =
+                std::clamp(bl_avail_h + 240.0f, 360.0f, 560.0f);
+            ImGui::BeginChild("##bl_scroll", ImVec2(0, bl_scroll_h), true,
+                              ImGuiWindowFlags_AlwaysVerticalScrollbar);
             if (ImGui::BeginTable("##bl_grid", 2,
                                   ImGuiTableFlags_SizingFixedFit |
                                       ImGuiTableFlags_PadOuterX)) {
                 ImGui::TableSetupColumn(
-                    "label", ImGuiTableColumnFlags_WidthFixed, 210.0f);
+                    "label", ImGuiTableColumnFlags_WidthFixed, 300.0f);
                 ImGui::TableSetupColumn(
                     "value", ImGuiTableColumnFlags_WidthFixed, 190.0f);
 
-                const auto row_label = [&](const char* text,
-                                           const char* tip) {
+                // Scope tags: [G] general/sizing, [E] entry, [X] exit,
+                // [1L] OneLeg, [2L] TwoLeg, [ADV] shown under Show advanced.
+                const auto row_label = [&](const char* text, const char* tip,
+                                           const char* tags = nullptr) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextDisabled("%s", text);
                     if (tip != nullptr && ImGui::IsItemHovered())
                         ImGui::SetTooltip("%s", tip);
+                    if (tags != nullptr && tags[0] != '\0') {
+                        ImGui::SameLine();
+                        ImGui::TextColored(
+                            ImGui::ColorConvertU32ToFloat4(kMutedFg),
+                            "%s", tags);
+                    }
                     ImGui::TableSetColumnIndex(1);
                     ImGui::SetNextItemWidth(-1.0f);
                 };
                 const auto num = [&](const char* text, double* v,
-                                     const char* fmt, const char* tip) {
-                    row_label(text, tip);
-                    ImGui::InputDouble((std::string("##i") + text).c_str(),
-                                       v, 0.0, 0.0, fmt);
+                                     const char* fmt, const char* tip,
+                                     const char* tags = nullptr) {
+                    row_label(text, tip, tags);
+                    if (ImGui::InputDouble(
+                            (std::string("##i") + text).c_str(), v, 0.0, 0.0,
+                            fmt))
+                        prefs.dirty = true;
                 };
                 const auto integer = [&](const char* text, int* v,
-                                         const char* tip) {
-                    row_label(text, tip);
-                    ImGui::InputInt((std::string("##i") + text).c_str(), v, 0,
-                                    0);
+                                         const char* tip,
+                                         const char* tags = nullptr) {
+                    row_label(text, tip, tags);
+                    if (ImGui::InputInt(
+                            (std::string("##i") + text).c_str(), v, 0, 0))
+                        prefs.dirty = true;
+                };
+                const auto check = [&](const char* text, bool* v,
+                                       const char* tip,
+                                       const char* tags = nullptr) {
+                    row_label(text, tip, tags);
+                    if (ImGui::Checkbox(
+                            (std::string("##c") + text).c_str(), v))
+                        prefs.dirty = true;
                 };
                 // Group header spanning both columns (Fase 3): a compact
                 // section divider so the long field list reads as
-                // Entry / Exit / Sizing / Advanced.
+                // General / Entry / Exit.
                 const auto group = [&](const char* title) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
@@ -5329,21 +5463,132 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     ImGui::TextDisabled("");
                 };
 
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextDisabled(
+                    "Tags: [G] general  [E] entry  [X] exit  [1L] OneLeg  "
+                    "[2L] TwoLeg  [ADV] advanced");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("");
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextDisabled("Show advanced");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Checkbox("##bl_adv", &bl_advanced);
+                ImGui::SameLine();
+                ImGui::TextDisabled("(governance & protection)");
+
+                group("GENERAL / SIZING");
+                row_label("Engines", "Read-only strategy type from <SYM>.engines.",
+                          "[G]");
+                ImGui::TextDisabled("%s",
+                                    cur.engines.empty() ? "(config default)"
+                                                        : cur.engines.c_str());
+                num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).",
+                    "[G]");
+                if (show_oneleg && (oneleg_meanrev || oneleg_ml))
+                    integer("Window", &cur.window,
+                            "Rolling lookback for meanrev/ml_alpha.", "[G][1L]");
+                if (show_twoleg)
+                    integer("Pair slots", &cur.pair_slots,
+                            "Number of concurrent pairs (1..8).", "[G][2L]");
+
                 group("ENTRY");
-                // --- shared ---
                 num("Min gap (pt)", &cur.min_gap_points, "%.2f",
-                    "Entry threshold: minimum fast-vs-slow gap in points.");
+                    "Entry threshold: minimum fast-vs-slow gap in points.",
+                    "[E]");
                 num("Max spread (pt)", &cur.max_spread_points, "%.2f",
-                    "Skip entries when the leg spread exceeds this.");
-                num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).");
+                    "Skip entries when the leg spread exceeds this.", "[E]");
+                if (show_oneleg) {
+                    num("Commission (pt)", &cur.commission_points, "%.2f",
+                        "Round-trip commission added to the entry threshold.",
+                        "[E][1L]");
+                    row_label("Signal price",
+                              "mid/mid = stable signal on spread spikes; "
+                              "tradable = fast bid / slow ask.",
+                              "[E][1L]");
+                    if (ImGui::BeginCombo("##bl_sig_mode",
+                                          cur.signal_mode == 0
+                                              ? "mid/mid (recommended)"
+                                              : "tradable bid/ask")) {
+                        if (ImGui::Selectable("mid/mid (recommended)",
+                                              cur.signal_mode == 0)) {
+                            cur.signal_mode = 0;
+                            prefs.dirty = true;
+                        }
+                        if (ImGui::Selectable("tradable bid/ask",
+                                              cur.signal_mode == 1)) {
+                            cur.signal_mode = 1;
+                            prefs.dirty = true;
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                if (show_twoleg)
+                    num("Pair confirm (ms)", &cur.pair_confirm_ms, "%.0f",
+                        "Require the same cheap leg to persist this long "
+                        "before entry.",
+                        "[E][2L]");
+                row_label("Entry order type",
+                          "market | limit | stop | postonly", "[E]");
+                if (ImGui::BeginCombo("##bl_entry_type",
+                                      cur.entry_order_type.c_str())) {
+                    const char* types[] = {"market", "limit", "stop",
+                                           "postonly"};
+                    for (int i = 0; i < 4; ++i) {
+                        const bool active = cur.entry_order_type == types[i];
+                        if (ImGui::Selectable(types[i], active)) {
+                            cur.entry_order_type = types[i];
+                            prefs.dirty = true;
+                        }
+                        if (active) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+                num("Entry limit off (pt)", &cur.entry_limit_offset_points,
+                    "%.2f", "Limit order offset from the reference price.",
+                    "[E]");
+                if (oneleg_momentum)
+                    num("Momentum entry (pt)", &cur.momentum_entry_points,
+                        "%.2f",
+                        "Require the fast impulse to move >= this many points "
+                        "in the trade direction before entry (0 = off).",
+                        "[E][1L/MOM]");
+                if (oneleg_momentum && bl_advanced) {
+                    num("Min fast move (pt)", &cur.min_gap_fast_points,
+                        "%.2f",
+                        "Fast venue must move >= this many points in the trade "
+                        "direction over Fast ticks (0 = off).",
+                        "[E][1L/MOM][ADV]");
+                    integer("Fast ticks", &cur.gap_fast_ticks,
+                            "Lookback ticks for Min fast move.",
+                            "[E][1L/MOM][ADV]");
+                    num("Min fast coef", &cur.min_fast_coef, "%.2f",
+                        "Fast must be responsible for >= this share (0..1) of "
+                        "the gap move (0 = off).",
+                        "[E][1L/MOM][ADV]");
+                    num("Fast spread spike x", &cur.max_fast_spread_ratio,
+                        "%.2f",
+                        "Block entry when fast spread >= N x its rolling "
+                        "average (0 = off).",
+                        "[E][1L/MOM][ADV]");
+                    num("Slow spread spike x", &cur.max_slow_spread_ratio,
+                        "%.2f",
+                        "Block entry when slow spread >= N x its rolling "
+                        "average (0 = off).",
+                        "[E][1L/MOM][ADV]");
+                }
 
                 group("EXIT");
-                // Exit mode is chosen FIRST because it decides which exit
-                // fields are relevant below (e.g. TP/SL only for tpsl).
+                // Exit mode decides which exit fields are relevant. Fields
+                // belonging to another mode are not rendered at all, so the
+                // operator cannot confuse TP/SL with momentum/at_mean exits.
                 row_label("Exit mode",
                           show_twoleg
                               ? "tpsl | at_mean | combined_gap | momentum"
-                              : "tpsl | at_mean | momentum");
+                              : "tpsl | at_mean | momentum",
+                          "[X]");
                 {
                     const char* all_modes[] = {"combined_gap", "at_mean",
                                                "tpsl", "momentum"};
@@ -5368,162 +5613,188 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                     }
                 }
 
-                if (show_twoleg) {
-                    num("Combined target (pt)", &cur.combined_target_points,
-                        "%.2f", "TwoLeg pair exit target (combined gap).");
-                    num("Leg TP (pt)", &cur.leg_tp_points, "%.2f",
-                        "Per-leg TP that arms the combined exit.");
-                    num("Leg SL (pt)", &cur.leg_sl_points, "%.2f",
-                        "Per-leg SL that arms the combined exit.");
-                    num("Pair TP (money)", &cur.pair_tp_money, "%.2f",
-                        "Combined money take-profit for the pair.");
-                    num("Pair SL (money)", &cur.pair_sl_money, "%.2f",
-                        "Combined money stop for the pair.");
-                    integer("Pair slots", &cur.pair_slots,
-                            "Number of concurrent pairs (1..8).");
-                    num("Pair confirm (ms)", &cur.pair_confirm_ms, "%.0f",
-                        "Require the same cheap leg to persist this long "
-                        "before entry.");
-                }
+                const bool mode_tpsl = cur.exit_mode == "tpsl";
+                const bool mode_at_mean = cur.exit_mode == "at_mean";
+                const bool mode_momentum = cur.exit_mode == "momentum";
+                const bool mode_combined = cur.exit_mode == "combined_gap";
+                // TP/SL also appear when the broker safety bracket is enabled,
+                // because the bracket needs both levels even if the primary
+                // exit is at_mean/momentum.
+                const bool show_tp_sl =
+                    show_oneleg && (mode_tpsl || cur.broker_tp_sl_enabled);
 
-                if (show_oneleg) {
-                    // TP/SL are only used by the "tpsl" exit mode. Under
-                    // momentum/at_mean/combined_gap they are ignored, so only
-                    // show them when the operator picked tpsl.
-                    if (cur.exit_mode == "tpsl") {
-                        num("TP (pt)", &cur.tp_points, "%.2f",
-                            "OneLeg take-profit in points (tpsl exit only).");
-                        num("SL (pt)", &cur.sl_points, "%.2f",
-                            "OneLeg stop-loss in points (tpsl exit only).");
-                    }
-                    num("Commission (pt)", &cur.commission_points, "%.2f",
-                        "Round-trip commission added to the entry threshold.");
-                    // Signal price (mid vs tradable) is a OneLeg concept.
-                    row_label("Signal price",
-                              "mid/mid = stable signal on spread spikes; "
-                              "tradable = fast bid / slow ask. TwoLeg always "
-                              "uses executable bid/ask.");
-                    if (ImGui::BeginCombo("##bl_sig_mode",
-                                          cur.signal_mode == 0
-                                              ? "mid/mid (recommended)"
-                                              : "tradable bid/ask")) {
-                        if (ImGui::Selectable("mid/mid (recommended)",
-                                              cur.signal_mode == 0)) {
-                            cur.signal_mode = 0;
-                            prefs.dirty = true;
-                        }
-                        if (ImGui::Selectable("tradable bid/ask",
-                                              cur.signal_mode == 1)) {
-                            cur.signal_mode = 1;
-                            prefs.dirty = true;
+                if (show_tp_sl) {
+                    num("TP (pt)", &cur.tp_points, "%.2f",
+                        "OneLeg take-profit in points (tpsl / broker bracket).",
+                        "[X][1L]");
+                    num("SL (pt)", &cur.sl_points, "%.2f",
+                        "OneLeg stop-loss in points (tpsl / broker bracket).",
+                        "[X][1L]");
+                    row_label("Exit anchor",
+                              "entry = measure from fill; signal = measure from "
+                              "signal price (needs EA + journal).",
+                              "[X][1L]");
+                    if (ImGui::BeginCombo("##bl_anchor",
+                                          cur.tp_sl_anchor.c_str())) {
+                        const char* anchors[] = {"entry", "signal"};
+                        for (int i = 0; i < 2; ++i) {
+                            const bool active =
+                                cur.tp_sl_anchor == anchors[i];
+                            if (ImGui::Selectable(anchors[i], active)) {
+                                cur.tp_sl_anchor = anchors[i];
+                                prefs.dirty = true;
+                            }
+                            if (active) ImGui::SetItemDefaultFocus();
                         }
                         ImGui::EndCombo();
                     }
-                    integer("Window", &cur.window,
-                            "Rolling lookback for ml_alpha / meanrev.");
+                }
+                if (show_oneleg && mode_at_mean)
                     num("Exit dev (pt)", &cur.exit_dev_points, "%.2f",
-                        "at_mean exit band (mean-reversion).");
-                    num("Gap widen SL (pt)", &cur.exit_gap_widen_points, "%.2f",
+                        "at_mean exit band: close when the strategy deviation "
+                        "is within +/- this many points.", "[X][1L]");
+                if (show_oneleg && oneleg_momentum && mode_momentum) {
+                    num("Momentum exit (pt)", &cur.momentum_exit_points,
+                        "%.2f",
+                        "Close when fast momentum reverses against the open "
+                        "position by >= this many points (0 = off).",
+                        "[X][1L/MOM]");
+                    integer("Momentum window (ms)", &cur.momentum_window_ms,
+                            "Momentum measurement window in milliseconds.",
+                            "[X][1L/MOM]");
+                    num("Gap widen SL (pt)", &cur.exit_gap_widen_points,
+                        "%.2f",
                         "Cut when the fast-slow gap widens this many points "
-                        "against the position (gap-based stop; 0 = off).");
-                    // Momentum-quality filters (GapEngine, O(1) cost).
-                    num("Min fast move (pt)", &cur.min_gap_fast_points, "%.2f",
-                        "MinGapFast: require the FAST venue to have moved >= "
-                        "this many points in the trade direction over the last "
-                        "Fast ticks (impulse confirmation; 0 = off). Strengthens "
-                        "momentum signals, negligible CPU.");
-                    integer("Fast ticks", &cur.gap_fast_ticks,
-                            "GapFastTicks: lookback (ticks) for Min fast move.");
-                    num("Min fast coef", &cur.min_fast_coef, "%.2f",
-                        "FastCoef: require the fast feed to be responsible for "
-                        ">= this share (0..1) of the gap move, so slow isn't "
-                        "leading (0 = off). O(1).");
+                        "against the position. 0 = auto min gap in momentum "
+                        "mode; -1 disables.", "[X][1L/MOM]");
+                }
+                if (show_oneleg && oneleg_momentum && mode_at_mean)
+                    num("Gap widen SL (pt)", &cur.exit_gap_widen_points,
+                        "%.2f",
+                        "Optional gap-based safety stop for at_mean; 0 = off.",
+                        "[X][1L/MOM][ADV]");
+                if (show_twoleg && mode_combined) {
+                    num("Combined target (pt)", &cur.combined_target_points,
+                        "%.2f", "TwoLeg pair exit target (combined gap).",
+                        "[X][2L]");
+                    num("Leg TP (pt)", &cur.leg_tp_points, "%.2f",
+                        "Per-leg TP that arms the combined exit.", "[X][2L]");
+                    num("Leg SL (pt)", &cur.leg_sl_points, "%.2f",
+                        "Per-leg SL that arms the combined exit.", "[X][2L]");
+                }
+                if (show_twoleg) {
+                    num("Pair TP (money)", &cur.pair_tp_money, "%.2f",
+                        "Combined money take-profit for the pair.", "[X][2L]");
+                    num("Pair SL (money)", &cur.pair_sl_money, "%.2f",
+                        "Combined money stop for the pair.", "[X][2L]");
                 }
 
-                // --- shared governance (advanced; hidden by default) ---
-                static bool bl_advanced = false;
-                group("ADVANCED (governance & guards)");
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                if (ImGui::Checkbox("Show advanced##bl_adv", &bl_advanced))
-                    prefs.dirty = prefs.dirty; // UI-only toggle
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextDisabled(bl_advanced ? "(showing all)"
-                                                : "(essentials only)");
                 if (bl_advanced) {
-                num("Min hold (s)", &cur.min_hold_sec, "%.2f",
-                    "Minimum time before a TP-style exit may fire.");
-                num("Rand close from (s)", &cur.random_close_from_sec, "%.2f",
-                    "Randomised-close window lower bound.");
-                num("Rand close to (s)", &cur.random_close_to_sec, "%.2f",
-                    "Randomised-close window upper bound.");
-                num("Entry limit off (pt)", &cur.entry_limit_offset_points,
-                    "%.2f", "Limit order offset from the reference price.");
+                    group("EXIT / ADVANCED");
+                    integer("Time stop (s)", &cur.close_after_sec,
+                            "Force-close N seconds after entry fill (0 = off).",
+                            "[X][ADV]");
+                    num("Min hold (s)", &cur.min_hold_sec, "%.2f",
+                        "Minimum time before a TP-style exit may fire.",
+                        "[X][ADV]");
+                    num("Rand close from (s)", &cur.random_close_from_sec,
+                        "%.2f", "Randomised-close window lower bound.",
+                        "[X][ADV]");
+                    num("Rand close to (s)", &cur.random_close_to_sec,
+                        "%.2f", "Randomised-close window upper bound.",
+                        "[X][ADV]");
+                    check("Protect SL from hold", &cur.protect_sl_from_hold,
+                          "Stop-loss bypasses MinOrderTime/random close.",
+                          "[X][ADV]");
 
-                row_label("Entry order type",
-                          "market | limit | stop | postonly");
-                if (ImGui::BeginCombo("##bl_entry_type",
-                                      cur.entry_order_type.c_str())) {
-                    const char* types[] = {"market", "limit", "stop",
-                                           "postonly"};
-                    for (int i = 0; i < 4; ++i) {
-                        const bool active = cur.entry_order_type == types[i];
-                        if (ImGui::Selectable(types[i], active)) {
-                            cur.entry_order_type = types[i];
-                            prefs.dirty = true;
-                        }
-                        if (active) ImGui::SetItemDefaultFocus();
+                    check("Smart close", &cur.smart_close_enabled,
+                          "Close immediately when entry slippage consumes the "
+                          "edge.", "[X][ADV]");
+                    if (cur.smart_close_enabled) {
+                        num("Smart close slip %", &cur.smart_close_slippage_pct,
+                            "%.1f",
+                            "Entry slippage share of edge that triggers the "
+                            "close (1..100).", "[X][ADV]");
+                        check("Adjust TP/SL after slip",
+                              &cur.smart_close_adjust_tpsl,
+                              "Shift the surviving target by the entry slip.",
+                              "[X][ADV]");
                     }
-                    ImGui::EndCombo();
-                }
 
-                // Gap-convergence exit (both strategies).
-                row_label("Close gap",
-                          "Active gap-convergence exit (A4).");
-                if (ImGui::Checkbox("##bl_use_cgap", &cur.use_close_gap))
-                    prefs.dirty = true;
-                num("Close gap (pt)", &cur.close_gap_points, "%.2f",
-                    "Close when the gap converges to this many points.");
-                num("Close gap delay (ms)", &cur.close_gap_start_delay_ms,
-                    "%.0f", "Wait this long after entry before the gap exit.");
-
-                // Momentum model (both strategies now support it).
-                num("Momentum entry (pt)", &cur.momentum_entry_points, "%.2f",
-                    "Require the fast/impulse (gap) to move >= this many points "
-                    "in the trade direction before entry (impulse; 0 = off).");
-                num("Momentum exit (pt)", &cur.momentum_exit_points, "%.2f",
-                    "Close when momentum reverses against the position by this "
-                    "many points (momentum exhaustion; 0 = off).");
-                integer("Momentum window (ms)", &cur.momentum_window_ms,
-                        "Momentum measurement window in milliseconds.");
-
-                row_label("Exit anchor", "entry | signal");
-                if (ImGui::BeginCombo("##bl_anchor", cur.tp_sl_anchor.c_str())) {
-                    const char* anchors[] = {"entry", "signal"};
-                    for (int i = 0; i < 2; ++i) {
-                        const bool active = cur.tp_sl_anchor == anchors[i];
-                        if (ImGui::Selectable(anchors[i], active)) {
-                            cur.tp_sl_anchor = anchors[i];
-                            prefs.dirty = true;
+                    if ((show_oneleg && oneleg_momentum) ||
+                        (show_twoleg && cur.pair_slots <= 1)) {
+                        check("Close gap", &cur.use_close_gap,
+                              "Active gap-convergence exit (A4).",
+                              show_oneleg ? "[X][1L/MOM][ADV]"
+                                          : "[X][2L][ADV]");
+                        if (cur.use_close_gap) {
+                            num("Close gap (pt)", &cur.close_gap_points,
+                                "%.2f",
+                                "Close when the gap converges to this many "
+                                "points.", "[X][ADV]");
+                            num("Close gap delay (ms)",
+                                &cur.close_gap_start_delay_ms, "%.0f",
+                                "Wait this long after entry before the gap "
+                                "exit.", "[X][ADV]");
                         }
-                        if (active) ImGui::SetItemDefaultFocus();
                     }
-                    ImGui::EndCombo();
-                }
 
-                // Adaptive spread-spike guard: applies to both strategies.
-                num("Fast spread spike x", &cur.max_fast_spread_ratio, "%.2f",
-                    "Block entry when fast spread >= N x its rolling average "
-                    "(0 = off). Scale-free across symbols.");
-                num("Slow spread spike x", &cur.max_slow_spread_ratio, "%.2f",
-                    "Block entry when slow spread >= N x its rolling average.");
-                num("Exit fast spike x", &cur.exit_max_fast_spread_ratio,
-                    "%.2f", "Hold exit while fast spread >= N x its average.");
-                num("Exit slow spike x", &cur.exit_max_slow_spread_ratio,
-                    "%.2f", "Hold exit while slow spread >= N x its average.");
+                    if (show_oneleg && oneleg_momentum) {
+                        row_label("Exit spread gate",
+                                  "OneLeg momentum always gates TP/gap on its "
+                                  "exit spread; SL is never gated.",
+                                  "[X][1L/MOM][ADV]");
+                        ImGui::TextDisabled("always on");
+                        num("Exit fast spike x",
+                            &cur.exit_max_fast_spread_ratio, "%.2f",
+                            "Hold TP/gap while fast spread >= N x its average "
+                            "(0 = off).", "[X][1L/MOM][ADV]");
+                        num("Exit slow spike x",
+                            &cur.exit_max_slow_spread_ratio, "%.2f",
+                            "Hold TP/gap while slow spread >= N x its average "
+                            "(0 = off).", "[X][1L/MOM][ADV]");
+                    } else {
+                        check("Exit spread gate", &cur.use_exit_spread_gate,
+                              "Hold TP/gap when a leg spread is abnormally "
+                              "wide; SL is never gated.", "[X][ADV]");
+                    }
+
+                    if (show_oneleg && !has("hidden")) {
+                        group("EXIT / BROKER PROTECTION [1L]");
+                        check("Broker TP/SL", &cur.broker_tp_sl_enabled,
+                              "Send a broker-side safety bracket after entry "
+                              "(PROTECT).", "[X][1L][ADV]");
+                        if (cur.broker_tp_sl_enabled) {
+                            num("Broker TP pad (pt)",
+                                &cur.broker_tp_pad_points, "%.2f",
+                                "Extra distance added to broker TP.",
+                                "[X][1L][ADV]");
+                            num("Broker SL pad (pt)",
+                                &cur.broker_sl_pad_points, "%.2f",
+                                "Extra distance added to broker SL.",
+                                "[X][1L][ADV]");
+                            num("Breakeven (pt)", &cur.breakeven_points,
+                                "%.2f",
+                                "Move broker SL to entry after this profit.",
+                                "[X][1L][ADV]");
+                            num("Trailing (pt)", &cur.trailing_points,
+                                "%.2f",
+                                "Keep broker SL this many points behind the "
+                                "best price.", "[X][1L][ADV]");
+                            num("Trailing step (pt)",
+                                &cur.trailing_step_points, "%.2f",
+                                "Minimum SL improvement before re-sending.",
+                                "[X][1L][ADV]");
+                            integer("Protect throttle (ms)",
+                                    &cur.protect_throttle_ms,
+                                    "Minimum interval between PROTECT updates "
+                                    "(50..5000).", "[X][1L][ADV]");
+                        }
+                    }
                 } // bl_advanced
                 ImGui::EndTable();
             }
+            ImGui::EndChild();
             ImGui::EndDisabled();
         }
 

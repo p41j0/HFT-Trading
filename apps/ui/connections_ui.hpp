@@ -56,6 +56,21 @@ struct SymbolBaseline {
     int         gap_fast_ticks = 3;         // lookback ticks for MinGapFast
     double      min_fast_coef = 0.0;        // fast share of gap move (0=off)
     std::string tp_sl_anchor = "entry";        // entry|signal
+    // S8/A1/A2/A4/S10 exit protection. Historically engine-global; now
+    // per-symbol so OneLeg and TwoLeg can be configured independently.
+    bool        broker_tp_sl_enabled = false;
+    double      broker_tp_pad_points = 0.0;
+    double      broker_sl_pad_points = 0.0;
+    double      breakeven_points = 0.0;
+    double      trailing_points = 0.0;
+    double      trailing_step_points = 1.0;
+    int         protect_throttle_ms = 250;
+    bool        smart_close_enabled = false;
+    double      smart_close_slippage_pct = 80.0;
+    bool        smart_close_adjust_tpsl = true;
+    int         close_after_sec = 0;
+    bool        use_exit_spread_gate = false;
+    bool        protect_sl_from_hold = true;
     // Adaptive spread-spike guard (scale-free ratio vs rolling average spread).
     // 0 = off. Entry 3x / exit 5x by default (engine defaults).
     double      max_fast_spread_ratio = 3.0;

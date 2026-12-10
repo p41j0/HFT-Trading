@@ -6816,6 +6816,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             ctl_name.push_back(static_cast<wchar_t>(
                 static_cast<unsigned char>(*p)));
     }
+    // CreateMutexW reports "already exists" via GetLastError; clear any stale
+    // error first so a previous API call cannot make this UI read-only.
+    SetLastError(ERROR_SUCCESS);
     HANDLE ui_mutex = CreateMutexW(nullptr, TRUE, ctl_name.c_str());
     const bool observer =
         ui_mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS;
