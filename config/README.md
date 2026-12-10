@@ -1,9 +1,32 @@
 # config/ — index
 
 Every JSON here is a runnable engine config: `hft_mvp.exe --config=config/<file>`.
-`risk_limits.json` is **not** a config; it is loaded from the config's own
-directory (`cfg_dir/risk_limits.json`), so a config in a subfolder uses that
-subfolder's risk limits.
+Risk limits are explicit **risk guard** parameters, not hidden strategy alpha.
+The Strategy Trading baseline shows and edits them; at START the UI writes
+`risk_guard.ini` and passes it via `--risk-guard`. A config subfolder may carry
+its own `risk_guard.ini`; the engine auto-loads that sibling file when no
+explicit `--risk-guard` is supplied.
+
+```ini
+max_daily_loss=500
+max_position_per_symbol=0.1
+max_orders_per_hour=100
+min_order_spacing_sec=120
+max_open_positions=2
+max_spread_slow_points=20
+max_notional=0
+<SYM>.max_position_per_symbol=1.0
+<SYM>.max_notional=100000
+```
+
+`max_position_per_symbol` is in lots; `max_notional` is per order in account
+currency (`0` = off). A per-symbol value overrides only that symbol. Raising a
+symbol above the global lot cap requires both an explicit per-symbol position
+cap and a positive notional cap; `--check-config` rejects the file otherwise.
+Do not raise the global cap just to admit one lot.
+
+The legacy `risk_limits.json` files were removed; values are now explicit
+baseline/risk-guard inputs.
 
 Naming convention: `<mode>_<venue-or-purpose>_<env>.json`
 - **mode**: `cfix` (cFIX quote + EA/broker exec), `twoleg`, `replay`, `udp`.
@@ -34,7 +57,7 @@ profile or legacy store — `--print-effective` tells you which.
 | `cfix_multiasset_live.json` | cfix | cFIX (IC Markets, SecurityID map) | QuoDemo MT5 (EA) | 10 FX/metals/crypto | The main live multi-asset config. Per-symbol `<SYM>.point`, `provider.2.symbol_map`. |
 | `twoleg_btc_live.json` | twoleg | venue 1 | QuoDemo (venue 2) | BTCUSD | Single-symbol twoleg live. |
 | `twoleg_multi_live.json` | twoleg | venue 2 (QuoDemo) | venue 3 | BTCUSD, DOGUSD | Two-broker hedge, `combined_gap` exit. |
-| `twoleg_xauusd_mtsuffix/twoleg_xauusd.json` | twoleg | venue 2 | venue 3 | XAUUSDs | Self-contained (own `risk_limits.json`); uses MT `XAUUSDs` suffix + `symbol_map XAUUSD=XAUUSDs`. |
+| `twoleg_xauusd_mtsuffix/twoleg_xauusd.json` | twoleg | venue 2 | venue 3 | XAUUSDs | Self-contained (own `risk_guard.ini`); uses MT `XAUUSDs` suffix + `symbol_map XAUUSD=XAUUSDs`. |
 
 ## Discovery / probe
 

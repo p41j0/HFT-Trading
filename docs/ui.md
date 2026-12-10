@@ -566,12 +566,14 @@ never has to carry a trading mode.
   `window`, `pair_slots`, `entry_order_type`, `entry_limit_offset_points`) and
   the E1 exit knobs (`use_close_gap`, `close_gap_points`,
   `close_gap_start_delay_ms`, `tp_sl_anchor`), loaded from the selected config
-  and its sibling `risk_limits.json`. The fields are editable; `Reload from
+  and its sibling `risk_guard.ini`. The fields are editable; `Reload from
   config` discards edits. With `Apply baseline at START` checked, **START
-  TRADING** writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini` (outside
-  the repo) and appends `--strategy-override=<path>`. The engine validates that
-  allow-list (`hft::kOverrideFields`) and the lot against
-  `max_position_per_symbol`, then prepends it to its in-memory config. Repo
+  TRADING** writes `%LOCALAPPDATA%\hft-platform\strategy_override.ini` and
+  `risk_guard.ini` (outside the repo) and appends `--strategy-override=<path>`
+  and `--risk-guard=<path>`. The engine validates the strategy allow-list
+  (`hft::kOverrideFields`) and the lot against the effective
+  `max_position_per_symbol` (global or `<SYM>.*` in `risk_guard.ini`), then
+  prepends it to its in-memory config. Repo
   config files are never modified and the override contains no ports or
   passwords.
   - The editor is one column per symbol with a selector; a restart banner warns

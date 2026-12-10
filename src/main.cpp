@@ -370,7 +370,8 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
         !trade->serves(preset.symbol))
         return fail("trade venue is not a SLOW provider for " + preset.symbol);
 
-    auto e = std::make_unique<SymbolEngine>(limits, preset.contract_size);
+    auto e = std::make_unique<SymbolEngine>(
+        limits.for_symbol(preset.symbol), preset.contract_size);
     e->symbol      = preset.symbol;
     e->group       = preset.group;
     e->name        = preset.instance;
@@ -960,7 +961,9 @@ bool apply_strategy_override_file(
                     ": lot must be a positive 0.01 step";
                 return false;
             }
-            if (limits.max_position_micro > 0 && micro > limits.max_position_micro) {
+            const Lots cap =
+                limits.for_symbol(symbol).max_position_micro;
+            if (cap > 0 && micro > cap) {
                 if (error != nullptr) *error = "line " + std::to_string(line_no) +
                     ": lot above risk max_position_micro";
                 return false;
@@ -1100,6 +1103,8 @@ int main(int argc, char** argv) {
         option_value("--ctrade-profile");
     const std::optional<std::string> strategy_override_arg =
         option_value("--strategy-override");
+    const std::optional<std::string> risk_guard_arg =
+        option_value("--risk-guard");
     const std::optional<std::string> symbol_arg = option_value("--symbol");
     const std::optional<std::string> wire_a_arg = option_value("--wire-a");
     const std::optional<std::string> wire_b_arg = option_value("--wire-b");
@@ -1149,12 +1154,14 @@ int main(int argc, char** argv) {
         return slash == std::string::npos ? std::string("config")
                                           : cfg_path.substr(0, slash);
     }();
-    const std::string risk_path = cfg_dir + "/risk_limits.json";
-
     bool cfg_loaded  = false;
-    bool risk_loaded = false;
     AppConfig         cfg    = load_app_config(cfg_path, &cfg_loaded);
-    const RiskLimits  limits = load_risk_limits(risk_path, &risk_loaded);
+    RiskLimits  limits{};
+    std::string risk_error;
+    if (!limits.valid(&risk_error)) {
+        std::printf("FATAL risk guard defaults: %s\n", risk_error.c_str());
+        return 2;
+    }
     bool cfix_sym_loaded = false; // --cfix-symbols applied
 
     // cFIX symbol-set override (UI editor): when --cfix-symbols=<path> is given
@@ -1220,6 +1227,37 @@ int main(int argc, char** argv) {
         if (!check_config)
             std::printf("cfix symbols override: %zu symbol(s) from %s\n",
                         sym_rows.size(), cfix_sym_arg->c_str());
+    }
+
+    std::size_t risk_guard_count = 0;
+    std::string risk_guard_path;
+    if (risk_guard_arg) {
+        if (risk_guard_arg->empty()) {
+            std::printf("FATAL risk guard: --risk-guard requires a path\n");
+            return 2;
+        }
+        std::error_code ec;
+        const auto abs_path =
+            std::filesystem::absolute(*risk_guard_arg, ec);
+        risk_guard_path = ec ? *risk_guard_arg : abs_path.string();
+    } else {
+        std::error_code ec;
+        const auto sibling = std::filesystem::path(cfg_path).parent_path() /
+                             "risk_guard.ini";
+        if (std::filesystem::exists(sibling, ec))
+            risk_guard_path = sibling.string();
+    }
+    if (!risk_guard_path.empty()) {
+        std::string error;
+        if (!apply_risk_guard_file(risk_guard_path, split_list(cfg.symbols),
+                                   limits, &risk_guard_count, &error)) {
+            std::printf("FATAL risk guard: %s: %s\n",
+                        risk_guard_path.c_str(), error.c_str());
+            return 2;
+        }
+        if (!check_config)
+            std::printf("RISK GUARD: %zu key(s) from %s\n",
+                        risk_guard_count, risk_guard_path.c_str());
     }
 
     // S20: an enabled but malformed schedule must never run with an
@@ -2749,8 +2787,10 @@ int main(int argc, char** argv) {
                     cfg_loaded ? "OK (config file loaded)" : "FAIL (defaults)");
         std::printf("  cwd        : %s\n", cwd.c_str());
         std::printf("  config     : %s\n", cfg_path.c_str());
-        std::printf("  risk       : %s%s\n", risk_path.c_str(),
-                    risk_loaded ? "" : " (missing: risk defaults)");
+        if (!risk_guard_path.empty())
+            std::printf("  risk       : defaults + risk_guard.ini\n");
+        else
+            std::printf("  risk       : defaults (no risk_guard.ini)\n");
         std::printf("  mode       : %s\n", cfg.mode.c_str());
         std::printf("  order venue: %s (%s)\n", cfg.order_venue.c_str(),
                     cfg.cfix_password.empty() ? "no password" : "password present");
@@ -2906,6 +2946,26 @@ int main(int argc, char** argv) {
                             "exit_dev=%.0f win=%.0f slots=%.0f\n",
                             nm.c_str(), otype.c_str(), ooffset, exit_dev,
                             window, slots);
+                const double lot = lookup_num(cfg.raw, nm + ".lot", cfg.lot);
+                const long long lot_micro =
+                    std::llround(lot * LOT_SCALE);
+                const double lot_round_trip =
+                    static_cast<double>(lot_micro) /
+                    static_cast<double>(LOT_SCALE);
+                const Lots lot_cap =
+                    limits.for_symbol(nm).max_position_micro;
+                if (!std::isfinite(lot) || lot_micro <= 0 ||
+                    std::fabs(lot - lot_round_trip) > 1e-9) {
+                    std::printf("  FATAL config: %s.lot must be a positive "
+                                "0.01 step\n", nm.c_str());
+                    point_invalid = true;
+                } else if (lot_cap > 0 && lot_micro > lot_cap) {
+                    std::printf("  FATAL config: %s.lot (%lld micro) exceeds "
+                                "risk max_position_per_symbol (%lld micro)\n",
+                                nm.c_str(), static_cast<long long>(lot_micro),
+                                static_cast<long long>(lot_cap));
+                    point_invalid = true;
+                }
                 if (!std::isfinite(exit_dev) || exit_dev < 0.0 ||
                     exit_dev > 1e6 || !std::isfinite(window) ||
                     window < 0.0 || window > 1e6 ||
@@ -3048,6 +3108,9 @@ int main(int argc, char** argv) {
                 std::printf("               %s = %s\n", key.c_str(),
                             value.c_str());
         }
+        if (!risk_guard_path.empty())
+            std::printf("  risk guard : %zu key(s) from %s\n",
+                        risk_guard_count, risk_guard_path.c_str());
         std::printf("  entry      : type=%s offset=%.2f | exec_guard=%s "
                     "(%dms %d/%d) slip_guard=%s (%.1fpts %d/%d)\n",
                     cfg.entry_order_type.c_str(), cfg.entry_limit_offset_points,
@@ -3271,6 +3334,14 @@ int main(int argc, char** argv) {
                     limits.max_orders_per_hour,
                     limits.min_order_spacing_sec,
                     limits.max_open_positions, limits.max_spread_points);
+        for (const auto& [symbol, over] : limits.per_symbol) {
+            std::printf("  risk sym   : %-8s pos_micro=%lld notional=%.2f\n",
+                        symbol.c_str(),
+                        static_cast<long long>(
+                            over.max_position_micro.value_or(
+                                limits.max_position_micro)),
+                        over.max_notional.value_or(limits.max_notional));
+        }
         std::printf("  ports      : metrics=%u extra_feed=%s extra_ea=%s "
                     "fanout=%s\n",
                     static_cast<unsigned>(cfg.metrics_port),
@@ -3367,6 +3438,14 @@ int main(int argc, char** argv) {
                 lookup_num(cfg.raw, pf + "max_spread_points", limits.max_spread_points)));
             Lots lot_i = static_cast<Lots>(std::llround(
                 lookup_num(cfg.raw, pf + "lot", cfg.lot) * LOT_SCALE));
+            const Lots lot_cap = limits.for_symbol(nm).max_position_micro;
+            if (lot_cap > 0 && lot_i > lot_cap) {
+                std::printf("FATAL config: %s.lot (%lld micro) exceeds "
+                            "risk max_position_per_symbol (%lld micro)\n",
+                            nm.c_str(), static_cast<long long>(lot_i),
+                            static_cast<long long>(lot_cap));
+                return 2;
+            }
             // Contract size per symbol for exact P&L (EURUSD 100000, crypto 1
             // unit per lot); `venue_contract_sizes` overrides it per broker.
             double contract_i =
@@ -3425,7 +3504,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
 
-            auto e = std::make_unique<SymbolEngine>(limits, contract_i);
+            auto e = std::make_unique<SymbolEngine>(
+                limits.for_symbol(nm), contract_i);
             e->symbol   = nm;
             e->group    = group_name;
             e->name     = instance_name;
@@ -9741,6 +9821,22 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
+                const double sym_notional =
+                    limits.max_notional_for(eng->symbol);
+                if (sym_notional > 0.0) {
+                    const double notional = hft::CreditLimit::notional(
+                        sig->qty, eng->contract_size, sig->reference_price);
+                    if (!hft::CreditLimit::allow(notional, sym_notional)) {
+                        metrics_snap.risk_rejected.fetch_add(
+                            1, std::memory_order_relaxed);
+                        char why[96];
+                        std::snprintf(why, sizeof(why),
+                                      "notional %.2f > symbol cap %.2f",
+                                      notional, sym_notional);
+                        risk_audit(eng->name, "notional-symbol", why);
+                        continue;
+                    }
+                }
                 // TwoLeg: both engines share the same spread strategy; each
                 // executes only the side for its own venue (single-leg
                 // strategies always signal their own venue, so this is a no-op).
@@ -10050,6 +10146,8 @@ int main(int argc, char** argv) {
                             continue;
                         }
                     }
+                    const double mirror_cap =
+                        limits.max_notional_for(twin->symbol);
                     if (cfg.max_notional > 0.0) {
                         const double c2 = twin->contract_size;
                         const double mirror_notional =
@@ -10069,6 +10167,28 @@ int main(int argc, char** argv) {
                                 "mirror notional %.2f > max %.2f",
                                 mirror_notional, cfg.max_notional);
                             risk_audit(twin->name, "notional", why);
+                            continue;
+                        }
+                    }
+                    if (mirror_cap > 0.0) {
+                        const double mirror_notional =
+                            hft::CreditLimit::notional(
+                                msig.qty, twin->contract_size,
+                                msig.reference_price);
+                        if (!hft::CreditLimit::allow(mirror_notional,
+                                                     mirror_cap)) {
+                            std::printf("REJECT [%s] mirror notional %.2f > "
+                                        "symbol cap %.2f\n",
+                                        twin->name.c_str(), mirror_notional,
+                                        mirror_cap);
+                            metrics_snap.risk_rejected.fetch_add(
+                                1, std::memory_order_relaxed);
+                            char why[96];
+                            std::snprintf(why, sizeof(why),
+                                          "mirror notional %.2f > symbol cap "
+                                          "%.2f",
+                                          mirror_notional, mirror_cap);
+                            risk_audit(twin->name, "notional-symbol", why);
                             continue;
                         }
                     }

@@ -863,7 +863,8 @@ strategi per simbol tanpa mengubah file config di repo. Dengan
 allow-list (`min_gap_points`, `max_spread_points`, `lot`, `exit_mode`,
 `combined_target_points`, `leg_tp_points`, `leg_sl_points`,
 `pair_confirm_ms`, `pair_tp_money`, `pair_sl_money`, dan parameter hold
-terkait), memvalidasi lot terhadap `max_position_per_symbol`, lalu menaruh
+terkait), memvalidasi lot terhadap `max_position_per_symbol` efektif (global
+atau `<SYM>.max_position_per_symbol` dari `risk_guard.ini`), lalu menaruh
 nilai sebagai overlay di memori sebelum config dibaca. File repo, port, dan
 password tidak disentuh. Nilai efektif juga terlihat di
 `hft_mvp.exe ... --strategy-override=<path> --check-config`.
@@ -1114,7 +1115,7 @@ sama untuk tiap provider. Input TFX murni tetap di-append sesuai urutan argumen
   jual venue termahal, exit S14 yang sama.
 
 Hanya satu pair live per symbol (semantik engine), dan pair butuh
-`max_open_positions >= 2` di `risk_limits.json`.
+`max_open_positions >= 2` di `risk_guard.ini`.
 
 **Dari UI**: tab **Backtester** → isi `Config` dan `Tick files` (satu atau
 beberapa `.tfx`, `.ticks`, atau direktori dipisahkan `;`) → **RUN ISOLATED
@@ -1219,7 +1220,9 @@ dengan corpus `fuzz/corpus/`.
 | `STALE venue data` | salah satu feeder belum tick dalam `stale_limit_sec`; cek EA feeder & simbol chart |
 | `route MISS symbol=…` | nama simbol chart ≠ entri `"symbols"`; gunakan nama persis broker (mis. `XAUUSDs`) |
 | `SKIP max_open_positions` | stack penuh; tunggu exit atau FLATTEN ALL |
-| `REJECT min order spacing` | `risk_limits.json` min_order_spacing_sec (alias kompatibilitas min_order_time_sec; atau per-simbol) |
+| `REJECT min order spacing` | `risk_guard.ini`
+ min_order_spacing_sec (alias kompatibilitas min_order_time_sec;
+ atau per-simbol) |
 | `/metrics` 401 | `METRICS_TOKEN` diset; kirim `Authorization: Bearer <token>` dengan nilai persis |
 | `RECOVERY … stay gated` | snapshot datang dari venue/simbol yang tidak punya engine; perbaiki port/simbol; engine akan mencoba AUDIT lagi |
 | order limit tidak terisi | `entry_order_type` non-market memakai `limit_price`; watchdog membatalkannya di ~5 s bila belum ada REPORT |

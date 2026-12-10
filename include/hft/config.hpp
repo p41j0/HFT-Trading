@@ -358,6 +358,13 @@ struct AppConfig {
 // instead of silently trading on defaults.
 AppConfig load_app_config(const std::string& path, bool* loaded = nullptr);
 RiskLimits load_risk_limits(const std::string& path, bool* loaded = nullptr);
+RiskLimits load_risk_limits(const std::string& path,
+                            const std::vector<std::string>& symbols,
+                            bool* loaded = nullptr);
+bool apply_risk_guard_file(const std::string& path,
+                           const std::vector<std::string>& symbols,
+                           RiskLimits& limits, std::size_t* applied,
+                           std::string* error);
 
 // Lint the top-level JSON keys of a config against the central registry
 // (hft/config_schema.hpp): returns the keys that are neither a known top-level

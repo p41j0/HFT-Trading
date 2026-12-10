@@ -1076,6 +1076,79 @@ int main() {
         CHECK(pair_risk.accepted() == 1); // failed check consumed nothing
     }
 
+    // 4b. Per-symbol risk caps: a symbol override can admit 1 lot while other
+    // symbols keep the global 0.1-lot cap.
+    {
+        RiskLimits limits;
+        limits.max_position_micro = 10;
+        limits.max_orders_per_hour = 100;
+        limits.min_order_spacing_sec = 0;
+        limits.per_symbol["TEST"].max_position_micro = 100;
+        limits.per_symbol["TEST"].max_notional = 250000.0;
+
+        Signal s{};
+        std::strncpy(s.symbol, "TEST", sizeof(s.symbol) - 1);
+        s.venue_id = 2;
+        s.side = Side::Buy;
+        s.qty = 100;
+        const Nanos t = now_ns();
+        RiskManager per_symbol(limits.for_symbol("TEST"));
+        CHECK(per_symbol.validate(s, 0, 0.0, t));
+        CHECK(limits.for_symbol("TEST").max_position_micro == 100);
+        CHECK(limits.max_notional_for("TEST") == 250000.0);
+        CHECK(limits.for_symbol("OTHER").max_position_micro == 10);
+        CHECK(limits.max_notional_for("OTHER") == 0.0);
+        RiskLimits unsafe = limits;
+        unsafe.per_symbol["TEST"].max_notional.reset();
+        unsafe.max_notional = 0.0;
+        CHECK(!unsafe.valid(nullptr));
+
+        RiskManager global(limits.for_symbol("OTHER"));
+        CHECK(!global.validate(s, 0, 0.0, t));
+
+        const auto path = std::filesystem::temp_directory_path() /
+                          "hft-risk-per-symbol-test.json";
+        {
+            std::ofstream f(path);
+            f << "{\"max_position_per_symbol\":0.1,"
+                 "\"TEST.max_position_per_symbol\":1.0,"
+                 "\"TEST.max_notional\":250000}";
+        }
+        bool loaded = false;
+        const RiskLimits parsed =
+            load_risk_limits(path.string(), {"TEST"}, &loaded);
+        CHECK(loaded);
+        CHECK(parsed.for_symbol("TEST").max_position_micro == 100);
+        CHECK(parsed.max_notional_for("TEST") == 250000.0);
+        CHECK(parsed.valid(nullptr));
+        std::filesystem::remove(path);
+
+        const auto guard_path = std::filesystem::temp_directory_path() /
+                                "hft-risk-guard-test.ini";
+        {
+            std::ofstream f(guard_path);
+            f << "max_daily_loss=500\n"
+                 "max_position_per_symbol=0.1\n"
+                 "max_orders_per_hour=100\n"
+                 "min_order_spacing_sec=120\n"
+                 "max_open_positions=2\n"
+                 "max_spread_slow_points=20\n"
+                 "max_notional=0\n"
+                 "TEST.max_position_per_symbol=1.0\n"
+                 "TEST.max_notional=250000\n";
+        }
+        RiskLimits guarded;
+        std::size_t applied = 0;
+        std::string guard_error;
+        CHECK(apply_risk_guard_file(guard_path.string(), {"TEST"}, guarded,
+                                    &applied, &guard_error));
+        CHECK(applied == 9);
+        CHECK(guarded.for_symbol("TEST").max_position_micro == 100);
+        CHECK(guarded.max_notional_for("TEST") == 250000.0);
+        CHECK(guarded.valid(nullptr));
+        std::filesystem::remove(guard_path);
+    }
+
     // 5. Execution stub: send + report round trip (Px / micro-lots).
     {
         MarketFokGateway gw;

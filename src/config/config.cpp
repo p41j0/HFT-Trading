@@ -1,6 +1,7 @@
 #include "hft/config.hpp"
 #include "hft/config_schema.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -443,6 +444,12 @@ AppConfig load_app_config(const std::string& path, bool* loaded) {
 }
 
 RiskLimits load_risk_limits(const std::string& path, bool* loaded) {
+    return load_risk_limits(path, {}, loaded);
+}
+
+RiskLimits load_risk_limits(const std::string& path,
+                            const std::vector<std::string>& symbols,
+                            bool* loaded) {
     RiskLimits lim; // defaults
     if (loaded != nullptr) *loaded = false;
     const std::string s = slurp(path);
@@ -460,6 +467,26 @@ RiskLimits load_risk_limits(const std::string& path, bool* loaded) {
     lim.min_order_spacing_sec = get_int(s, "min_order_spacing_sec",
         get_int(s, "min_order_time_sec", lim.min_order_spacing_sec));
     lim.max_spread_points   = get_num(s, "max_spread_slow_points", lim.max_spread_points);
+    lim.max_notional        = get_num(s, "max_notional", lim.max_notional);
+
+    for (const auto& symbol : symbols) {
+        if (symbol.empty()) continue;
+        SymbolRiskLimit over;
+        const std::string prefix = symbol + ".";
+        if (key_pos(s, prefix + "max_position_per_symbol") != std::string::npos) {
+            over.max_position_micro = static_cast<Lots>(std::llround(
+                get_num(s, prefix + "max_position_per_symbol",
+                        static_cast<double>(lim.max_position_micro) / LOT_SCALE) *
+                LOT_SCALE));
+        }
+        if (key_pos(s, prefix + "max_notional") != std::string::npos) {
+            over.max_notional =
+                get_num(s, prefix + "max_notional", lim.max_notional);
+        }
+        if (over.max_position_micro.has_value() ||
+            over.max_notional.has_value())
+            lim.per_symbol.emplace(symbol, over);
+    }
     return lim;
 }
 
@@ -498,6 +525,122 @@ std::vector<std::string> lint_unknown_config_keys(
             unknown.push_back(std::move(key));
     }
     return unknown;
+}
+
+bool apply_risk_guard_file(const std::string& path,
+                           const std::vector<std::string>& symbols,
+                           RiskLimits& limits, std::size_t* applied,
+                           std::string* error) {
+    if (applied != nullptr) *applied = 0;
+    std::ifstream in(path);
+    if (!in) {
+        if (error != nullptr) *error = "cannot open " + path;
+        return false;
+    }
+    const auto trim = [](std::string s) {
+        const std::size_t b = s.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) return std::string{};
+        const std::size_t e = s.find_last_not_of(" \t\r\n");
+        return s.substr(b, e - b + 1);
+    };
+    const auto parse_number = [](const std::string& s, double& out) {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const double v = std::strtod(s.c_str(), &end);
+        if (end == nullptr || *end != '\0' || errno == ERANGE ||
+            !std::isfinite(v))
+            return false;
+        out = v;
+        return true;
+    };
+    const auto known_symbol = [&](const std::string& symbol) {
+        return std::find(symbols.begin(), symbols.end(), symbol) !=
+               symbols.end();
+    };
+    const auto parse_micro = [](double lots) {
+        return static_cast<Lots>(std::llround(lots * LOT_SCALE));
+    };
+
+    std::string line;
+    std::size_t line_no = 0;
+    std::size_t count = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line_no == 1 && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": expected key=value";
+            return false;
+        }
+        const std::string key = trim(line.substr(0, eq));
+        const std::string value = trim(line.substr(eq + 1));
+        double number = 0.0;
+        if (!parse_number(value, number)) {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": not a finite number: " + value;
+            return false;
+        }
+
+        const std::size_t dot = key.rfind('.');
+        if (dot != std::string::npos) {
+            const std::string symbol = key.substr(0, dot);
+            const std::string field = key.substr(dot + 1);
+            if (!known_symbol(symbol)) {
+                if (error != nullptr)
+                    *error = "line " + std::to_string(line_no) +
+                             ": symbol not in config: " + symbol;
+                return false;
+            }
+            SymbolRiskLimit& over = limits.per_symbol[symbol];
+            if (field == "max_position_per_symbol") {
+                over.max_position_micro = parse_micro(number);
+            } else if (field == "max_notional") {
+                over.max_notional = number;
+            } else {
+                if (error != nullptr)
+                    *error = "line " + std::to_string(line_no) +
+                             ": unsupported risk guard key: " + key;
+                return false;
+            }
+        } else if (key == "max_daily_loss") {
+            limits.max_daily_loss = number;
+        } else if (key == "max_position_per_symbol") {
+            limits.max_position_micro = parse_micro(number);
+        } else if (key == "max_orders_per_hour") {
+            limits.max_orders_per_hour = static_cast<int>(std::llround(number));
+        } else if (key == "min_order_spacing_sec") {
+            limits.min_order_spacing_sec = static_cast<int>(std::llround(number));
+        } else if (key == "max_open_positions") {
+            limits.max_open_positions = static_cast<int>(std::llround(number));
+        } else if (key == "max_spread_slow_points") {
+            limits.max_spread_points = number;
+        } else if (key == "max_notional") {
+            limits.max_notional = number;
+        } else {
+            if (error != nullptr)
+                *error = "line " + std::to_string(line_no) +
+                         ": unsupported risk guard key: " + key;
+            return false;
+        }
+        ++count;
+    }
+    std::string valid_error;
+    if (!limits.valid(&valid_error)) {
+        if (error != nullptr) *error = valid_error;
+        return false;
+    }
+    if (applied != nullptr) *applied = count;
+    return true;
 }
 
 } // namespace hft

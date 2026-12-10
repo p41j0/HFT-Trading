@@ -35,6 +35,7 @@
 #include "hft/pair_scorer.hpp"
 #include "hft/position.hpp"
 #include "hft/risk.hpp"
+#include "hft/risk_metrics.hpp"
 #include "hft/strategy.hpp"
 #include "hft/trace_replay.hpp"
 #include "hft/types.hpp"
@@ -546,14 +547,14 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
             runner.legs.back().lot = lot;
             runner.legs.back().tp_pts = tp_pts;
             runner.legs.back().sl_pts = sl_pts;
-            runner.legs.back().risk = std::make_unique<RiskManager>(limits);
+            runner.legs.back().risk = std::make_unique<RiskManager>(limits.for_symbol(nm));
             runner.legs.emplace_back(contract);
             runner.legs.back().name = "hedge";
             runner.legs.back().venue = hedge_venue;
             runner.legs.back().lot = lot;
             runner.legs.back().tp_pts = tp_pts;
             runner.legs.back().sl_pts = sl_pts;
-            runner.legs.back().risk = std::make_unique<RiskManager>(limits);
+            runner.legs.back().risk = std::make_unique<RiskManager>(limits.for_symbol(nm));
             std::printf(
                 "backtest: %-10s type=oneleghidden fast=v%u primary=v%u "
                 "hedge=v%u point_px=%lld lot=%lld trigger=%lld spread=%lld "
@@ -659,7 +660,7 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                 leg.lot = lot;
                 leg.tp_pts = tp_pts;
                 leg.sl_pts = sl_pts;
-                leg.risk = std::make_unique<RiskManager>(limits);
+                leg.risk = std::make_unique<RiskManager>(limits.for_symbol(nm));
             }
             std::printf(
                 "backtest: %-10s type=multileg venues=",
@@ -774,7 +775,7 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
                 leg.lot = lot;
                 leg.tp_pts = tp_pts;
                 leg.sl_pts = sl_pts;
-                leg.risk = std::make_unique<RiskManager>(limits);
+                leg.risk = std::make_unique<RiskManager>(limits.for_symbol(nm));
             }
             std::printf(
                 "backtest: %-10s type=twoleg v%u<->v%u point_px=%lld "
@@ -901,7 +902,7 @@ bool build_symbols(const AppConfig& cfg, const RiskLimits& limits,
             leg.lot = lot;
             leg.tp_pts = tp_pts;
             leg.sl_pts = sl_pts;
-            leg.risk = std::make_unique<RiskManager>(limits);
+            leg.risk = std::make_unique<RiskManager>(limits.for_symbol(nm));
             std::printf(
                 "backtest: %-10s type=%s point_px=%lld lot=%lld tp=%lld "
                 "sl=%lld venue=%u\n",
@@ -1188,6 +1189,16 @@ void accept_signal(SymCtx& sym, Runner& run, const Signal& sig,
             total_realized += leg.keeper.realized_pnl();
     if (total_realized < -sim.limits.max_daily_loss) {
         std::printf("SKIP  [%s] max daily loss breached\n",
+                    run.label.c_str());
+        return;
+    }
+    const double notional_cap = sim.limits.max_notional_for(sym.symbol);
+    if (notional_cap > 0.0 &&
+        !hft::CreditLimit::allow(
+            hft::CreditLimit::notional(sig.qty, sym.contract,
+                                       sig.reference_price),
+            notional_cap)) {
+        std::printf("SKIP  [%s] order notional exceeds symbol cap\n",
                     run.label.c_str());
         return;
     }
@@ -1638,11 +1649,22 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::filesystem::path cfg_path(argv[1]);
-    const std::filesystem::path risk_path =
-        cfg_path.parent_path().empty()
-            ? std::filesystem::path("risk_limits.json")
-            : cfg_path.parent_path() / "risk_limits.json";
-    const RiskLimits limits = load_risk_limits(risk_path.string());
+    RiskLimits limits{};
+    const std::filesystem::path guard_path =
+        (cfg_path.parent_path().empty()
+             ? std::filesystem::path("risk_guard.ini")
+             : cfg_path.parent_path() / "risk_guard.ini");
+    if (std::filesystem::exists(guard_path)) {
+        std::string guard_error;
+        std::size_t applied = 0;
+        if (!apply_risk_guard_file(guard_path.string(),
+                                   split_list(cfg.symbols), limits, &applied,
+                                   &guard_error)) {
+            std::fprintf(stderr, "risk guard: %s: %s\n",
+                         guard_path.string().c_str(), guard_error.c_str());
+            return 2;
+        }
+    }
 
     const double latency_ms =
         cfg_num(cfg, "backtest_latency_ms", 150.0);

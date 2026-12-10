@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -446,7 +447,18 @@ std::string baseline_fingerprint(const StrategyBaseline& b) {
                       s.quote_max_age_ms, s.slippage_buffer_points,
                       s.lead_decay_points);
         out += llp;
+        char risk[96];
+        std::snprintf(risk, sizeof(risk), "%.6f,%.6f;",
+                      s.risk_max_position, s.risk_max_notional);
+        out += risk;
     }
+    char rglobal[192];
+    std::snprintf(rglobal, sizeof(rglobal), "|%.6f,%.6f,%d,%d,%d,%.6f,%.6f;",
+                  b.risk_max_daily_loss, b.risk_max_position,
+                  b.risk_max_orders_per_hour, b.risk_min_order_spacing_sec,
+                  b.risk_max_open_positions, b.risk_max_spread_slow_points,
+                  b.risk_max_notional);
+    out += rglobal;
     return out;
 }
 
@@ -484,9 +496,44 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
     }
     const std::string symbol = symbols[symbol_index];
 
-    const std::filesystem::path risk_path =
-        std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
-    const RiskLimits limits = load_risk_limits(risk_path.string());
+    RiskLimits limits{};
+    const auto apply_guard = [&](const std::filesystem::path& path) {
+        std::size_t applied = 0;
+        std::string guard_error;
+        if (!apply_risk_guard_file(path.string(), symbols, limits, &applied,
+                                   &guard_error)) {
+            b.error = path.filename().string() + ": " + guard_error;
+            if (error != nullptr) *error = b.error;
+            return false;
+        }
+        return true;
+    };
+    bool guard_loaded = false;
+    const std::filesystem::path state_guard =
+        std::filesystem::path(state_dir()) / "risk_guard.ini";
+    if (std::filesystem::exists(state_guard)) {
+        std::ifstream sf(state_guard);
+        std::string text((std::istreambuf_iterator<char>(sf)),
+                         std::istreambuf_iterator<char>());
+        if (text.find("# Source config: " + cfg_path) != std::string::npos) {
+            if (!apply_guard(state_guard)) return false;
+            guard_loaded = true;
+        }
+    }
+    if (!guard_loaded) {
+        const std::filesystem::path sibling =
+            std::filesystem::path(cfg_path).parent_path() / "risk_guard.ini";
+        if (std::filesystem::exists(sibling) && !apply_guard(sibling))
+            return false;
+    }
+    b.risk_max_daily_loss = limits.max_daily_loss;
+    b.risk_max_position =
+        static_cast<double>(limits.max_position_micro) / LOT_SCALE;
+    b.risk_max_orders_per_hour = limits.max_orders_per_hour;
+    b.risk_min_order_spacing_sec = limits.min_order_spacing_sec;
+    b.risk_max_open_positions = limits.max_open_positions;
+    b.risk_max_spread_slow_points = limits.max_spread_points;
+    b.risk_max_notional = limits.max_notional;
 
     // P1: resolve every configured symbol so each gets its own tp/sl (and the
     // rest of the baseline) instead of a single edited symbol.
@@ -499,11 +546,15 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
                                           cfg.min_gap_points);
         sb.max_spread_points = lookup_num(cfg.raw, prefix + "max_spread_points",
                                           limits.max_spread_points);
-        // P4 badge: the max-spread default came from risk_limits.json rather
-        // than the config when no "<SYM>.max_spread_points" key exists.
+        // P4 badge: the max-spread default came from the explicit risk guard
+        // rather than the config when no "<SYM>.max_spread_points" key exists.
         b.max_spread_from_risk[sym] =
             lookup_str(cfg.raw, prefix + "max_spread_points", "").empty();
         sb.lot               = lookup_num(cfg.raw, prefix + "lot", cfg.lot);
+        const RiskLimits effective = limits.for_symbol(sym);
+        sb.risk_max_position =
+            static_cast<double>(effective.max_position_micro) / LOT_SCALE;
+        sb.risk_max_notional = limits.max_notional_for(sym);
         const std::string sym_engines =
             lookup_str(cfg.raw, prefix + "engines", cfg.strategy);
         const bool sym_twoleg = sym_engines.find("twoleg") != std::string::npos ||
@@ -652,6 +703,59 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
     return true;
 }
 
+bool write_risk_guard(const StrategyBaseline& b, std::string* out_path,
+                      std::string* error) {
+    if (out_path != nullptr) out_path->clear();
+    const auto fail = [&](const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    RiskLimits guard;
+    guard.max_daily_loss = b.risk_max_daily_loss;
+    guard.max_position_micro = static_cast<Lots>(
+        std::llround(b.risk_max_position * LOT_SCALE));
+    guard.max_orders_per_hour = b.risk_max_orders_per_hour;
+    guard.min_order_spacing_sec = b.risk_min_order_spacing_sec;
+    guard.max_open_positions = b.risk_max_open_positions;
+    guard.max_spread_points = b.risk_max_spread_slow_points;
+    guard.max_notional = b.risk_max_notional;
+    for (const auto& [symbol, sb] : b.symbols) {
+        SymbolRiskLimit over;
+        over.max_position_micro = static_cast<Lots>(
+            std::llround(sb.risk_max_position * LOT_SCALE));
+        over.max_notional = sb.risk_max_notional;
+        guard.per_symbol[symbol] = over;
+    }
+    std::string valid_error;
+    if (!guard.valid(&valid_error))
+        return fail("risk guard: " + valid_error);
+
+    const std::filesystem::path out =
+        std::filesystem::path(state_dir()) / "risk_guard.ini";
+    std::ofstream file(out, std::ios::trunc);
+    if (!file) return fail("cannot write " + out.string());
+    file << "# Generated by hft_ui Strategy Trading at START.\n"
+         << "# Source config: " << b.source_config << "\n"
+         << "# RISK GUARD: explicit hard caps; not strategy alpha.\n"
+         << "max_daily_loss=" << format_number(b.risk_max_daily_loss) << "\n"
+         << "max_position_per_symbol=" << format_number(b.risk_max_position)
+         << "\n"
+         << "max_orders_per_hour=" << b.risk_max_orders_per_hour << "\n"
+         << "min_order_spacing_sec=" << b.risk_min_order_spacing_sec << "\n"
+         << "max_open_positions=" << b.risk_max_open_positions << "\n"
+         << "max_spread_slow_points="
+         << format_number(b.risk_max_spread_slow_points) << "\n"
+         << "max_notional=" << format_number(b.risk_max_notional) << "\n";
+    for (const auto& [symbol, sb] : b.symbols) {
+        file << symbol << ".max_position_per_symbol="
+             << format_number(sb.risk_max_position) << "\n";
+        file << symbol << ".max_notional="
+             << format_number(sb.risk_max_notional) << "\n";
+    }
+    if (out_path != nullptr) *out_path = out.string();
+    return true;
+}
+
 bool write_strategy_override(const std::string& cfg_path,
                              const StrategyBaseline& b,
                              std::string* out_path, std::string* error) {
@@ -668,10 +772,6 @@ bool write_strategy_override(const std::string& cfg_path,
     bool cfg_loaded = false;
     const AppConfig cfg = load_app_config(cfg_path, &cfg_loaded);
     if (!cfg_loaded) return fail("config not loaded: " + cfg_path);
-
-    const std::filesystem::path risk_path =
-        std::filesystem::path(cfg_path).parent_path() / "risk_limits.json";
-    const RiskLimits limits = load_risk_limits(risk_path.string());
 
     // P1: write a per-symbol block for every configured symbol that the
     // baseline knows about, so each symbol keeps its own tp/sl (and the rest
@@ -693,8 +793,9 @@ bool write_strategy_override(const std::string& cfg_path,
         if (it == b.symbols.end()) continue;
         const SymbolBaseline& sb = it->second;
         const long long micro = std::llround(sb.lot * LOT_SCALE);
-        if (limits.max_position_micro > 0 &&
-            micro > limits.max_position_micro)
+        const long long cap =
+            std::llround(sb.risk_max_position * LOT_SCALE);
+        if (cap > 0 && micro > cap)
             return fail(sym + ": lot exceeds risk max_position_per_symbol");
         file << sym << ".min_gap_points="
              << format_number(sb.min_gap_points) << "\n"
@@ -4015,6 +4116,7 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
     }
 
     std::string override_path;
+    std::string risk_guard_path;
     if (prefs.baseline.enabled) {
         if (!prefs.baseline.loaded || prefs.baseline.source_config != cfg) {
             std::string load_error;
@@ -4027,9 +4129,11 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
         }
         std::string write_error;
         if (!write_strategy_override(cfg, prefs.baseline, &override_path,
-                                    &write_error)) {
+                                    &write_error) ||
+            !write_risk_guard(prefs.baseline, &risk_guard_path,
+                              &write_error)) {
             if (error != nullptr)
-                *error = "strategy override: " + write_error;
+                *error = "baseline write: " + write_error;
             return false;
         }
         // P4: remember exactly what this START wrote so the panel can warn when
@@ -4060,6 +4164,8 @@ bool launch_engine(ConnectionsPrefs& prefs, std::string* error) {
         command += " --wire-b=" + quote_arg(wire_b);
     if (!override_path.empty())
         command += " --strategy-override=" + quote_arg(override_path);
+    if (!risk_guard_path.empty())
+        command += " --risk-guard=" + quote_arg(risk_guard_path);
     // cFIX symbols override (UI editor -> state/cfix_symbols.ini). Only for a
     // OneLeg cFIX START and only when the operator enabled + saved it.
     if (prefs.strategy == 0 && g_cfix_sym_override) {
@@ -5360,6 +5466,46 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         "to it.");
                 }
             }
+            if (ImGui::CollapsingHeader(
+                    "RISK GUARD (baseline)",
+                    ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::TextDisabled(
+                    "Explicit hard caps; not strategy alpha. Written to "
+                    "risk_guard.ini at START.");
+                const auto guard_double = [&](const char* label, double* v,
+                                              const char* tip) {
+                    ImGui::SetNextItemWidth(180.0f);
+                    if (ImGui::InputDouble(label, v, 0.0, 0.0, "%.4f"))
+                        prefs.dirty = true;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+                };
+                const auto guard_int = [&](const char* label, int* v,
+                                           const char* tip) {
+                    ImGui::SetNextItemWidth(180.0f);
+                    if (ImGui::InputInt(label, v))
+                        prefs.dirty = true;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+                };
+                guard_double("Max daily loss", &prefs.baseline.risk_max_daily_loss,
+                             "Account-currency daily loss circuit breaker.");
+                guard_double("Max position (lots)",
+                             &prefs.baseline.risk_max_position,
+                             "Global |net position| cap per symbol.");
+                guard_int("Max orders/hour",
+                          &prefs.baseline.risk_max_orders_per_hour,
+                          "Rate cap per symbol.");
+                guard_int("Min order spacing (s)",
+                          &prefs.baseline.risk_min_order_spacing_sec,
+                          "Minimum seconds between accepted orders.");
+                guard_int("Max open positions",
+                          &prefs.baseline.risk_max_open_positions,
+                          "Open engine slots per symbol.");
+                guard_double("Max spread slow (pt)",
+                             &prefs.baseline.risk_max_spread_slow_points,
+                             "Risk-layer default spread cap.");
+                guard_double("Max notional", &prefs.baseline.risk_max_notional,
+                             "Per-order account-currency cap; 0 = off.");
+            }
             // P4 restart banner: the engine only reads the override at process
             // start, so any edit is pending until the next START. While live,
             // edits cannot take effect at all.
@@ -5531,6 +5677,13 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                                                         : cur.engines.c_str());
                 num("Lot", &cur.lot, "%.2f", "Position size (0.01 step).",
                     "[G]");
+                num("Max position (lots)", &cur.risk_max_position, "%.2f",
+                    "Per-symbol hard cap; raising above the global cap "
+                    "requires max_notional > 0.",
+                    "[RISK]");
+                num("Max notional", &cur.risk_max_notional, "%.2f",
+                    "Per-symbol per-order notional cap; 0 = off.",
+                    "[RISK]");
                 if (show_oneleg && (oneleg_meanrev || oneleg_ml))
                     integer("Window", &cur.window,
                             "Rolling lookback for meanrev/ml_alpha.", "[G][1L]");

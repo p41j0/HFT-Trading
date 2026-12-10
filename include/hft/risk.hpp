@@ -5,8 +5,15 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 namespace hft {
+
+struct SymbolRiskLimit {
+    std::optional<Lots>   max_position_micro;
+    std::optional<double> max_notional;
+};
 
 struct RiskLimits {
     double max_daily_loss       = 500.0; // account currency
@@ -17,6 +24,14 @@ struct RiskLimits {
     int    min_order_spacing_sec = 120;
     int    max_open_positions   = 2;     // open engines per symbol (TwoLeg: 1 pair)
     double max_spread_points    = 20.0;  // main.xml: MaxSpread (also checked in strategy)
+    double max_notional         = 0.0;   // per-order account-ccy cap (0 = off)
+    std::unordered_map<std::string, SymbolRiskLimit> per_symbol;
+
+    // Resolve the effective limits for one base symbol. Missing overrides
+    // inherit the global values; 0 remains "off" for notional.
+    RiskLimits for_symbol(const std::string& symbol) const;
+    double max_notional_for(const std::string& symbol) const noexcept;
+    bool valid(std::string* error) const;
 };
 
 struct Rejection {

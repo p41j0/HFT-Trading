@@ -18,6 +18,8 @@ struct SymbolBaseline {
     double      min_gap_points = 50.0;
     double      max_spread_points = 150.0;
     double      lot = 0.01;
+    double      risk_max_position = 0.1;
+    double      risk_max_notional = 0.0;
     std::string exit_mode = "combined_gap";
     double      combined_target_points = 50.0;
     double      leg_tp_points = 150.0;
@@ -92,6 +94,13 @@ struct StrategyBaseline {
     bool        enabled = true;  // write the override and pass it at START
     bool        loaded = false;
     bool        leadlag_persistence_enabled = false;
+    double      risk_max_daily_loss = 500.0;
+    double      risk_max_position = 0.1;
+    int         risk_max_orders_per_hour = 100;
+    int         risk_min_order_spacing_sec = 120;
+    int         risk_max_open_positions = 2;
+    double      risk_max_spread_slow_points = 20.0;
+    double      risk_max_notional = 0.0;
     std::string source_config;   // absolute config these values came from
     std::string error;           // last load/validation error (display only)
     std::string symbol;          // selected strategy symbol (UI focus)

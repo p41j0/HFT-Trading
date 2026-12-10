@@ -305,7 +305,9 @@ Log lines and actions:
 | `FATAL config: provider ...` / `FATAL config: providers entry ...` | S2 roster invalid (role conflict, no feed, SLOW without EA route, unknown symbol, role cap, malformed `providers`); engine exits `2` before opening sockets. Run `--check-config`, inspect `provider reg:` / `provider   :` lines, then fix the config. BACKTEST entries are metadata-only |
 | `SKIP max_open_positions reached` | stack cap hit; wait for exits or FLATTEN ALL |
 | `REVERT orphan pair ...` | anti-unhedged worked; check both broker journals for the closed leg |
-| `REJECT ... min order spacing` | risk spacing (config `min_order_spacing_sec`, compatibility alias `min_order_time_sec` / risk_limits) |
+| `REJECT ... min order spacing` | risk spacing (config
+`min_order_spacing_sec`, compatibility alias `min_order_time_sec` /
+risk_guard) |
 | `SESSION [SYM] drawdown reached ... NEW entries blocked until restart` | S7 Session Control latched at the trailing points threshold. Exits/TP/SL/recovery still run; inspect the session and restart the engine only when ready to reset the synthetic balance |
 | `GUARD [exec probe] entries paused (external provider slow)` | S5 probe measured open/close slower than `exec_probe_threshold_ms`; entries resume automatically on a later fast probe. Check the test account and EA latency |
 | `GUARD [exec probe] entries paused (external probe offline)` | S5 has not completed a probe yet or the test EA disconnected. Entries stay fail-closed until a fast probe completes |
