@@ -7,6 +7,9 @@ attachment, tokens, incident playbooks and crash recovery. Commands assume
 
 ## 1. Prerequisites
 
+Instalasi VPS dari nol (paket portable ke `C:\hft`): lihat
+[`docs/install-vps-c-hft.md`](install-vps-c-hft.md).
+
 - MT5 terminals logged in manually (TradeQuo `TradeQuo-Demo`, IC Markets
   `ICMarketsSC-Demo`) — MT5 credentials are never stored by the engine.
 - Both terminals: **Algo Trading ON** and `127.0.0.1` whitelisted

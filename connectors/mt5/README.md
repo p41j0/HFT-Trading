@@ -22,8 +22,10 @@ enabled because the executor places orders.
    `%APPDATA%\MetaQuotes\Terminal\<terminal-hash>\MQL5\Experts\`.
 2. Compile both in MetaEditor 64 (F7). They are self-contained apart from the
    standard `<Trade\Trade.mqh>` include, so no extra include path is needed.
-3. In the terminal enable **Tools -> Options -> Expert Advisors -> Allow
-   algorithmic trading**.
+3. In the terminal open **Tools -> Options -> Expert Advisors**: enable
+   **Allow algorithmic trading**, and add `127.0.0.1` to
+   **Allow WebRequest for listed URL**. Without the whitelist the sockets fail
+   with err 4014 and the bridge never connects.
 4. Attach the feeder to the symbol chart with `InpPort` matching
    `slow_tcp_port` (default `20003`).
 5. Attach the executor to the **same chart** with `InpPort` matching

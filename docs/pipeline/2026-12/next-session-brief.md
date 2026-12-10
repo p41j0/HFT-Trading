@@ -4,11 +4,11 @@
 
 | Item | Nilai |
 |---|---|
-| Status terakhir | Verifikasi baseline sesi baru: build `build_verify` Release sukses, ctest 8/8 hijau (tanpa perubahan kode) |
-| Sesi selesai | P0-a/b/c (no-go), audit, chunk 3–7, dist, recovery-test+coverage, verifikasi-baseline |
-| Artefak terakhir | commit `8314a8c` (docs status+coverage) + commit docs STATUS verifikasi ini |
-| Commit terakhir yang diperiksa | `8314a8c` (HEAD `main`, ahead 2 dari `origin/main`/`3b29dc9`) |
-| Catatan | Awal sesi `main` sudah ahead 2 (`a320d1c`, `8314a8c`), belum di-push; `cmake`/`ctest` tak di PATH, dipakai VS 2022 BuildTools. Build/ctest 8/8 hijau. Coverage terukur lokal via WSL Ubuntu 22.04 + gcov: **68.05%** total, `recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8% (lihat `PRODUCTION_READINESS.md` G7). **Gerbang go-live G5–G8 BELUM**: uji DEMO end-to-end, uji restart/crash proses nyata, coverage money-path ≥70%, demo N hari — semuanya butuh broker/akun demo. ML gate NO-GO (gate OFF), ONNX OFF (model linear JSON). |
+| Status terakhir | Verifikasi baseline + catat utang G5–G8 + fix START (MP-03) + tutorial VPS + paket portable ber-CA |
+| Sesi selesai | P0-a/b/c (no-go), audit, chunk 3–7, dist, recovery-test+coverage, verifikasi-baseline, catat-utang-operator, fix-start-preflight, vps-install-manual, portable-ca-bundle |
+| Artefak terakhir | commit `4e7d883` + `docs/install-vps-c-hft.md` + `dist/hft-portable-20261210-4e7d883.zip` (25.28 MB, SHA256 `F0311E31…E6DC9D`) + fix START/manual/script (sesi ini) |
+| Commit terakhir yang diperiksa | `4e7d883` (HEAD sebelum commit sesi ini; CI 7/7 hijau) |
+| Catatan | Build `build_verify` Release + ctest 8/8 hijau; `cmake`/`ctest` dipakai dari VS 2022 BuildTools. Coverage terukur lokal via WSL Ubuntu 22.04 + gcov: **68.05%** total, `recovery.cpp` 99.5%, `ea_executor.cpp` 41.9%, `fix_order_session.cpp` 17.8% (lihat `PRODUCTION_READINESS.md` G7). **Gerbang go-live G5–G8 BELUM dan merupakan utang operator (user)**: uji DEMO end-to-end, restart/crash nyata, coverage money-path ≥70%, demo N hari — operator menjalankan di akun DEMO dan melaporkan hasilnya ke sesi agent untuk dicatat (§9.1). ML gate NO-GO (gate OFF), ONNX OFF (model linear JSON). FIX START: preflight UI memblokir LIVE EA tanpa `EA_AUTH_TOKEN` (pesan aksi) + menampilkan baris FATAL engine di panel; build/ctest 8/8. VPS live TLS: akar masalah `third_party/ca-bundle.crt` tidak ikut paket portable; `tools/make_portable.ps1` kini menyalinnya dan zip baru memuatnya. MT5 wajib Allow WebRequest `127.0.0.1` + Algo Trading. Perubahan sesi ini di-commit (fix START, manual VPS, script portable). |
 
 Aturan pembaruan: setiap sesi WAJIB mengubah baris tabel di atas sebelum
 ditutup (status, sesi selesai, artefak, commit, catatan). Jika sesi gagal di

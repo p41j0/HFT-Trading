@@ -243,5 +243,21 @@ Service/Task, dan kendalikan via config + journal + metrics. UI opsional.
 - Hasil coverage money-path.
 - Konfirmasi utang ML/ONNX dipahami.
 
+### 9.1 Utang operator (G5–G8) — dicatat 2026-12-10
+G5–G8 **bukan** pekerjaan agent headless: operator (pemilik akun demo)
+menjalankan uji di terminal broker/akun DEMO, lalu melaporkan hasilnya ke sesi
+agent untuk dicatat di dokumen ini. Status per 2026-12-10: **BELUM dijalankan**.
+
+| # | Kewajiban operator | Bukti yang dilampirkan | Status |
+|---|---|---|---|
+| G5 | Uji end-to-end DEMO (engine+UI+EA; order→fill nyata, bukan stub) | log engine, journal `state/*.journal`, bukti order di MT5/cTrader, PnL per simbol | belum |
+| G6 | Uji restart/crash saat posisi terbuka / order tertunda | log restart, journal tanpa order ganda, hasil rekonsiliasi posisi | belum |
+| G7 | Coverage money-path ≥ 70% (terukur 68.05%) | laporan coverage (`tools/measure_coverage.py`), fokus `ea_executor.cpp`/`fix_order_session.cpp` | belum |
+| G8 | Jalankan akun DEMO ≥ N hari (N ditetapkan operator, mis. 3–7) | rekap harian fill/PnL/recovery/stale-feed gate | belum |
+
+Aturan pencatatan: setiap hasil gerbang dicatat dengan tanggal, konfigurasi/akun
+yang dipakai (tanpa kredensial), dan artefak bukti. Jangan mengubah status gate
+menjadi ✓ tanpa bukti yang dapat diperiksa.
+
 **Kesimpulan:** fondasi teknis (build, tes, audit, fail-closed) siap; **go-live
 menunggu G5–G8 dijalankan pada akun demo**. Dokumen ini menjadi syarat rilis.
