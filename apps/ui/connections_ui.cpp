@@ -273,6 +273,8 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "random_close_from_sec") return &s.random_close_from_sec;
         if (n == "random_close_to_sec") return &s.random_close_to_sec;
         if (n == "commission_points") return &s.commission_points;
+        if (n == "slippage_buffer_points") return &s.slippage_buffer_points;
+        if (n == "lead_decay_points") return &s.lead_decay_points;
         if (n == "exit_dev_points") return &s.exit_dev_points;
         if (n == "entry_limit_offset_points")
             return &s.entry_limit_offset_points;
@@ -304,6 +306,9 @@ bool symbol_baseline_ok(const SymbolBaseline& s, std::string* error) {
         if (n == "signal_mode") return &s.signal_mode;
         if (n == "momentum_window_ms") return &s.momentum_window_ms;
         if (n == "gap_fast_ticks") return &s.gap_fast_ticks;
+        if (n == "persist_prints") return &s.persist_prints;
+        if (n == "persist_window_ms") return &s.persist_window_ms;
+        if (n == "quote_max_age_ms") return &s.quote_max_age_ms;
         if (n == "window") return &s.window;
         if (n == "pair_slots") return &s.pair_slots;
         if (n == "protect_throttle_ms") return &s.protect_throttle_ms;
@@ -435,6 +440,12 @@ std::string baseline_fingerprint(const StrategyBaseline& b) {
             s.use_exit_spread_gate ? 1 : 0, s.protect_sl_from_hold ? 1 : 0,
             s.broker_tp_sl_enabled ? 1 : 0, s.smart_close_enabled ? 1 : 0);
         out += extra;
+        char llp[160];
+        std::snprintf(llp, sizeof(llp), "%d,%d,%d,%.6f,%.6f;",
+                      s.persist_prints, s.persist_window_ms,
+                      s.quote_max_age_ms, s.slippage_buffer_points,
+                      s.lead_decay_points);
+        out += llp;
     }
     return out;
 }
@@ -497,11 +508,14 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
             lookup_str(cfg.raw, prefix + "engines", cfg.strategy);
         const bool sym_twoleg = sym_engines.find("twoleg") != std::string::npos ||
                                 sym_engines.find("multileg") != std::string::npos;
+        const bool sym_llp =
+            sym_engines.find("leadlag_persistence") != std::string::npos;
         const std::string default_exit_mode =
-            sym_twoleg ? "combined_gap" : "tpsl";
+            sym_llp ? "tpsl" : (sym_twoleg ? "combined_gap" : "tpsl");
         std::string sym_exit_mode =
             lookup_str(cfg.raw, prefix + "exit_mode", default_exit_mode);
         if (sym_exit_mode.empty()) sym_exit_mode = default_exit_mode;
+        if (sym_llp) sym_exit_mode = "tpsl";
         if (!sym_twoleg && sym_exit_mode == "combined_gap")
             sym_exit_mode = "tpsl";
         sb.engines = sym_engines;
@@ -516,8 +530,9 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         sb.sl_points = lookup_num(cfg.raw, prefix + "sl_points", cfg.sl_points);
         sb.commission_points = lookup_num(
             cfg.raw, prefix + "commission_points", cfg.commission_points);
-        sb.signal_mode = static_cast<int>(std::llround(
-            lookup_num(cfg.raw, prefix + "signal_mode", cfg.signal_mode)));
+        sb.signal_mode = static_cast<int>(std::llround(lookup_num(
+            cfg.raw, prefix + "signal_mode",
+            sym_llp ? 1.0 : static_cast<double>(cfg.signal_mode))));
         sb.min_hold_sec = lookup_num(cfg.raw, prefix + "min_hold_sec",
                                      cfg.min_hold_sec);
         sb.random_close_from_sec =
@@ -602,17 +617,28 @@ bool load_strategy_baseline(const std::string& cfg_path, StrategyBaseline& b,
         sb.smart_close_adjust_tpsl =
             lookup_num(cfg.raw, prefix + "smart_close_adjust_tpsl",
                        cfg.smart_close_adjust_tpsl ? 1.0 : 0.0) != 0.0;
-        sb.close_after_sec = static_cast<int>(std::llround(
-            lookup_num(cfg.raw, prefix + "close_after_sec",
-                       cfg.close_after_sec)));
+        sb.close_after_sec = static_cast<int>(std::llround(lookup_num(
+            cfg.raw, prefix + "close_after_sec",
+            sym_llp ? 60.0 : static_cast<double>(cfg.close_after_sec))));
         sb.use_exit_spread_gate =
             lookup_num(cfg.raw, prefix + "use_exit_spread_gate",
                        cfg.use_exit_spread_gate ? 1.0 : 0.0) != 0.0;
         sb.protect_sl_from_hold =
             lookup_num(cfg.raw, prefix + "protect_sl_from_hold",
                        cfg.protect_sl_from_hold ? 1.0 : 0.0) != 0.0;
+        sb.persist_prints = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "persist_prints", 3.0)));
+        sb.persist_window_ms = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "persist_window_ms", 250.0)));
+        sb.quote_max_age_ms = static_cast<int>(std::llround(
+            lookup_num(cfg.raw, prefix + "quote_max_age_ms", 250.0)));
+        sb.slippage_buffer_points = lookup_num(
+            cfg.raw, prefix + "slippage_buffer_points", 5.0);
+        sb.lead_decay_points =
+            lookup_num(cfg.raw, prefix + "lead_decay_points", 10.0);
     }
     b.loaded_values = b.symbols;
+    b.leadlag_persistence_enabled = cfg.leadlag_persistence_enabled;
     b.loaded = true;
     b.enabled = enabled;
 
@@ -687,6 +713,13 @@ bool write_strategy_override(const std::string& cfg_path,
              << sym << ".commission_points="
              << format_number(sb.commission_points) << "\n"
              << sym << ".signal_mode=" << sb.signal_mode << "\n"
+             << sym << ".persist_prints=" << sb.persist_prints << "\n"
+             << sym << ".persist_window_ms=" << sb.persist_window_ms << "\n"
+             << sym << ".quote_max_age_ms=" << sb.quote_max_age_ms << "\n"
+             << sym << ".slippage_buffer_points="
+             << format_number(sb.slippage_buffer_points) << "\n"
+             << sym << ".lead_decay_points="
+             << format_number(sb.lead_decay_points) << "\n"
              << sym << ".min_hold_sec="
              << format_number(sb.min_hold_sec) << "\n"
              << sym << ".random_close_from_sec="
@@ -4854,19 +4887,29 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             sit != prefs.baseline.symbols.end() ? sit->second.engines : "";
         section_label("STRATEGY TYPE (config-only)");
         // Only cross-venue types remain valid (single-venue retired).
-        const char* items[] = {"momentum", "twoleg", "multileg", "leadlag"};
+        const char* items[] = {"momentum", "twoleg", "multileg", "leadlag",
+                               "leadlag_persistence"};
         int cur = 0;
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 5; ++i)
             if (eng == items[i]) { cur = i; break; }
         ImGui::BeginDisabled(true); // never editable here
-        ImGui::SetNextItemWidth(200);
-        ImGui::Combo("##strategy_type", &cur, items, 4);
+        ImGui::SetNextItemWidth(220);
+        ImGui::Combo("##strategy_type", &cur, items, 5);
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (eng.empty())
             ImGui::TextDisabled("no <SYM>.engines in config");
         else
             ImGui::TextDisabled("configured: %s", eng.c_str());
+        if (eng == "leadlag_persistence") {
+            if (!prefs.baseline.leadlag_persistence_enabled)
+                text_colored(kWarn,
+                             "leadlag_persistence_enabled=false in the engine "
+                             "config; START will be refused until it is true.");
+            else
+                ImGui::TextDisabled(
+                    "leadlag_persistence feature flag is enabled.");
+        }
         ImGui::TextDisabled(
             "Change this in the engine config (<SYM>.engines). ml_alpha needs "
             "<SYM>.ml_model and a trained model; it is not toggleable from the "
@@ -5386,6 +5429,7 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
             const bool oneleg_momentum = has("momentum");
             const bool oneleg_meanrev = has("meanrev");
             const bool oneleg_ml = has("ml_alpha");
+            const bool oneleg_llp = has("leadlag_persistence");
             static bool bl_advanced = false;
 
             // Strategy-aware 2-column parameter table: only the fields the
@@ -5525,6 +5569,23 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         ImGui::EndCombo();
                     }
                 }
+                if (oneleg_llp) {
+                    num("Slippage buffer (pt)", &cur.slippage_buffer_points,
+                        "%.2f",
+                        "Extra edge required for expected entry slippage.",
+                        "[E][1L/LLP]");
+                    integer("Persist prints", &cur.persist_prints,
+                            "Fast prints in the same direction required before "
+                            "entry.",
+                            "[E][1L/LLP]");
+                    integer("Persist window (ms)", &cur.persist_window_ms,
+                            "Maximum span for the required persistent prints.",
+                            "[E][1L/LLP]");
+                    integer("Quote max age (ms)", &cur.quote_max_age_ms,
+                            "Reject entries when either venue quote is older "
+                            "than this.",
+                            "[E][1L/LLP]");
+                }
                 if (show_twoleg)
                     num("Pair confirm (ms)", &cur.pair_confirm_ms, "%.0f",
                         "Require the same cheap leg to persist this long "
@@ -5585,18 +5646,22 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                 // belonging to another mode are not rendered at all, so the
                 // operator cannot confuse TP/SL with momentum/at_mean exits.
                 row_label("Exit mode",
-                          show_twoleg
-                              ? "tpsl | at_mean | combined_gap | momentum"
-                              : "tpsl | at_mean | momentum",
+                          oneleg_llp
+                              ? "tpsl (leadlag_persistence)"
+                              : (show_twoleg
+                                     ? "tpsl | at_mean | combined_gap | momentum"
+                                     : "tpsl | at_mean | momentum"),
                           "[X]");
                 {
                     const char* all_modes[] = {"combined_gap", "at_mean",
                                                "tpsl", "momentum"};
                     const char* oneleg_modes[] = {"at_mean", "tpsl",
                                                   "momentum"};
-                    const char* const* list = show_twoleg ? all_modes
-                                                          : oneleg_modes;
-                    const int count = show_twoleg ? 4 : 3;
+                    const char* llp_modes[] = {"tpsl"};
+                    const char* const* list =
+                        oneleg_llp ? llp_modes
+                                   : (show_twoleg ? all_modes : oneleg_modes);
+                    const int count = oneleg_llp ? 1 : (show_twoleg ? 4 : 3);
                     int idx = 0;
                     for (int i = 0; i < count; ++i)
                         if (cur.exit_mode == list[i]) idx = i;
@@ -5649,6 +5714,11 @@ void draw_strategy_panel(const UiSnapshot& snapshot, const UiMetaBlob& meta,
                         ImGui::EndCombo();
                     }
                 }
+                if (oneleg_llp)
+                    num("Lead decay (pt)", &cur.lead_decay_points, "%.2f",
+                        "Close when the favourable fast-vs-slow lead decays "
+                        "to this many points or less (0 = off).",
+                        "[X][1L/LLP]");
                 if (show_oneleg && mode_at_mean)
                     num("Exit dev (pt)", &cur.exit_dev_points, "%.2f",
                         "at_mean exit band: close when the strategy deviation "

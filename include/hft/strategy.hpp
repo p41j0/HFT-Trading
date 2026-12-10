@@ -779,6 +779,66 @@ private:
     std::optional<Signal> pending_;
 };
 
+// Lead-lag persistence: a lead is tradable only after the fast venue has
+// printed the same direction for N updates inside a rolling window. Unlike
+// LeadLagStrategy (slow-print confirmation), this counts fast prints and
+// applies quote-age, cost, and lead-decay exit rules.
+class LeadLagPersistenceStrategy final : public IStrategy {
+public:
+    LeadLagPersistenceStrategy(std::uint32_t fast_venue,
+                               std::uint32_t slow_venue, const char* symbol,
+                               std::int64_t point_px,
+                               std::int64_t min_gap_points,
+                               std::int64_t max_spread_points, Lots lot_micro,
+                               int persist_prints, int persist_window_ms,
+                               int quote_max_age_ms, int signal_mode,
+                               double commission_points,
+                               double slippage_buffer_points,
+                               double lead_decay_points);
+    void on_tick(const TickData& tick) override;
+    std::optional<Signal> poll_signal() override;
+    void on_position(Lots net_lots_micro) noexcept override;
+    bool exit_spread_ok() const noexcept override;
+    double dev_metric() const override { return last_gap_points_; }
+    const char* symbol_name() const override { return symbol_; }
+
+    // Position-relative lead (points): long uses fast-slow, short uses
+    // slow-fast. 0 when flat or without both quotes.
+    double position_lead_points() const noexcept;
+    // True when an open position's favourable lead has decayed to the
+    // configured threshold (or below). The engine treats this as an
+    // edge-loss exit, not as a stop-loss.
+    bool lead_decay_hit() const noexcept;
+
+private:
+    void evaluate(Nanos now);
+    void reset_run() noexcept;
+    void update_metric() noexcept;
+    bool quotes_fresh(Nanos now) const noexcept;
+
+    std::uint32_t fast_venue_, slow_venue_;
+    char          symbol_[12];
+    std::int64_t  point_px_, min_gap_points_, max_spread_points_;
+    Lots          lot_micro_;
+    int           persist_prints_;
+    int           persist_window_ms_;
+    int           quote_max_age_ms_;
+    int           signal_mode_;
+    double        commission_points_;
+    double        slippage_buffer_points_;
+    double        lead_decay_points_;
+
+    bool      have_fast_ = false, have_slow_ = false;
+    TickData  fast_{}, slow_{};
+    Nanos     last_fast_ns_ = 0, last_slow_ns_ = 0;
+    int       run_ = 0;
+    int       run_dir_ = 0;
+    Nanos     run_first_ns_ = 0;
+    double    last_gap_points_ = 0.0;
+    std::optional<Side> pos_side_;
+    std::optional<Signal> pending_;
+};
+
 // Range fade: fade a move beyond the rolling high/low band (counter-trend)
 // instead of chasing the breakout; one entry per range reset.
 class RangeFadeStrategy final : public IStrategy {

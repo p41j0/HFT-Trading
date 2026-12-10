@@ -49,6 +49,7 @@ struct AppConfig {
     std::string   preset_dir = "state/presets";
     bool          preset_autoload = true;
     bool          preset_autosave = true;
+    bool          leadlag_persistence_enabled = false;
     int           max_instances   = 8; // includes config-built base tabs
     int           dpdk_port        = 0;     // dpdk mode: NIC port id (Linux only)
     std::string   dpdk_eal_args;           // overrides HFT_DPDK_EAL_ARGS

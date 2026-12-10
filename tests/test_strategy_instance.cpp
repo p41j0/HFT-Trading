@@ -128,6 +128,11 @@ int main() {
         p.commission_points = 1.75;
         p.window = 64;
         p.confirm_ticks = 5;
+        p.persist_prints = 4;
+        p.persist_window_ms = 300;
+        p.quote_max_age_ms = 200;
+        p.slippage_buffer_points = 2.5;
+        p.lead_decay_points = 7.5;
         p.band_points = 18;
         p.min_div_points = 6;
         p.imbalance_threshold = 0.7;
@@ -168,6 +173,11 @@ int main() {
         CHECK(q.commission_points == p.commission_points);
         CHECK(q.window == p.window);
         CHECK(q.confirm_ticks == p.confirm_ticks);
+        CHECK(q.persist_prints == p.persist_prints);
+        CHECK(q.persist_window_ms == p.persist_window_ms);
+        CHECK(q.quote_max_age_ms == p.quote_max_age_ms);
+        CHECK(q.slippage_buffer_points == p.slippage_buffer_points);
+        CHECK(q.lead_decay_points == p.lead_decay_points);
         CHECK(q.band_points == p.band_points);
         CHECK(q.min_div_points == p.min_div_points);
         CHECK(q.imbalance_threshold == p.imbalance_threshold);
@@ -409,8 +419,9 @@ int main() {
     {
         InstancePreset p = base_preset();
         CHECK(p.can_rebuild_live());
-        for (const char* kind : {"meanrev", "leadlag", "rangefade", "microrev",
-                                 "vwaprev", "imbalance"}) {
+        for (const char* kind : {"meanrev", "leadlag", "leadlag_persistence",
+                                 "rangefade", "microrev", "vwaprev",
+                                 "imbalance"}) {
             p.strategy = kind;
             CHECK(p.can_rebuild_live());
         }

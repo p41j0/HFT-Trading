@@ -1063,6 +1063,145 @@ int main() {
         CHECK(sig.has_value() && sig->side == Side::Buy && sig->venue_id == 2);
     }
 
+    // G0: lead-lag persistence counts fast prints inside a window and uses
+    // lead decay for the exit policy.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 3, 20, 1, 3, 250,
+                                      250, 1, 0.0, 0.0, 5.0);
+        TickData f{};
+        f.venue_id = 1;
+        f.receive_ts_ns = 1000000000;
+        f.bid = 108455000;
+        f.ask = 108455500;
+        TickData s = f;
+        s.venue_id = 2;
+        s.bid -= 10000;
+        s.ask -= 10000;
+        lp.on_tick(s);
+        lp.on_tick(f);
+        f.receive_ts_ns += 1000000;
+        lp.on_tick(f);
+        CHECK(!lp.poll_signal().has_value());
+        f.receive_ts_ns += 1000000;
+        lp.on_tick(f);
+        auto sig = lp.poll_signal();
+        CHECK(sig.has_value() && sig->side == Side::Buy && sig->venue_id == 2);
+        CHECK(sig->edge_points > 9.0);
+        CHECK(sig->signal_px > 0);
+
+        lp.on_position(1);
+        CHECK(!lp.lead_decay_hit());
+        TickData caught_up = f;
+        caught_up.venue_id = 2;
+        caught_up.receive_ts_ns += 1000000;
+        caught_up.bid = f.bid;
+        caught_up.ask = f.ask;
+        lp.on_tick(caught_up);
+        CHECK(lp.lead_decay_hit());
+    }
+
+    // G0: lead decay must not fire before both venues have quotes.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 0, 20, 1, 1, 250,
+                                      0, 1, 0.0, 0.0, 5.0);
+        lp.on_position(1);
+        CHECK(!lp.lead_decay_hit());
+    }
+
+    // G0: lead decay uses the tradable lead when signal_mode=1.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 0, 100, 1, 1, 250,
+                                      0, 1, 0.0, 0.0, 5.0);
+        TickData s{};
+        s.venue_id = 2;
+        s.receive_ts_ns = 5000000000;
+        s.bid = 100000000;
+        s.ask = 100004000;
+        TickData f{};
+        f.venue_id = 1;
+        f.receive_ts_ns = 5000000000;
+        f.bid = 100008500;
+        f.ask = 100009000;
+        lp.on_tick(s);
+        lp.on_tick(f);
+        CHECK(lp.poll_signal().has_value());
+        lp.on_position(1);
+        CHECK(lp.lead_decay_hit());
+
+        s.ask = 100101000;
+        s.receive_ts_ns += 1000000;
+        lp.on_tick(s);
+        CHECK(!lp.exit_spread_ok());
+    }
+
+    // G0: a print outside persist_window_ms resets the run.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 3, 20, 1, 3, 100,
+                                      0, 1, 0.0, 0.0, 0.0);
+        TickData f{};
+        f.venue_id = 1;
+        f.receive_ts_ns = 2000000000;
+        f.bid = 108455000;
+        f.ask = 108455500;
+        TickData s = f;
+        s.venue_id = 2;
+        s.bid -= 10000;
+        s.ask -= 10000;
+        lp.on_tick(s);
+        lp.on_tick(f);
+        f.receive_ts_ns += 1000000;
+        lp.on_tick(f);
+        f.receive_ts_ns += 150000000;
+        lp.on_tick(f);
+        CHECK(!lp.poll_signal().has_value());
+        f.receive_ts_ns += 1000000;
+        lp.on_tick(f);
+        f.receive_ts_ns += 1000000;
+        lp.on_tick(f);
+        CHECK(lp.poll_signal().has_value());
+    }
+
+    // G0: stale quotes cannot arm the persistence counter.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 3, 20, 1, 1, 250,
+                                      50, 1, 0.0, 0.0, 0.0);
+        TickData f{};
+        f.venue_id = 1;
+        f.receive_ts_ns = 3000000000;
+        f.bid = 108455000;
+        f.ask = 108455500;
+        TickData s = f;
+        s.venue_id = 2;
+        s.bid -= 10000;
+        s.ask -= 10000;
+        s.receive_ts_ns = 3000000000;
+        lp.on_tick(s);
+        f.receive_ts_ns += 100000000;
+        lp.on_tick(f);
+        CHECK(!lp.poll_signal().has_value());
+    }
+
+    // G0: the same persistence rule works for the sell direction.
+    {
+        LeadLagPersistenceStrategy lp(1, 2, "TEST", 1000, 3, 20, 1, 1, 250,
+                                      250, 1, 0.0, 0.0, 0.0);
+        TickData f{};
+        f.venue_id = 1;
+        f.receive_ts_ns = 4000000000;
+        f.bid = 108435000;
+        f.ask = 108435500;
+        TickData s{};
+        s.venue_id = 2;
+        s.receive_ts_ns = 4000000000;
+        s.bid = 108445000;
+        s.ask = 108445500;
+        lp.on_tick(s);
+        lp.on_tick(f);
+        auto sig = lp.poll_signal();
+        CHECK(sig.has_value() && sig->side == Side::Sell && sig->venue_id == 2);
+        CHECK(sig->edge_points > 9.0);
+    }
+
     // #6: range fade sells a stretch above the band, buys below it.
     {
         RangeFadeStrategy rf(2, "EURUSD", 1000, 10, 50, 1, 16);

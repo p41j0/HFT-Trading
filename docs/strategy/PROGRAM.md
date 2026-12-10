@@ -199,6 +199,9 @@ strategi. Jangan menggabungkan beberapa spec dalam satu file.
 | Tanggal | Keputusan | Alasan |
 |---|---|---|
 | 2026-12-10 | Program 12 kandidat dibuat; WIP=1; Lead-Lag Persistence masuk G0 Draft | Mulai dari primitif yang sudah ada untuk validasi proses |
+| 2026-12-10 | Lead-Lag Persistence G0 approved; thin slice config-only di belakang feature flag | Operator menyetujui rekomendasi audit; G1 data/replay berikutnya |
+| 2026-12-10 | Thin slice Lead-Lag selesai di level kode: warning exit, RTTI gate, preset backend | UI editor dan G1 dataset/replay belum; WIP tetap Lead-Lag |
+| 2026-12-10 | UI editor Lead-Lag ditambahkan ke Strategy Trading | Tipe tetap config-only; editor parameter dan status feature flag tersedia |
 
 ## 16. Referensi
 

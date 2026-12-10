@@ -474,6 +474,24 @@ std::unique_ptr<SymbolEngine> build_preset_engine(
             preset.min_gap_points, preset.max_spread_points, preset.lot,
             preset.confirm_ticks);
         e->fresh_venues = {preset.fast_venue, preset.trade_venue};
+    } else if (preset.strategy == "leadlag_persistence") {
+        if (!cfg.leadlag_persistence_enabled)
+            return fail("leadlag_persistence_enabled is not set");
+        const hft::Provider* fast = providers.find(preset.fast_venue);
+        if (fast == nullptr || fast->role() != hft::ProviderRole::Fast ||
+            !fast->serves(preset.symbol))
+            return fail("fast venue is not a FAST provider");
+        e->fast_provider = fast;
+        e->strat = std::make_unique<LeadLagPersistenceStrategy>(
+            preset.fast_venue, preset.trade_venue, sym, preset.point_px,
+            preset.min_gap_points, preset.max_spread_points, preset.lot,
+            preset.persist_prints, preset.persist_window_ms,
+            preset.quote_max_age_ms, preset.signal_mode,
+            preset.commission_points, preset.slippage_buffer_points,
+            preset.lead_decay_points);
+        e->fresh_venues = {preset.fast_venue, preset.trade_venue};
+        e->exit_mode = "tpsl";
+        if (e->close_after_sec <= 0) e->close_after_sec = 60;
     } else if (preset.strategy == "rangefade") {
         e->strat = std::make_unique<RangeFadeStrategy>(
             preset.trade_venue, sym, preset.point_px,
@@ -2649,10 +2667,18 @@ int main(int argc, char** argv) {
                             nm.c_str(), nm.c_str());
                 return 2;
             }
+            if (st == "leadlag_persistence" &&
+                !cfg.leadlag_persistence_enabled) {
+                std::printf("FATAL config: %s.engines='leadlag_persistence' "
+                            "requires leadlag_persistence_enabled=true\n",
+                            nm.c_str());
+                return 2;
+            }
             if (st != "momentum" && st != "twoleg" && st != "multileg" &&
-                st != "leadlag") {
+                st != "leadlag" && st != "leadlag_persistence") {
                 std::printf("FATAL config: %s.engines='%s' is not a known "
-                            "strategy (use momentum|twoleg|multileg|leadlag).\n",
+                            "strategy (use momentum|twoleg|multileg|leadlag|"
+                            "leadlag_persistence).\n",
                             nm.c_str(), st.c_str());
                 return 2;
             }
@@ -2671,7 +2697,8 @@ int main(int argc, char** argv) {
                 trade_venue = static_cast<std::uint32_t>(parsed);
             }
             add_provider_venue(provider_input.slow, trade_venue);
-            if (stypes[j] == "momentum" || stypes[j] == "leadlag")
+            if (stypes[j] == "momentum" || stypes[j] == "leadlag" ||
+                stypes[j] == "leadlag_persistence")
                 provider_has_fast_reference = true;
         }
     }
@@ -3731,6 +3758,74 @@ int main(int argc, char** argv) {
                 std::printf("strategy [%s] leadlag->momentum fast=v%u slow=v%u "
                             "gap=%lld\n", e->name.c_str(), cfg.fast_venue_id,
                             cfg.slow_venue_id, static_cast<long long>(gap_i));
+            } else if (stype == "leadlag_persistence") {
+                const int sig_mode = static_cast<int>(std::llround(lookup_num(
+                    cfg.raw, pf + "signal_mode", 1.0)));
+                const double commission_pts = lookup_num(
+                    cfg.raw, pf + "commission_points", cfg.commission_points);
+                const double slippage_pts = lookup_num(
+                    cfg.raw, pf + "slippage_buffer_points", 5.0);
+                const int persist_prints = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "persist_prints", 3.0)));
+                const int persist_window_ms = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "persist_window_ms", 250.0)));
+                const int quote_max_age_ms = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "quote_max_age_ms", 250.0)));
+                const double lead_decay_points = lookup_num(
+                    cfg.raw, pf + "lead_decay_points", 10.0);
+                if (sig_mode != 0 && sig_mode != 1) {
+                    std::printf("FATAL config: %s.signal_mode must be 0 or 1\n",
+                                nm.c_str());
+                    return 2;
+                }
+                if (persist_prints < 1 || persist_prints > 20) {
+                    std::printf("FATAL config: %s.persist_prints must be "
+                                "1..20\n", nm.c_str());
+                    return 2;
+                }
+                if (persist_window_ms < 50 || persist_window_ms > 5000) {
+                    std::printf("FATAL config: %s.persist_window_ms must be "
+                                "50..5000\n", nm.c_str());
+                    return 2;
+                }
+                if (quote_max_age_ms < 10 || quote_max_age_ms > 5000) {
+                    std::printf("FATAL config: %s.quote_max_age_ms must be "
+                                "10..5000\n", nm.c_str());
+                    return 2;
+                }
+                if (!std::isfinite(slippage_pts) || slippage_pts < 0.0 ||
+                    slippage_pts > 10000.0) {
+                    std::printf("FATAL config: %s.slippage_buffer_points must "
+                                "be 0..10000\n", nm.c_str());
+                    return 2;
+                }
+                if (!std::isfinite(lead_decay_points) ||
+                    lead_decay_points < 0.0 || lead_decay_points > 100000.0) {
+                    std::printf("FATAL config: %s.lead_decay_points must be "
+                                "0..100000\n", nm.c_str());
+                    return 2;
+                }
+                e->exit_mode = "tpsl";
+                load_per_symbol_exit_knobs(*e, cfg, pf);
+                const double close_after = lookup_num(
+                    cfg.raw, pf + "close_after_sec", -1.0);
+                if (close_after < 0.0)
+                    e->close_after_sec =
+                        cfg.close_after_sec > 0 ? cfg.close_after_sec : 60;
+                e->strat = std::make_unique<LeadLagPersistenceStrategy>(
+                    cfg.fast_venue_id, cfg.slow_venue_id, nm.c_str(),
+                    sym_point_px, gap_i, spread_i, lot_i, persist_prints,
+                    persist_window_ms, quote_max_age_ms, sig_mode,
+                    commission_pts, slippage_pts, lead_decay_points);
+                e->fresh_venues = {cfg.fast_venue_id, cfg.slow_venue_id};
+                std::printf("strategy [%s] leadlag_persistence fast=v%u "
+                            "slow=v%u gap=%lld spread=%lld prints=%d win=%dms "
+                            "age=%dms decay=%.1f time_stop=%ds\n",
+                            e->name.c_str(), cfg.fast_venue_id,
+                            cfg.slow_venue_id, static_cast<long long>(gap_i),
+                            static_cast<long long>(spread_i), persist_prints,
+                            persist_window_ms, quote_max_age_ms,
+                            lead_decay_points, e->close_after_sec);
             } else if (stype == "rangefade") {
                 e->strat = std::make_unique<RangeFadeStrategy>(
                     cfg.slow_venue_id, nm.c_str(), sym_point_px,
@@ -3940,7 +4035,8 @@ int main(int argc, char** argv) {
                             nm.c_str());
                 return 2;
             }
-            if (stype == "momentum" || stype == "leadlag") {
+            if (stype == "momentum" || stype == "leadlag" ||
+                stype == "leadlag_persistence") {
                 e->fast_provider =
                     provider_registry.find(cfg.fast_venue_id);
                 if (e->fast_provider == nullptr ||
@@ -3979,7 +4075,8 @@ int main(int argc, char** argv) {
                     e->fresh_venues = {cfg.slow_venue_id,
                                        cfg.legb_venue_id};
                 }
-            } else if (stype == "leadlag") {
+            } else if (stype == "leadlag" ||
+                       stype == "leadlag_persistence") {
                 e->fresh_venues = {cfg.fast_venue_id,
                                    venue_i != 0 ? venue_i
                                                 : cfg.slow_venue_id};
@@ -4063,6 +4160,17 @@ int main(int argc, char** argv) {
             } else if (stype == "leadlag") {
                 ip.confirm_ticks = static_cast<int>(std::llround(
                     lookup_num(cfg.raw, pf + "confirm_ticks", 3)));
+            } else if (stype == "leadlag_persistence") {
+                ip.persist_prints = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "persist_prints", 3)));
+                ip.persist_window_ms = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "persist_window_ms", 250)));
+                ip.quote_max_age_ms = static_cast<int>(std::llround(
+                    lookup_num(cfg.raw, pf + "quote_max_age_ms", 250)));
+                ip.slippage_buffer_points = lookup_num(
+                    cfg.raw, pf + "slippage_buffer_points", 5.0);
+                ip.lead_decay_points = lookup_num(
+                    cfg.raw, pf + "lead_decay_points", 10.0);
             }
             if (ip.window == 0) ip.window = 1;
             const std::string desired_state =
@@ -9133,6 +9241,7 @@ int main(int argc, char** argv) {
                 // against the position, NOT on a TP/SL price or leg arm. This
                 // is the "exit because momentum ended" semantic.
                 bool momentum_exit_handled = false;
+                bool lead_decay_exit = false;
                 if (eng->exit_mode == "momentum") {
                     auto* mo = dynamic_cast<MomentumArbitrageStrategy*>(
                         eng->strat.get());
@@ -9208,6 +9317,18 @@ int main(int argc, char** argv) {
                     if (pts <= -eff_sl) is_sl_exit = true;
                 }
                 } // !momentum_exit_handled
+                if (!exit_now &&
+                    eng->stg_type == "leadlag_persistence") {
+                    auto* lp = dynamic_cast<LeadLagPersistenceStrategy*>(
+                        eng->strat.get());
+                    if (lp != nullptr && lp->lead_decay_hit()) {
+                        exit_now = true;
+                        lead_decay_exit = true;
+                        pts = pside == Side::Buy
+                                  ? (px - pent) / eng->point_px
+                                  : (pent - px) / eng->point_px;
+                    }
+                }
                 // A4: gap-convergence exit (TP-style; follows hold, never
                 // blocks SL). Requires the configured start delay to elapse.
                 // For OneLeg this measures the LIVE fast-vs-slow gap (slow
@@ -9303,7 +9424,8 @@ int main(int argc, char** argv) {
                 // forced close test is exempt.
                 //   - one-leg momentum keeps its historical gate unconditionally
                 //   - TwoLeg/MultiLeg gate only when use_exit_spread_gate is on
-                if (exit_now && !is_sl_exit && eng->close_after_sec <= 0) {
+                if (exit_now && !is_sl_exit && !lead_decay_exit &&
+                    eng->close_after_sec <= 0) {
                     const bool momentum =
                         dynamic_cast<MomentumArbitrageStrategy*>(
                             eng->strat.get()) != nullptr;
@@ -9338,7 +9460,7 @@ int main(int argc, char** argv) {
                     // A1: a stop-loss must not be held by MinOrderTime /
                     // randomized closure. TP/gap closes keep the hold policy.
                     const bool gate_open = hft::exit_gate_open(
-                        now_exit, hold_until, is_sl_exit,
+                        now_exit, hold_until, is_sl_exit || lead_decay_exit,
                         eng->protect_sl_from_hold);
                     if (!gate_open) {
                         static Nanos last_hold_log = 0;

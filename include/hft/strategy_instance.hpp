@@ -103,6 +103,11 @@ struct InstancePreset {
     double        commission_points     = 0.0;
     std::size_t   window                = 20;
     int           confirm_ticks         = 0;
+    int           persist_prints        = 3;
+    int           persist_window_ms     = 250;
+    int           quote_max_age_ms      = 250;
+    double        slippage_buffer_points = 5.0;
+    double        lead_decay_points     = 10.0;
     std::int64_t  band_points           = 0;
     std::int64_t  min_div_points        = 0;
     double        imbalance_threshold   = 0.0;

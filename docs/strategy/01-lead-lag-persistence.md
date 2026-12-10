@@ -1,7 +1,7 @@
 # Strategy: Lead-Lag Persistence
 
-Status: Draft (G0 pending)
-Version: 0.1
+Status: Approved (G0); thin slice + UI editor complete; G1 pending
+Version: 0.5
 Date: 2026-12-10
 Owner: agent (draft) / operator (approval)
 Program: `docs/strategy/PROGRAM.md`
@@ -65,7 +65,7 @@ Untuk arah BUY:
 
 Untuk arah SELL:
 
-- `lead_sell = fast.ask - slow.bid` (mode tradable price).
+- `lead_sell = slow.bid - fast.ask` (mode tradable price).
 - `lead_sell >= min_gap_points + spread_slow + commission_points +
   slippage_buffer_points`.
 
@@ -245,7 +245,7 @@ Ambang acceptance (proposed, disetujui operator di G0):
 
 | Gate | Bukti | Status |
 |---|---|---|
-| G0 Spec | Dokumen ini disetujui operator | pending |
+| G0 Spec | Dokumen ini disetujui operator | approved 2026-12-10 |
 | G1 Data/replay | Data cukup, replay parity | belum |
 | G2 Backtest | Net edge after cost, robust | belum |
 | G3 Paper | Tidak ada orphan/duplicate, risk patuh | belum |
@@ -256,18 +256,25 @@ Tidak ada live sebelum G4 lulus. `N` dan ambang ditetapkan operator.
 
 ## 13. Config mapping
 
-- **Strategy id**: `leadlag_persistence` (proposed; unit baru di belakang feature
-  flag). `leadlag` existing tidak berubah.
+- **Strategy id**: `leadlag_persistence` (implemented behind
+  `leadlag_persistence_enabled`, default false). `leadlag` existing tidak
+  berubah.
 - **Symbol set**: dari config; tidak ada nama simbol di kode.
 - **Venue**: `fast_venue_id`, `slow_venue_id` dari provider registry; validasi
   role fast/slow dan dukungan simbol.
 - **Per-symbol overrides**: `persist_prints`, `persist_window_ms`,
-  `min_gap_points`, `max_spread_points`, `quote_max_age_ms`, `tp_points`,
-  `sl_points`, `time_stop_sec`, `max_holding_sec`, `lead_decay_points`,
-  `entry_order_type`, `ttl_ms`, `max_slippage_points`.
-- **Validasi `--check-config`**: tolak jika venue role salah, parameter di luar
-  bounds, `persist_prints < 1`, `persist_window_ms <= 0`, TP/SL negatif, atau
-  tidak ada simbol yang dipetakan.
+  `min_gap_points`, `max_spread_points`, `quote_max_age_ms`,
+  `commission_points`, `slippage_buffer_points`, `tp_points`, `sl_points`,
+  `close_after_sec`, `lead_decay_points`.
+- **Time stop**: thin slice memakai `close_after_sec` sebagai hard time stop
+  (default 60 detik untuk unit ini). `time_stop_sec`/`max_holding_sec` belum
+  menjadi dua kontrol terpisah; jangan memberi keduanya sampai diputuskan.
+- **Execution**: `entry_order_type`, TTL, dan `max_slippage_points` belum
+  di-wire khusus untuk unit ini; itu bagian G3, bukan thin slice.
+- **Validasi `--check-config`**: tolak jika feature flag off, venue role salah,
+  `persist_prints` di luar 1..20, `persist_window_ms` di luar 50..5000,
+  `quote_max_age_ms` di luar 10..5000, atau `lead_decay_points` di luar
+  0..100000.
 - **Default aman**: jika config tidak lengkap, strategi tidak aktif; jangan
   menebak parameter.
 
@@ -277,6 +284,7 @@ Tidak ada live sebelum G4 lulus. `N` dan ambang ditetapkan operator.
 - Berapa batas cancel/replace dan order-to-trade dari venue eksekusi?
 - Apakah limit/post-only diterima untuk semua instrumen yang disetujui?
 - Apakah primitif `LeadLagStrategy` existing cukup, atau perlu class baru?
+  (Diputuskan: class baru, `leadlag_persistence`.)
 - Bagaimana policy partial fill dan CancelOnDisconnect?
 - Ambang markout dan drawdown final?
 - Apakah perlu L2 untuk versi pertama, atau top-of-book cukup?
@@ -286,6 +294,11 @@ Tidak ada live sebelum G4 lulus. `N` dan ambang ditetapkan operator.
 | Tanggal | Keputusan | Alasan |
 |---|---|---|
 | 2026-12-10 | Draft v0.1 dibuat; G0 pending | Validasi proses dengan primitif lead-lag yang sudah ada |
+| 2026-12-10 | G0 readiness audit selesai; rekomendasi class baru di belakang flag; G0 tetap pending | `LeadLagStrategy` existing memakai slow prints dan tidak memenuhi spec; `leadlag` juga punya dua wiring yang berbeda |
+| 2026-12-10 | G0 approved oleh operator; thin slice `leadlag_persistence` diimplementasikan | Class baru, feature flag default off, config-only, tanpa UI; G1 belum dimulai |
+| 2026-12-10 | Rumus sell dikoreksi menjadi `slow.bid - fast.ask` | Lead sell harus positif saat fast lebih rendah dari slow |
+| 2026-12-10 | Thin slice selesai: warning exit diperbaiki, RTTI digate, preset backend didukung | Kode siap G1; UI editor dan dataset G1 belum ada |
+| 2026-12-10 | UI editor ditambahkan; tipe tetap config-only, feature flag ditampilkan | Parameter LLP dapat diedit lewat runtime override; G1 dataset/replay belum |
 
 ## 16. References
 
@@ -295,3 +308,116 @@ Tidak ada live sebelum G4 lulus. `N` dan ambang ditetapkan operator.
 - `include/hft/strategy.hpp` — antarmuka `IStrategy` dan primitif lead-lag.
 - `src/strategy/families.cpp` — implementasi lead-lag existing.
 - `src/main.cpp` — wiring strategi dan validasi config.
+
+## 17. G0 readiness audit (2026-12-10)
+
+Status: audit selesai (historis). Approval G0 dan thin slice dicatat di §18.
+Audit ini memetakan spec ke primitif yang sudah ada dan menandai keputusan yang
+diambil operator sebelum thin slice.
+
+### 17.1 Primitive yang tersedia
+
+| Primitive | Lokasi | Yang sudah ada | Gap terhadap spec |
+|---|---|---|---|
+| `LeadLagStrategy` | `include/hft/strategy.hpp`, `src/strategy/families.cpp` | Fast/slow venue, `confirm_ticks`, spread cap, satu pending signal | Menghitung **slow prints**, bukan fast prints dalam `persist_window_ms`; hanya mid/mid; tanpa quote-age, biaya, `edge_points`, `signal_px`, atau lead-decay exit; `confirm_ticks` di-clamp minimal 2 |
+| `MomentumArbitrageStrategy` + `GapEngine` | `include/hft/strategy.hpp`, `src/strategy/gap_engine.cpp` | Mode mid/tradable, spread/commission, freeze/bad-data, fast coefficient, TPS, fast-move gate, `gap_confirm_ms`, `edge_points`, `signal_px`, exit spread gate, momentum exit | Konfirmasi berbasis waktu atau fast-move, bukan N print persisten; tidak punya `lead_decay_points` atau `persist_window_ms` |
+| Engine exit | `src/main.cpp` | TP/SL per simbol, `close_after_sec`, close-gap, exit spread gate, `protect_sl_from_hold`, broker bracket/trailing | Tidak ada `max_holding_sec` terpisah dan tidak ada exit “lead decay” |
+| Config/preset | `src/main.cpp`, `src/config/strategy_instance.cpp` | `confirm_ticks`, `signal_mode`, `commission_points`, gap-engine keys | Belum ada `persist_prints`, `persist_window_ms`, `lead_decay_points`, `quote_max_age_ms`; allow-list strategi belum memuat id baru |
+| UI | `apps/ui/connections_ui.cpp` | Pilihan `momentum/twoleg/multileg/leadlag` | Belum ada entry untuk `leadlag_persistence`; UI belum bisa memilih unit baru |
+| Signal | `include/hft/strategy.hpp` | `venue_id`, `side`, `qty`, `reference_price`, `confidence`, `edge_points`, `signal_px` | Tidak ada field `horizon_ms` (spec saat ini memintanya) |
+| Telemetry | `src/main.cpp`, journal/metrics | Gap, order/fill, PnL, risk, stale gates | Markout per strategi dan latency scorecard belum terbukti sebagai metrik G0; perlu dipastikan di G1/G4 |
+
+### 17.2 Temuan wiring
+
+1. `leadlag` memiliki dua arti saat ini:
+   - `build_preset_engine` membuat `LeadLagStrategy` untuk preset `leadlag`
+     (`src/main.cpp` sekitar baris 466).
+   - Dispatch config utama memetakan `leadlag` ke `MomentumArbitrageStrategy`
+     (`src/main.cpp` sekitar baris 3719).
+   Perbedaan ini harus diselesaikan sebelum menambah unit baru; perilaku
+   `leadlag` existing tidak boleh berubah tanpa keputusan eksplisit.
+2. Allow-list strategi hanya menerima `momentum|twoleg|multileg|leadlag`
+   (`src/main.cpp` sekitar baris 2652). `leadlag_persistence` akan ditolak
+   `--check-config` sampai allow-list dan dispatch diperbarui.
+3. `InstancePreset` hanya menyimpan `confirm_ticks`; field persistence baru
+   akan ditolak oleh parser preset kecuali schema/allow-list diperluas.
+4. `Signal` sudah punya `edge_points` dan `signal_px`, tetapi tidak punya
+   `horizon_ms`; spec harus memilih apakah horizon menjadi parameter strategi
+   atau field signal baru.
+5. Exit engine sudah menyediakan sebagian besar exit yang dibutuhkan, tetapi
+   `max_holding_sec` dan `lead_decay_points` belum ada sebagai kontrol terpisah.
+
+### 17.3 Rekomendasi arsitektur
+
+- Buat unit baru `leadlag_persistence` di belakang feature flag, dengan class
+  baru; jangan mengubah semantik `LeadLagStrategy` atau alias `leadlag`.
+- Pakai `GapEngine` untuk biaya, spread, quote-health, dan edge yang sudah
+  teruji; implementasikan penghitung persistensi fast-print + window di class
+  baru, bukan di `GapEngine`.
+- Jangan memakai momentum sebagai pengganti persistence: `gap_confirm_ms`
+  adalah durasi, sedangkan spec mensyaratkan N print dengan arah yang sama.
+- Untuk MVP, gunakan `close_after_sec` yang sudah ada sebagai hard time stop.
+  Keputusan apakah `max_holding_sec` menjadi alias atau kontrol baru harus
+  diambil di G0 agar tidak ada dua time stop yang bersaing.
+- `lead_decay_points` sebaiknya menjadi exit policy eksplisit di class baru;
+  jangan disamakan dengan `momentum_reversed()` yang mengukur reversal fast.
+- Semua key baru harus masuk ke schema override/preset dan `--check-config`
+  secara fail-closed; default strategi tetap nonaktif.
+
+### 17.4 Keputusan operator yang dibutuhkan (G0)
+
+| # | Keputusan | Rekomendasi | Alasan |
+|---|---|---|---|
+| 1 | Strategy id dan feature flag | `leadlag_persistence`, default off | Tidak mengubah `leadlag` existing; aman untuk rollback |
+| 2 | Implementasi | Class baru, reuse `GapEngine` | Menjaga contract freeze dan semantik lama |
+| 3 | Arti persistensi | `persist_prints` update fast berturut-turut, arah sama, dalam `persist_window_ms` | Sesuai hipotesis; berbeda dari `confirm_ticks` slow-print |
+| 4 | Mode harga | Tradable price; mid hanya jika `signal_mode=0` | Edge harus biaya-nyata, bukan mid teoretis |
+| 5 | Data minimum | Top-of-book dua venue + receive timestamp | Cukup untuk G1/G2; L2 ditunda |
+| 6 | Exit MVP | TP/SL + hard time stop + lead decay; trailing off | Menutup edge decay tanpa menambah kompleksitas |
+| 7 | Time stop | `close_after_sec` sebagai hard stop; tentukan `max_holding_sec` | Menghindari dua kontrol yang tumpang tindih |
+| 8 | Quote age | Tambah `quote_max_age_ms` terpisah dari `freeze_ms` | `freeze_ms` adalah health gate, bukan umur quote |
+| 9 | Execution | Limit/post-only + TTL + batas slippage | Mengurangi toxic fill; perlu konfirmasi dukungan venue |
+| 10 | Risk budget | Max open, daily loss, per-strategy budget | Wajib disetujui operator, bukan diasumsikan agent |
+| 11 | Acceptance | Net edge after cost, markout, reject/cancel ratio, N hari demo | Angka final harus dari operator |
+| 12 | G1 dataset | Periode, venue, dan jumlah sampel | Menentukan apakah replay parity bisa diuji |
+
+### 17.5 G0 exit criteria
+
+- [x] Operator menyetujui keputusan 1–12 di atas.
+- [x] Spec dinaikkan versinya dan status G0 diubah setelah approval.
+- [x] Config/schema/test plan untuk thin slice disetujui;
+  UI ditunda saat itu dan ditambahkan setelah approval.
+- [ ] Rencana G1 (dataset, replay parity, look-ahead check) disetujui.
+- [x] Tidak ada kode strategi yang diaktifkan sebelum approval.
+
+Keputusan saat ini: **G0 approved**. Thin slice sudah diimplementasikan dengan
+feature flag default off; G1 belum dimulai.
+
+## 18. Thin slice status (2026-12-10)
+
+- Unit baru: `LeadLagPersistenceStrategy` di `include/hft/strategy.hpp` dan
+  `src/strategy/families.cpp`.
+- Penghitung: hanya update fast yang menaikkan run; arah harus sama; print di
+  luar `persist_window_ms` mereset run.
+- Filter: spread slow, `quote_max_age_ms`, commission, dan
+  `slippage_buffer_points` masuk ke threshold.
+- Exit: TP/SL engine yang ada, hard time stop lewat `close_after_sec` (default
+  60 detik untuk unit ini), dan `lead_decay_points` lewat hook exit.
+- Exit spread gate: TP/gap memakai `exit_spread_ok()`; lead-decay dan hard time
+  stop tidak ditahan gate/hold.
+- Feature flag: `leadlag_persistence_enabled` default `false`; config dengan
+  `engines=leadlag_persistence` ditolak `--check-config` saat flag off.
+- Config keys: `persist_prints`, `persist_window_ms`, `quote_max_age_ms`,
+  `slippage_buffer_points`, `lead_decay_points`, `close_after_sec`.
+- Preset backend sudah mendukung unit ini (parse/serialize/validate +
+  `build_preset_engine`).
+- UI editor sudah ditambahkan di Strategy Trading: tipe tetap config-only,
+  field `Slippage buffer`, `Persist prints`, `Persist window`, `Quote max age`,
+  `Lead decay`, TP/SL, time stop, dan status feature flag.
+- Operator mengaktifkan lewat config; setelah flag aktif, UI dapat mengedit
+  parameter runtime override dan preset dapat dipakai untuk clone/load.
+- Test: roadmap suite mencakup persistensi, window reset, stale quote, arah
+  sell, lead-decay exit, quote-sebelum-exit, dan spread gate; preset suite
+  mencakup round-trip field persistence. `ctest` Release 8/8 hijau.
+- G1 berikutnya: dataset, replay parity, look-ahead check. Tidak ada demo/live
+  sebelum G3/G4.

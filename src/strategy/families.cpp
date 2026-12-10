@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace hft {
 
@@ -85,6 +86,185 @@ std::optional<Signal> LeadLagStrategy::poll_signal() {
     auto s = pending_;
     pending_.reset();
     return s;
+}
+
+LeadLagPersistenceStrategy::LeadLagPersistenceStrategy(
+    std::uint32_t fast_venue, std::uint32_t slow_venue, const char* symbol,
+    std::int64_t point_px, std::int64_t min_gap_points,
+    std::int64_t max_spread_points, Lots lot_micro, int persist_prints,
+    int persist_window_ms, int quote_max_age_ms, int signal_mode,
+    double commission_points, double slippage_buffer_points,
+    double lead_decay_points)
+    : fast_venue_(fast_venue),
+      slow_venue_(slow_venue),
+      point_px_(point_px > 0 ? point_px : 1),
+      min_gap_points_(min_gap_points),
+      max_spread_points_(max_spread_points),
+      lot_micro_(lot_micro > 0 ? lot_micro : 1),
+      persist_prints_(persist_prints > 0 ? persist_prints : 1),
+      persist_window_ms_(persist_window_ms > 0 ? persist_window_ms : 1),
+      quote_max_age_ms_(quote_max_age_ms > 0 ? quote_max_age_ms : 0),
+      signal_mode_(signal_mode == 0 ? 0 : 1),
+      commission_points_(commission_points > 0.0 ? commission_points : 0.0),
+      slippage_buffer_points_(
+          slippage_buffer_points > 0.0 ? slippage_buffer_points : 0.0),
+      lead_decay_points_(lead_decay_points > 0.0 ? lead_decay_points : 0.0) {
+    std::memset(symbol_, 0, sizeof(symbol_));
+    std::strncpy(symbol_, symbol != nullptr ? symbol : "", sizeof(symbol_) - 1);
+}
+
+void LeadLagPersistenceStrategy::on_tick(const TickData& tick) {
+    if (tick.venue_id != fast_venue_ && tick.venue_id != slow_venue_) return;
+    if (tick.bid <= 0 || tick.ask <= 0 || tick.ask < tick.bid) return;
+    const Nanos now =
+        tick.receive_ts_ns != 0 ? tick.receive_ts_ns : now_ns();
+    if (tick.venue_id == fast_venue_) {
+        fast_ = tick;
+        have_fast_ = true;
+        last_fast_ns_ = now;
+        update_metric();
+        evaluate(now);
+    } else {
+        slow_ = tick;
+        have_slow_ = true;
+        last_slow_ns_ = now;
+        update_metric();
+    }
+}
+
+void LeadLagPersistenceStrategy::update_metric() noexcept {
+    if (!have_fast_ || !have_slow_) return;
+    const Px gap = mid_of(fast_) - mid_of(slow_);
+    last_gap_points_ =
+        static_cast<double>(gap) / static_cast<double>(point_px_);
+}
+
+bool LeadLagPersistenceStrategy::quotes_fresh(Nanos now) const noexcept {
+    if (quote_max_age_ms_ <= 0) return true;
+    if (last_fast_ns_ == 0 || last_slow_ns_ == 0) return false;
+    const Nanos max_age =
+        static_cast<Nanos>(quote_max_age_ms_) * 1000000LL;
+    return now >= last_fast_ns_ && now >= last_slow_ns_ &&
+           now - last_fast_ns_ <= max_age && now - last_slow_ns_ <= max_age;
+}
+
+void LeadLagPersistenceStrategy::reset_run() noexcept {
+    run_ = 0;
+    run_dir_ = 0;
+    run_first_ns_ = 0;
+}
+
+void LeadLagPersistenceStrategy::evaluate(Nanos now) {
+    if (!have_fast_ || !have_slow_ || pending_) return;
+    if (!quotes_fresh(now)) {
+        reset_run();
+        return;
+    }
+
+    const Px slow_spread = slow_.ask - slow_.bid;
+    if (max_spread_points_ > 0 &&
+        slow_spread > max_spread_points_ * point_px_) {
+        reset_run();
+        return;
+    }
+
+    const Px fast_mid = mid_of(fast_);
+    const Px slow_mid = mid_of(slow_);
+    const double slow_spread_points =
+        static_cast<double>(slow_spread) / static_cast<double>(point_px_);
+    const double threshold = static_cast<double>(min_gap_points_) +
+                             slow_spread_points + commission_points_ +
+                             slippage_buffer_points_;
+
+    double buy_edge = 0.0;
+    double sell_edge = 0.0;
+    if (signal_mode_ == 0) {
+        buy_edge = static_cast<double>(fast_mid - slow_mid) /
+                   static_cast<double>(point_px_);
+        sell_edge = static_cast<double>(slow_mid - fast_mid) /
+                    static_cast<double>(point_px_);
+    } else {
+        buy_edge = static_cast<double>(fast_.bid - slow_.ask) /
+                   static_cast<double>(point_px_);
+        sell_edge = static_cast<double>(slow_.bid - fast_.ask) /
+                    static_cast<double>(point_px_);
+    }
+
+    int dir = 0;
+    double edge = 0.0;
+    if (buy_edge >= threshold && buy_edge >= sell_edge) {
+        dir = 1;
+        edge = buy_edge;
+    } else if (sell_edge >= threshold) {
+        dir = -1;
+        edge = sell_edge;
+    }
+    if (dir == 0) {
+        reset_run();
+        return;
+    }
+
+    const Nanos window_ns =
+        static_cast<Nanos>(persist_window_ms_) * 1000000LL;
+    if (run_ == 0 || run_dir_ != dir) {
+        run_dir_ = dir;
+        run_ = 1;
+        run_first_ns_ = now;
+    } else if (now >= run_first_ns_ && now - run_first_ns_ <= window_ns) {
+        ++run_;
+    } else {
+        run_ = 1;
+        run_first_ns_ = now;
+    }
+    if (run_ < persist_prints_) return;
+
+    Signal s{};
+    std::strncpy(s.symbol, symbol_, sizeof(s.symbol) - 1);
+    s.side = dir > 0 ? Side::Buy : Side::Sell;
+    s.qty = lot_micro_;
+    s.venue_id = slow_venue_;
+    s.reference_price = dir > 0 ? slow_.ask : slow_.bid;
+    s.signal_px = fast_mid;
+    s.edge_points = edge;
+    s.confidence = 1.0;
+    pending_ = s;
+    reset_run();
+}
+
+std::optional<Signal> LeadLagPersistenceStrategy::poll_signal() {
+    return std::exchange(pending_, std::nullopt);
+}
+
+void LeadLagPersistenceStrategy::on_position(Lots net_lots_micro) noexcept {
+    pos_side_ = net_lots_micro > 0 ? std::optional<Side>(Side::Buy)
+               : net_lots_micro < 0 ? std::optional<Side>(Side::Sell)
+                                    : std::nullopt;
+}
+
+double LeadLagPersistenceStrategy::position_lead_points() const noexcept {
+    if (!pos_side_.has_value() || !have_fast_ || !have_slow_) return 0.0;
+    if (signal_mode_ == 0) {
+        return *pos_side_ == Side::Buy ? last_gap_points_ : -last_gap_points_;
+    }
+    const double lead =
+        *pos_side_ == Side::Buy
+            ? static_cast<double>(fast_.bid - slow_.ask) /
+                  static_cast<double>(point_px_)
+            : static_cast<double>(slow_.bid - fast_.ask) /
+                  static_cast<double>(point_px_);
+    return lead;
+}
+
+bool LeadLagPersistenceStrategy::exit_spread_ok() const noexcept {
+    if (max_spread_points_ <= 0 || point_px_ <= 0) return true;
+    if (!have_slow_) return true;
+    return (slow_.ask - slow_.bid) <= max_spread_points_ * point_px_;
+}
+
+bool LeadLagPersistenceStrategy::lead_decay_hit() const noexcept {
+    if (lead_decay_points_ <= 0.0 || !pos_side_.has_value()) return false;
+    if (!have_fast_ || !have_slow_) return false;
+    return position_lead_points() <= lead_decay_points_;
 }
 
 RangeFadeStrategy::RangeFadeStrategy(std::uint32_t venue, const char* symbol,

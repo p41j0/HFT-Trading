@@ -56,6 +56,11 @@ struct SymbolBaseline {
     int         gap_fast_ticks = 3;         // lookback ticks for MinGapFast
     double      min_fast_coef = 0.0;        // fast share of gap move (0=off)
     std::string tp_sl_anchor = "entry";        // entry|signal
+    int         persist_prints = 3;             // leadlag_persistence
+    int         persist_window_ms = 250;
+    int         quote_max_age_ms = 250;
+    double      slippage_buffer_points = 5.0;
+    double      lead_decay_points = 10.0;
     // S8/A1/A2/A4/S10 exit protection. Historically engine-global; now
     // per-symbol so OneLeg and TwoLeg can be configured independently.
     bool        broker_tp_sl_enabled = false;
@@ -86,6 +91,7 @@ struct SymbolBaseline {
 struct StrategyBaseline {
     bool        enabled = true;  // write the override and pass it at START
     bool        loaded = false;
+    bool        leadlag_persistence_enabled = false;
     std::string source_config;   // absolute config these values came from
     std::string error;           // last load/validation error (display only)
     std::string symbol;          // selected strategy symbol (UI focus)

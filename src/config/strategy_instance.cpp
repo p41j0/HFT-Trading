@@ -456,9 +456,9 @@ bool symbol_text(std::string_view text) noexcept {
 
 bool strategy_known(std::string_view text) noexcept {
     return text == "momentum" || text == "meanrev" || text == "leadlag" ||
-           text == "rangefade" || text == "microrev" || text == "vwaprev" ||
-           text == "imbalance" || text == "ml_alpha" || text == "twoleg" ||
-           text == "hidden";
+           text == "leadlag_persistence" || text == "rangefade" ||
+           text == "microrev" || text == "vwaprev" || text == "imbalance" ||
+           text == "ml_alpha" || text == "twoleg" || text == "hidden";
 }
 
 bool is_known_field(std::string_view key) noexcept {
@@ -474,7 +474,10 @@ bool is_known_field(std::string_view key) noexcept {
            key == "leg_sl_points" || key == "pair_tp_money" ||
            key == "pair_sl_money" || key == "signal_mode" ||
            key == "commission_points" || key == "window" ||
-           key == "confirm_ticks" || key == "band_points" ||
+           key == "confirm_ticks" || key == "persist_prints" ||
+           key == "persist_window_ms" || key == "quote_max_age_ms" ||
+           key == "slippage_buffer_points" || key == "lead_decay_points" ||
+           key == "band_points" ||
            key == "min_div_points" || key == "imbalance_threshold" ||
            key == "contract_size" || key == "microprice" ||
            key == "model_path";
@@ -511,9 +514,10 @@ bool parse_instance_state(std::string_view text,
 
 bool InstancePreset::can_rebuild_live() const noexcept {
     return strategy == "momentum" || strategy == "meanrev" ||
-           strategy == "leadlag" || strategy == "rangefade" ||
-           strategy == "microrev" || strategy == "vwaprev" ||
-           strategy == "imbalance" || strategy == "ml_alpha";
+           strategy == "leadlag" || strategy == "leadlag_persistence" ||
+           strategy == "rangefade" || strategy == "microrev" ||
+           strategy == "vwaprev" || strategy == "imbalance" ||
+           strategy == "ml_alpha";
 }
 
 bool InstancePreset::parse_json(std::string_view text,
@@ -596,6 +600,32 @@ bool InstancePreset::parse_json(std::string_view text,
     if (confirm < -2147483648LL || confirm > 2147483647LL)
         return set_error(error, "confirm_ticks out of range");
     out.confirm_ticks = static_cast<int>(confirm);
+    std::int64_t persist_prints = out.persist_prints;
+    if (!field_i64(fields, "persist_prints", persist_prints, error))
+        return false;
+    if (persist_prints < -2147483648LL || persist_prints > 2147483647LL)
+        return set_error(error, "persist_prints out of range");
+    out.persist_prints = static_cast<int>(persist_prints);
+    std::int64_t persist_window_ms = out.persist_window_ms;
+    if (!field_i64(fields, "persist_window_ms", persist_window_ms, error))
+        return false;
+    if (persist_window_ms < -2147483648LL ||
+        persist_window_ms > 2147483647LL)
+        return set_error(error, "persist_window_ms out of range");
+    out.persist_window_ms = static_cast<int>(persist_window_ms);
+    std::int64_t quote_max_age_ms = out.quote_max_age_ms;
+    if (!field_i64(fields, "quote_max_age_ms", quote_max_age_ms, error))
+        return false;
+    if (quote_max_age_ms < -2147483648LL ||
+        quote_max_age_ms > 2147483647LL)
+        return set_error(error, "quote_max_age_ms out of range");
+    out.quote_max_age_ms = static_cast<int>(quote_max_age_ms);
+    if (!field_double(fields, "slippage_buffer_points",
+                      out.slippage_buffer_points, error))
+        return false;
+    if (!field_double(fields, "lead_decay_points", out.lead_decay_points,
+                      error))
+        return false;
     if (!field_i64(fields, "band_points", out.band_points, error)) return false;
     if (!field_i64(fields, "min_div_points", out.min_div_points, error))
         return false;
@@ -642,6 +672,11 @@ std::string InstancePreset::to_json() const {
     out += "  \"commission_points\": " + number_json(commission_points) + ",\n";
     out += "  \"window\": " + number_json(window) + ",\n";
     out += "  \"confirm_ticks\": " + number_json(static_cast<std::int64_t>(confirm_ticks)) + ",\n";
+    out += "  \"persist_prints\": " + number_json(static_cast<std::int64_t>(persist_prints)) + ",\n";
+    out += "  \"persist_window_ms\": " + number_json(static_cast<std::int64_t>(persist_window_ms)) + ",\n";
+    out += "  \"quote_max_age_ms\": " + number_json(static_cast<std::int64_t>(quote_max_age_ms)) + ",\n";
+    out += "  \"slippage_buffer_points\": " + number_json(slippage_buffer_points) + ",\n";
+    out += "  \"lead_decay_points\": " + number_json(lead_decay_points) + ",\n";
     out += "  \"band_points\": " + number_json(band_points) + ",\n";
     out += "  \"min_div_points\": " + number_json(min_div_points) + ",\n";
     out += "  \"imbalance_threshold\": " + number_json(imbalance_threshold) + ",\n";
@@ -736,6 +771,18 @@ bool InstancePreset::validate(std::string* error) {
         return bad("window must be 1..1000000");
     if (confirm_ticks < 0 || confirm_ticks > 1000000)
         return bad("confirm_ticks out of range");
+    if (persist_prints < 1 || persist_prints > 20)
+        return bad("persist_prints must be 1..20");
+    if (persist_window_ms < 50 || persist_window_ms > 5000)
+        return bad("persist_window_ms must be 50..5000");
+    if (quote_max_age_ms < 10 || quote_max_age_ms > 5000)
+        return bad("quote_max_age_ms must be 10..5000");
+    if (!std::isfinite(slippage_buffer_points) ||
+        slippage_buffer_points < 0.0 || slippage_buffer_points > 10000.0)
+        return bad("slippage_buffer_points out of range");
+    if (!std::isfinite(lead_decay_points) || lead_decay_points < 0.0 ||
+        lead_decay_points > 100000.0)
+        return bad("lead_decay_points out of range");
     if (band_points < 0 || band_points > 1000000000LL)
         return bad("band_points out of range");
     if (min_div_points < 0 || min_div_points > 1000000000LL)
