@@ -13,6 +13,14 @@ Navigation map for the documentation. Start here.
 | `colocation.md` | Deployment/colocation notes. |
 | `ui.md` | Desktop UI (ImGui bridge) layout and controls. |
 
+## Strategy program
+
+| Doc | What it covers |
+|---|---|
+| `strategy/PROGRAM.md` | Program 12 kandidat, prioritas, WIP, gate promosi. |
+| `strategy/TEMPLATE.md` | Template satu dokumen per strategi. |
+| `strategy/01-lead-lag-persistence.md` | Spec Draft Lead-Lag Persistence. |
+
 ## Configuration
 
 | Doc | What it covers |
